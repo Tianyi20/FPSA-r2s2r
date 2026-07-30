@@ -21,7 +21,7 @@ shape_meta: &shape_meta
 
 task_name: &task_name Assembly
 dataset_type: &dataset_type ph
-dataset_path: &dataset_path ./data/DP_data/Assembly/Assembly.zarr
+dataset_path: &dataset_path ./data/DP_data/FPSA_Assembly/Assembly.zarr
 abs_action: &abs_action True
 
 env_runner:
