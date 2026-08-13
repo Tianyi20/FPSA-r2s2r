@@ -513,9 +513,17 @@ class ShapeAugmentor:
     def _write_obj_parts(output_path, parts):
         """Write each convex part as its own OBJ object group."""
         vertex_offset = 0
+        colors = (np.random.RandomState(0).rand(len(parts), 3) * 255).astype(np.uint8)
+        mtl_path = output_path.with_suffix(".mtl")
+
+        with open(mtl_path, "w", encoding="utf-8") as mtl:
+            for part_idx, color in enumerate(colors):
+                mtl.write(f"newmtl coacd_part_{part_idx:04d}\n")
+                mtl.write(f"Kd {color[0] / 255:.6f} {color[1] / 255:.6f} {color[2] / 255:.6f}\n\n")
 
         with open(output_path, "w", encoding="utf-8") as f:
             f.write("# deformed COACD convex decomposition\n")
+            f.write(f"mtllib {mtl_path.name}\n")
 
             for part_idx, part in enumerate(parts):
                 name = part.get("name", f"coacd_part_{part_idx:04d}")
@@ -528,6 +536,7 @@ class ShapeAugmentor:
                     raise ValueError(f"Invalid triangular faces for {name}: {faces.shape}")
 
                 f.write(f"o {name}\n")
+                f.write(f"usemtl coacd_part_{part_idx:04d}\n")
                 for x, y, z in vertices:
                     f.write(f"v {x:.10g} {y:.10g} {z:.10g}\n")
 
