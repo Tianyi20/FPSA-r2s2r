@@ -19,7 +19,7 @@ p.setTimeStep(timeStep)
 p.setGravity(0,0,-9.8)
 
 Sim = WrenchSim(p, cid, use_egl= True,
-                offset=[0, 0, 0], control_dt = timeStep, seed = 99,
+                offset=[0, 0, 0], control_dt = timeStep, seed = 260,
                 randomize_initial_ee_pose= True)
 
 Sim.make_scene(
@@ -104,7 +104,7 @@ try:
             # RGB_agent = Sim.direct_get_agent_view()
             # result = Sim.get_agentview_image()
             # w, h, RGB_agent, depth, seg = result
-            obs = Sim.collect_observation(direct= False,
+            obs = Sim.collect_observation(direct= True,
                                           use_eye_in_hand= True)
             cv2.imwrite("temp_fisheye.png", cv2.cvtColor(obs["robot0_eye_in_hand_image"], cv2.COLOR_RGB2BGR))
             cv2.imwrite("temp_agentview.png", cv2.cvtColor(obs["agentview_image"], cv2.COLOR_RGBA2BGRA))

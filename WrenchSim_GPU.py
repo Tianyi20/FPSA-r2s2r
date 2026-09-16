@@ -69,13 +69,6 @@ class WrenchSim(object):
         if (use_egl):
             from pybullet_egl_patch import load_egl
             plugin_id = load_egl(self.bullet_client, physicsClientId=cid)
-
-
-            # plugin_id = self.bullet_client.loadPlugin(
-            #     "/home/iadc/bullet3/bin/libpybullet_eglRendererPlugin_PhyDomain_py39_gmake_x64_release.so",
-            #     "_eglRendererPlugin",
-            #     physicsClientId=self.cid,
-            # )
         else:
             print("Failed to load egl renderer")
         self.bullet_client.setPhysicsEngineParameter(solverResidualThreshold=0)
@@ -95,7 +88,7 @@ class WrenchSim(object):
         )
         self.eyeImgDR = ImgNoiseDR(
             self.bullet_client,
-            seed=seed + 1000,
+            seed=seed,
             camera_name="eye_in_hand",
         )
         # Backward-compatible alias for any old external debug code.
@@ -107,19 +100,19 @@ class WrenchSim(object):
         self.collplaneDR = PoseDR(self.bullet_client, seed=seed)
         self.distractorDR = DistractorDR(self.bullet_client, seed=seed)
         self.objectColorDR = ObjectColorDR(self.bullet_client, seed=seed)
-        self.wrenchColorDR = ObjectColorDR(self.bullet_client, seed=seed+1)
-        self.robotTextureDR = TextureDR(self.bullet_client, seed=seed + 4000)
+        self.wrenchColorDR = ObjectColorDR(self.bullet_client, seed=seed)
+        self.robotTextureDR = TextureDR(self.bullet_client, seed=seed)
+        self.skyboxTextureDR = TextureDR(self.bullet_client, seed=seed)
         self.fpsaObjectDR = FPSAObjectDR(seed=seed)
-        self.fpsaToolDR = FPSAToolDR(seed=seed + 2, require_collision=True)
+        self.fpsaToolDR = FPSAToolDR(seed=seed, require_collision=True)
         self.wrenchposeDR = PoseDR(self.bullet_client, seed=seed)
         self.fisheyeCamDR = PoseDR(self.bullet_client, seed=seed)
-        self.initialEePoseDR = PoseDR(self.bullet_client, seed=seed + 2000)
-        self.camIntrinsicDR = IntrinsicDR(seed=seed + 3000)
+        self.initialEePoseDR = PoseDR(self.bullet_client, seed=seed)
+        self.camIntrinsicDR = IntrinsicDR(seed=seed)
 
         self.offset = np.array(offset)
         self.control_dt = control_dt
         self.t = 0.0
-        self.bullet_client.configureDebugVisualizer(rgbBackground=[0, 0, 0])
 
         # Based Agent-view camera calibration / pose state.
         self.agentview_width = 960
@@ -149,7 +142,7 @@ class WrenchSim(object):
         self.eye_obs_height = 224
         self.eye_face_size = 256  # use 320 for a little sharper image, 512 for debugging
         self.eye_near = 0.005
-        self.eye_far = 1.0
+        self.eye_far = 2.5
 
         self.eye_base_K = np.array([
             [242.78325327,   0.0,        316.28355305],
@@ -316,7 +309,59 @@ class WrenchSim(object):
 
         self.prepare_state(self.state)
 
- 
+
+    def _create_randomized_skybox(
+        self,
+        patterns=("checkers", "gradient", "noise", "plain"),
+        texture_size=256,
+    ):
+        """Create four side walls and a bottom wall around the workspace."""
+        self.skybox_body_ids = []
+
+        wall_distance = 1.2
+        wall_half_width = 1.2
+        wall_half_height = 1.2
+        wall_half_thickness = 0.01
+        center_x, center_y, base_z = np.asarray(self.offset, dtype=float)
+        side_wall_center_z = base_z + 0.5
+
+        wall_specs = (
+            ([wall_half_thickness, wall_half_width, wall_half_height],
+             [center_x + wall_distance, center_y, side_wall_center_z], True),
+            ([wall_half_thickness, wall_half_width, wall_half_height],
+             [center_x - wall_distance, center_y, side_wall_center_z], True),
+            ([wall_half_width, wall_half_thickness, wall_half_height],
+             [center_x, center_y + wall_distance, side_wall_center_z], True),
+            ([wall_half_width, wall_half_thickness, wall_half_height],
+             [center_x, center_y - wall_distance, side_wall_center_z], False),
+            ([wall_half_width, wall_half_width, wall_half_thickness],
+             [center_x, center_y, base_z - 0.5], True),
+        )
+
+        for half_extents, position, randomize_texture in wall_specs:
+            rgba = [1.0, 1.0, 1.0, 1.0] if randomize_texture else [0.0, 0.0, 0.0, 1.0]
+            visual_shape = self.bullet_client.createVisualShape(
+                shapeType=self.bullet_client.GEOM_BOX,
+                halfExtents=half_extents,
+                rgbaColor=rgba,
+            )
+            body_id = self.bullet_client.createMultiBody(
+                baseMass=0.0,
+                baseCollisionShapeIndex=-1,
+                baseVisualShapeIndex=visual_shape,
+                basePosition=position,
+            )
+            self.skybox_body_ids.append(body_id)
+            if randomize_texture:
+                self.skyboxTextureDR.sample_and_apply_texture_randomization(
+                        body_id=body_id,
+                        patterns=patterns,
+                        texture_size=texture_size,
+                        per_link=False,
+                        specular_range=(0.0, 0.05),
+                        alpha=1.0,
+                        original_texture_prob=0.0,
+                    )
 
     def load_wrench_tool(self):
         """Load wrench mesh as a separate PyBullet body and fix it to the robot EE link."""
@@ -487,6 +532,9 @@ class WrenchSim(object):
                    robot_texture_per_link = True,
                    robot_texture_specular_range = (0.02, 0.25),
                    robot_original_texture_prob = 0.10,
+                   # four visual-only walls replacing the renderer background
+                   skybox_texture_patterns = ("checkers", "gradient", "noise", "plain"),
+                   skybox_texture_size = 256,
                    # manipulated object color / material randomization
                    randomize_object_color = True,
                    object_color_mode = "bounded",  # "bounded" or "recolor"
@@ -614,6 +662,14 @@ class WrenchSim(object):
             self.lightingDR.sample_lighting_randomization()
         else:
             self.lightingDR.reset_to_default()
+
+        # EGL camera rendering does not reliably honor configureDebugVisualizer's
+        # rgbBackground. Five collision-free walls provide an actual rendered
+        # background; the -Y wall stays black and the other four are randomized.
+        self._create_randomized_skybox(
+            patterns=skybox_texture_patterns,
+            texture_size=skybox_texture_size,
+        )
 
         # Robot-body appearance DR. This only touches self.panda, so the task
         # object and the separately loaded wrench tool keep their own visuals.
