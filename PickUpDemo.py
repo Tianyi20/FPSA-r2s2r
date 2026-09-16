@@ -11,14 +11,21 @@ import math
 import time
 import numpy as np
 import cv2
-p.connect(p.GUI)
+cid = p.connect(p.DIRECT)
 # p.configureDebugVisualizer(p.COV_ENABLE_Y_AXIS_UP,1)
 p.setAdditionalSearchPath(pd.getDataPath())
 timeStep=1./120.
 p.setTimeStep(timeStep)
 p.setGravity(0,0,-9.8)
 
-Sim = PickUpSim(p, offset=[0, 0, 0], control_dt = timeStep, seed = 97)
+Sim = PickUpSim(
+    p,
+    cid,
+    use_egl=True,
+    offset=[0, 0, 0],
+    control_dt=timeStep,
+    seed=97,
+)
 
 Sim.make_scene(
     env_mesh_path= "./data/background/repaired_table/tabletop.obj",
@@ -60,23 +67,32 @@ Sim.make_scene(
 Sim.enable_high_quality_rendering()
 
 sim_step = 0
-timestamp = 0.0
 record_idx = 0
 record_every_n_sim_steps = 12
+
 try:
     while (not Sim.done):
         p.stepSimulation()
         Sim.step()
         sim_step += 1
-
         if sim_step % record_every_n_sim_steps == 0:
-            _, _, RGB, _, _ = Sim.get_agentview_image()
-            cv2.imwrite("temp_rgb.png", cv2.cvtColor(RGB, cv2.COLOR_RGB2BGR))
-            obs = Sim.collect_observation()
-            print(obs["robot0_gripper_qpos"])
+            start = time.time()
 
-        # time.sleep(0.05)
-        # print(Sim.is_success())
+            # RGB = Sim.get_eye_in_hand_image()
+            # RGB_agent = Sim.direct_get_agent_view()
+            # result = Sim.get_agentview_image()
+            # w, h, RGB_agent, depth, seg = result
+            obs = Sim.collect_observation(direct= False)
+            # cv2.imwrite("temp_fisheye.png", cv2.cvtColor(obs["robot0_eye_in_hand_image"], cv2.COLOR_RGB2BGR))
+            cv2.imwrite("temp_agentview.png", cv2.cvtColor(obs["agentview_image"], cv2.COLOR_RGBA2BGRA))
+
+            stop = time.time()
+            print("renderImage %f" % (stop - start))
+
+            record_idx += 1
+            # print(obs["robot0_gripper_qpos"])
+            print(record_idx)
+            print(Sim.is_success())
 
         #Sim.collect_action()
 

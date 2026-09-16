@@ -1,20 +1,12 @@
-import time
-import cv2
-import gym
 import numpy as np
-import math
 import pybullet_data
-from VisualDR import LightingDR, ImgNoiseDR, DistractorDR, PoseDR, ObjectColorDR, FPSAObjectDR
+from VisualDR import FPSAObjectDR, PoseDR
 from pybullet_utility import (
     load_models,
     coacd_convex_decomposition,
     get_com,
     get_true_PositionAndOrientation,
-    get_COM_PositionAndOrientation,
-    quat_diff_rotvec,
     quat_slerp,
-    cvK2BulletP,
-    cvPose2BulletView
 )
 
 from utility import (
@@ -24,8 +16,7 @@ from utility import (
     quat_from_rotation_matrix
     ) 
 
-from icecream import ic
-from scipy.spatial.transform import Rotation as R
+from BaseSimulation import BaseSimulation
 
 useNullSpace = 1
 ikSolver = 0
@@ -50,115 +41,38 @@ jointPositions = [
 rp = jointPositions
 
 
-class PickUpSim(object):
-    def __init__(self, bullet_client, offset, 
-                 control_dt = 1.0 / 120.0, seed = 42):
-        self.bullet_client = bullet_client
-        self.bullet_client.setPhysicsEngineParameter(solverResidualThreshold=0)
-
-        # Visual domain randomizers. Each randomizer owns its own RNG and state.
-        # Keep bullet_client inside every module so each multiprocessing worker can
-        # create an independent PickUpSim / VisualDR stack.
-        self.lightingDR = LightingDR(self.bullet_client, seed=seed)
-        self.ImgNoiseDR = ImgNoiseDR(self.bullet_client, seed=seed)
-        self.objposeDR  = PoseDR(self.bullet_client, seed=seed)
-        self.camposeDR  = PoseDR(self.bullet_client, seed=seed)
-        self.outsceneDR = PoseDR(self.bullet_client, seed=seed)
-        self.collplaneDR = PoseDR(self.bullet_client, seed=seed)
-        self.distractorDR = DistractorDR(self.bullet_client, seed=seed)
-        self.objectColorDR = ObjectColorDR(self.bullet_client, seed=seed)
+class PickUpSim(BaseSimulation):
+    def __init__(
+        self,
+        bullet_client,
+        cid,
+        use_egl=True,
+        offset=(0.0, 0.0, 0.0),
+        control_dt=1.0 / 120.0,
+        seed=42,
+        randomize_initial_ee_pose=True,
+        initial_ee_x_jit=0.04,
+        initial_ee_y_jit=0.05,
+        initial_ee_z_jit=0.05,
+        initial_ee_eul_jit=0.12,
+    ):
+        super().__init__(
+            bullet_client=bullet_client,
+            cid=cid,
+            use_egl=use_egl,
+            offset=offset,
+            control_dt=control_dt,
+            seed=seed,
+            joint_positions=jointPositions,
+            randomize_initial_ee_pose=randomize_initial_ee_pose,
+            initial_ee_x_jit=initial_ee_x_jit,
+            initial_ee_y_jit=initial_ee_y_jit,
+            initial_ee_z_jit=initial_ee_z_jit,
+            initial_ee_eul_jit=initial_ee_eul_jit,
+        )
+        self.objposeDR = PoseDR(self.bullet_client, seed=seed)
         self.fpsaObjectDR = FPSAObjectDR(seed=seed)
-
-        self.offset = np.array(offset)
-        self.control_dt = control_dt
-        self.t = 0.0
-        # Set GUI's Sky to white, only influence GUI
-        self.bullet_client.configureDebugVisualizer(rgbBackground=[1, 1, 1])
-
-        # Based Agent-view camera calibration / pose state.
-        self.agentview_width = 960
-        self.agentview_height = 540
-        self.agentview_near = 0.02
-        self.agentview_far = 2.0
-        self.agentview_base_extrinsic_cam = np.array([
-            [-0.808,   0.3283, -0.4892,  0.8758],
-            [ 0.5837,  0.3327, -0.7407,  0.6006],
-            [-0.0804, -0.884,  -0.4604,  0.4729],
-            [ 0.0,     0.0,     0.0,     1.0   ],
-        ], dtype=np.float32)
-        self.agentview_base_intrinsic = np.array([
-            [691.7508,   0.0,     486.7637],
-            [  0.0,    692.2195, 273.4784],
-            [  0.0,      0.0,       1.0   ],
-        ], dtype=np.float32)
-
-        # Gripper command convention for policy / real robot interface:
-        #   1.0 = open, 0.0 = closed.
-        # PyBullet still needs a physical finger width, so the binary state is
-        # converted to width only inside the simulator control layer.
-        self.GRIPPER_CLOSED = 0.0
-        self.GRIPPER_OPEN = 1.0
-        self.gripper_closed_width = 0.0
-        self.gripper_open_width = 0.04
-        self.gripper_state_threshold_width = 0.8 * (
-            self.gripper_open_width + self.gripper_closed_width
-        )
-        self.target_gripper = self.GRIPPER_OPEN
-        self.finger_target = self.gripper_open_width
-
-        # Fixed grasp orientation convention:
-        # local +Z of the end-effector is treated as the positive grasp normal.
-        # It is locked to a world-frame normal, so object yaw randomization
-        # (e.g. banana rotated by 180 deg) will not flip the gripper angle.
-        # Change these two vectors if the real gripper frame uses a different
-        # positive normal / in-plane tangent convention.
-        self.grasp_world_normal = np.array([0.0, 0.0, -1.0], dtype=float)
-        self.grasp_world_tangent = np.array([1.0, 0.0, 0.0], dtype=float)
-
         self.safe_approach = 0.1
-        self.safe_grasp_offset = 0.05
-        self.arm_force = 200.0
-        self.gripper_force = 100.0
-
-        flags = self.bullet_client.URDF_ENABLE_CACHED_GRAPHICS_SHAPES
-        base_orn = self.bullet_client.getQuaternionFromEuler([0, 0, 0])
-
-        ################## Load Panda robot #################
-        self.panda = self.bullet_client.loadURDF(
-            "franka_panda/panda_wristcam.urdf",
-            np.array([0, 0, 0]) + self.offset,
-            base_orn,
-            useFixedBase=True,
-            flags=flags,
-        )
-        c = self.bullet_client.createConstraint(
-            self.panda, 9, self.panda, 10,
-            jointType=self.bullet_client.JOINT_GEAR,
-            jointAxis=[1, 0, 0],
-            parentFramePosition=[0, 0, 0],
-            childFramePosition=[0, 0, 0]
-        )
-        self.bullet_client.changeConstraint(c, gearRatio=-1, erp=0.1, maxForce=100)
-
-        index = 0
-        for j in range(self.bullet_client.getNumJoints(self.panda)):
-            self.bullet_client.changeDynamics(self.panda, j, linearDamping=0, angularDamping=0)
-            info = self.bullet_client.getJointInfo(self.panda, j)
-            jointType = info[2]
-
-            if jointType == self.bullet_client.JOINT_PRISMATIC:
-                self.bullet_client.resetJointState(self.panda, j, jointPositions[index])
-                index += 1
-            if jointType == self.bullet_client.JOINT_REVOLUTE:
-                self.bullet_client.resetJointState(self.panda, j, jointPositions[index])
-                index += 1
-        # Home pose and joints
-        self.home_joint = np.array(rp[:7], dtype=float)
-        self.home_ee_pos, self.home_ee_orn = self.get_ee_pose()
-        self.home_ee_pos = np.array(self.home_ee_pos, dtype=float)
-        self.home_ee_orn = np.array(self.home_ee_orn, dtype=float)
-
-        #########========= pick up状态机 =========###################
         self.states = [
             "home",
             "move_pregrasp",
@@ -171,24 +85,18 @@ class PickUpSim(object):
         self.state_idx = 0
         self.state = self.states[self.state_idx]
         self.state_t = 0.0
-
-        # target pose, target gripper state (1=open, 0=closed)
         self.target_pos = None
         self.target_orn = None
         self.target_gripper = None
         self.done = False
-
-        # 当前 state 对应的一段轨迹
         self.motion_start_pos = None
         self.motion_start_orn = None
         self.motion_target_pos = None
         self.motion_target_orn = None
-
-        # 抓取参考
         self.last_grasp_pose = None
         self.last_grasp_orn = None
-
         self.prepare_state(self.state)
+
 
     def make_scene(self, 
                    env_mesh_path        = None,
@@ -214,7 +122,23 @@ class PickUpSim(object):
                    randomize_campose = True,
                    cam_xyz_jit  = 0.004,
                    cam_eul_jit  = 0.002,
+                   randomize_fisheye_cam = True,
+                   fisheye_eyz_jit = 0.005,
+                   fisheye_eul_jit = 0.002,
+                   randomize_camera_intrinsic = True,
+                   agentview_focal_scale_range = (0.88, 1.15),
+                   agentview_principal_jit_px = 18.0,
+                   eye_focal_scale_range = (0.90, 1.12),
+                   eye_principal_jit_px = 8.0,
                    randomize_image_noise = True,
+                   randomize_robot_texture = True,
+                   robot_texture_patterns = ("checkers", "gradient", "noise", "plain"),
+                   robot_texture_size = 128,
+                   robot_texture_per_link = True,
+                   robot_texture_specular_range = (0.02, 0.25),
+                   robot_original_texture_prob = 0.10,
+                   skybox_texture_patterns = ("checkers", "gradient", "noise", "plain"),
+                   skybox_texture_size = 256,
                    # manipulated object color / material randomization
                    randomize_object_color = True,
                    object_color_mode = "bounded",  # "bounded" or "recolor"
@@ -273,6 +197,24 @@ class PickUpSim(object):
             self.lightingDR.sample_lighting_randomization()
         else:
             self.lightingDR.reset_to_default()
+
+        self._create_randomized_skybox(
+            patterns=skybox_texture_patterns,
+            texture_size=skybox_texture_size,
+        )
+
+        if randomize_robot_texture:
+            self.robot_texture_cfg = self.robotTextureDR.sample_and_apply_robot_texture_randomization(
+                body_id=self.panda,
+                patterns=robot_texture_patterns,
+                texture_size=robot_texture_size,
+                per_link=robot_texture_per_link,
+                specular_range=robot_texture_specular_range,
+                alpha=None,
+                original_texture_prob=robot_original_texture_prob,
+            )
+        else:
+            self.robotTextureDR.reset(body_id=self.panda, restore_original=True)
         
         if randomize_objpose:
             objPose, objOrn = self.objposeDR.sample_SE3_randomization(
@@ -287,9 +229,11 @@ class PickUpSim(object):
             objOrn = self.bullet_client.getQuaternionFromEuler(np.array(obj_euler_base))
 
         if randomize_image_noise:
-            self.ImgNoiseDR.sample_image_noise_randomization()
+            self.agentviewImgDR.sample_image_noise_randomization()
+            self.eyeImgDR.sample_image_noise_randomization()
         else:
-            self.ImgNoiseDR.reset()
+            self.agentviewImgDR.reset()
+            self.eyeImgDR.reset()
 
         # Background scene mesh pose and invisible collision-plane height.
         #
@@ -354,6 +298,46 @@ class PickUpSim(object):
         else:
             self.extrinsic_cam = self.agentview_base_extrinsic_cam.copy()
 
+        if randomize_fisheye_cam:
+            self.T_eye_parent_cam = self.fisheyeCamDR.sample_SE3_randomization(
+                pos=self.T_eye_base_parent_cam[:3, 3],
+                orn=quat_from_rotation_matrix(self.T_eye_base_parent_cam[:3, :3]),
+                x_jitter_range=fisheye_eyz_jit,
+                y_jitter_range=fisheye_eyz_jit,
+                z_jitter_range=fisheye_eyz_jit,
+                x_euler_jitter_range=fisheye_eul_jit,
+                y_euler_jitter_range=fisheye_eul_jit,
+                z_euler_jitter_range=fisheye_eul_jit,
+                get_matrix=True,
+            )
+        else:
+            self.T_eye_parent_cam = self.T_eye_base_parent_cam.copy()
+
+        if randomize_camera_intrinsic:
+            self.agentview_intrinsic = self.camIntrinsicDR.sample_intrinsic_randomization(
+                self.agentview_base_intrinsic,
+                focal_scale_range=agentview_focal_scale_range,
+                principal_jit_px=agentview_principal_jit_px,
+                width=self.agentview_width,
+                height=self.agentview_height,
+            )
+            self.eye_K = self.camIntrinsicDR.sample_intrinsic_randomization(
+                self.eye_base_K,
+                focal_scale_range=eye_focal_scale_range,
+                principal_jit_px=eye_principal_jit_px,
+                width=self.eye_raw_width,
+                height=self.eye_raw_height,
+            )
+        else:
+            self.agentview_intrinsic = self.agentview_base_intrinsic.copy()
+            self.eye_K = self.eye_base_K.copy()
+
+        self.eye_fisheye_remap = self.build_eye_fisheye_remap(
+            out_width=self.eye_obs_width,
+            out_height=self.eye_obs_height,
+            face_size=self.eye_face_size,
+        )
+
         # Load background / outlier scene as visual-only.
         self.env_mesh = load_models(
             self.bullet_client,
@@ -416,7 +400,7 @@ class PickUpSim(object):
                 robot_body_id=self.panda,
                 robot_base_offset=self.offset,
                 planned_waypoints=self.get_state_machine_ee_waypoints(),
-                render_agentview_fn=self.get_agentview_image,
+                render_agentview_fn=lambda: self.get_agentview_image(segmentation=True),
                 end_effector_index=pandaEndEffectorIndex,
                 ik_lower_limits=ll,
                 ik_upper_limits=ul,
@@ -559,88 +543,6 @@ class PickUpSim(object):
         grasp_orn = self.get_fixed_normal_grasp_orn(raw_grasp_orn)
 
         return np.array(grasp_pose, dtype=float), np.array(grasp_orn, dtype=float)
-    
-    def get_ee_pose(self):
-        link_state = self.bullet_client.getLinkState(
-            self.panda, pandaEndEffectorIndex, computeForwardKinematics=True
-        )
-        return np.array(link_state[4], dtype=float), np.array(link_state[5], dtype=float)
-    
-
-    def gripper_state_to_width(self, state):
-        """Map binary gripper state to simulated Panda finger width."""
-        state = float(state)
-        return self.gripper_open_width if state >= 0.5 else self.gripper_closed_width
-
-    def gripper_width_to_state(self, width):
-        """Map measured simulated finger width back to binary gripper state."""
-        width = float(width)
-        return self.GRIPPER_OPEN if width >= self.gripper_state_threshold_width else self.GRIPPER_CLOSED
-
-    def set_gripper_width(self, opening):
-        """Low-level simulator command. Policy/action should not call this directly."""
-        self.finger_target = float(opening)
-        for i in [9, 10]:
-            self.bullet_client.setJointMotorControl2(
-                self.panda,
-                i,
-                self.bullet_client.POSITION_CONTROL,
-                targetPosition=self.finger_target,
-                force=self.gripper_force,
-            )
-
-    def set_gripper_state(self, state):
-        """High-level binary gripper command: 1=open, 0=closed."""
-        self.target_gripper = self.GRIPPER_OPEN if float(state) >= 0.5 else self.GRIPPER_CLOSED
-        self.set_gripper_width(self.gripper_state_to_width(self.target_gripper))
-
-    def set_gripper(self, command):
-        """Compatibility wrapper.
-
-        Accepts the new binary command 0/1 and the old width command such as
-        0.04. New policy/action code should call set_gripper_state() directly.
-        """
-        command = float(command)
-        if command in (self.GRIPPER_CLOSED, self.GRIPPER_OPEN):
-            self.set_gripper_state(command)
-        else:
-            self.set_gripper_width(command)
-
-    def solve_ik_and_apply(self, target_pos, target_orn):
-        current_q = self.get_current_arm_joints()
-
-        jointPoses = self.bullet_client.calculateInverseKinematics(
-            self.panda,
-            pandaEndEffectorIndex,
-            target_pos.tolist(),
-            target_orn.tolist(),
-            ll, ul, jr, current_q,
-            maxNumIterations=50,
-        )
-        for i in range(pandaNumDofs):
-            self.bullet_client.setJointMotorControl2(
-                self.panda,
-                i,
-                self.bullet_client.POSITION_CONTROL,
-                targetPosition=jointPoses[i],
-                force=self.arm_force,
-            )
-  
-    def setJoint(self, jointPoses):
-        for i in range(pandaNumDofs):
-          self.bullet_client.setJointMotorControl2(
-              self.panda,
-              i,
-              self.bullet_client.POSITION_CONTROL,
-              targetPosition=jointPoses[i],
-              force=self.arm_force,
-          )
-    def get_current_arm_joints(self):
-        q = []
-        for i in range(pandaNumDofs):
-            js = self.bullet_client.getJointState(self.panda, i)
-            q.append(js[0])
-        return q
 
 
     def prepare_state(self, state):
@@ -769,149 +671,6 @@ class PickUpSim(object):
 
         action = np.concatenate([self.target_pos, self.target_orn, gripper], axis=0).astype(np.float32)
         return action
-
-
-    def apply_image_noise(self, rgb):
-        return self.ImgNoiseDR.apply_image_noise(rgb)
-
-
-    def render_camera(self, width, height, view_matrix, proj_matrix):
-        light_cfg = self.lightingDR.light_cfg
-
-        w, h, rgba, depth, seg = self.bullet_client.getCameraImage(
-            width=width,
-            height=height,
-            viewMatrix=view_matrix,
-            projectionMatrix=proj_matrix,
-            renderer=self.bullet_client.ER_BULLET_HARDWARE_OPENGL,
-            lightDirection=light_cfg["lightDirection"],
-            lightColor=light_cfg["lightColor"],
-            lightDistance=light_cfg["lightDistance"],
-            lightAmbientCoeff=light_cfg["lightAmbientCoeff"],
-            lightDiffuseCoeff=light_cfg["lightDiffuseCoeff"],
-            lightSpecularCoeff=light_cfg["lightSpecularCoeff"],
-            shadow=light_cfg["shadow"],
-        )
-
-        rgba = np.asarray(rgba, dtype=np.uint8).reshape(h, w, 4).copy()
-        depth = np.asarray(depth, dtype=np.float32).reshape(h, w)
-        seg = np.asarray(seg, dtype=np.int64).reshape(h, w)
-
-        # DIRECT/headless change sky to pure black
-
-        bg_mask = seg < 0
-        rgba[bg_mask, :3] = 0
-        rgba[bg_mask, 3] = 255
-
-        rgb = rgba[..., :3]
-        rgb = self.apply_image_noise(rgb)
-        rgba[..., :3] = rgb
-
-
-        return w, h, rgba, depth, seg
-
-    def get_cropped_agentview_image(self, out_size=224):
-        _, _, rgba, _, _ = self.get_agentview_image()
-        rgb = rgba[..., :3]
-        cropped_rgb = resize_rgb(rgb, out_size)
-        return cropped_rgb
-
-    def get_agentview_image(self):
-        projectionMatrix = cvK2BulletP(self.agentview_base_intrinsic, 
-                                       self.agentview_width, self.agentview_height, 
-                                       self.agentview_near, self.agentview_far)
-        
-        viewMatrix = cvPose2BulletView(self.extrinsic_cam)
-
-        return self.render_camera(self.agentview_width, self.agentview_height, viewMatrix, projectionMatrix)
-
-    def direct_get_agent_view(self, out_size=224):
-        """
-        Directly render agent view at out_size x out_size.
-
-        This approximates:
-            get_agentview_image() at 960x540
-            -> cv2.resize(..., (out_size, out_size), interpolation=cv2.INTER_AREA)
-
-        Because your resize_rgb directly stretches 960x540 to 224x224,
-        we scale fx, cx by out_size / 960 and fy, cy by out_size / 540.
-        """
-        W0 = self.agentview_width
-        H0 = self.agentview_height
-
-        W = out_size
-        H = out_size
-
-        near = self.agentview_near
-        far = self.agentview_far
-
-        extrinsic_cam = self.extrinsic_cam.copy()
-        intrinsic_960x540 = self.agentview_base_intrinsic.copy()
-
-        sx = W / W0
-        sy = H / H0
-
-        intrinsic = intrinsic_960x540.copy()
-        intrinsic[0, 0] *= sx  # fx
-        intrinsic[0, 2] *= sx  # cx
-        intrinsic[1, 1] *= sy  # fy
-        intrinsic[1, 2] *= sy  # cy
-
-        projectionMatrix = cvK2BulletP(intrinsic, W, H, near, far)
-        viewMatrix = cvPose2BulletView(extrinsic_cam)
-
-        _, _, rgba, _, _ = self.render_camera(W, H, viewMatrix, projectionMatrix)
-
-        rgb = rgba[..., :3]
-        return rgb.astype(np.uint8)
-
-  
-    def get_eye_in_hand_image(self, width=224, height=224):
-        camera_link = 8  # panda_hand
-
-        link_state = self.bullet_client.getLinkState(
-            self.panda,
-            camera_link,
-            computeForwardKinematics=True
-        )
-
-        link_pos = np.array(link_state[4], dtype=np.float32)
-        link_quat = np.array(link_state[5], dtype=np.float32)
-
-        rot = np.array(
-            self.bullet_client.getMatrixFromQuaternion(link_quat),
-            dtype=np.float32
-        ).reshape(3, 3)
-
-        # camera mounting
-        local_offset = np.array([
-            0.05,     # 相机在 wrist 上方5cm
-            0.0,     
-            0.05     # 相机在wrist前方1cm
-        ], dtype=np.float32)
-
-        cam_pos = link_pos + rot @ local_offset
-        # 相机lookat方向
-        cam_forward = rot @ np.array([0, 0, 1], dtype=np.float32)
-        cam_up = rot @ np.array([0, -1, 0], dtype=np.float32)
-
-        target = cam_pos + 0.2 * cam_forward
-
-        view = self.bullet_client.computeViewMatrix(
-            cameraEyePosition=cam_pos.tolist(),
-            cameraTargetPosition=target.tolist(),
-            cameraUpVector=cam_up.tolist()
-        )
-
-        proj = self.bullet_client.computeProjectionMatrixFOV(
-            fov= 160.0,
-            aspect=float(width) / float(height),
-            nearVal=0.001,
-            farVal=2.0
-        )
-
-        _, _, rgba, _, _ = self.render_camera(width, height, view, proj)
-        return rgba[..., :3]
     
 
     def is_success(self, lift_height_threshold=0.08, require_contact=True):
@@ -938,15 +697,3 @@ class PickUpSim(object):
         grasped = len(contacts) > 0
 
         return bool(lifted and grasped)
-
-    def enable_high_quality_rendering(self):
-        try:
-            self.bullet_client.configureDebugVisualizer(
-                self.bullet_client.COV_ENABLE_SHADOWS, 1
-            )
-            self.bullet_client.configureDebugVisualizer(
-                self.bullet_client.COV_ENABLE_RENDERING, 1
-            )
-            print("Enabled high quality rendering.")
-        except Exception:
-            pass

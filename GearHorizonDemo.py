@@ -18,7 +18,7 @@ def gear_asset(name):
     }
 
 
-p.connect(p.GUI)
+cid = p.connect(p.DIRECT)
 p.setAdditionalSearchPath(pybullet_data.getDataPath())
 time_step = 1.0 / 120.0
 p.setTimeStep(time_step)
@@ -26,9 +26,11 @@ p.setGravity(0.0, 0.0, -9.8)
 
 sim = GearHorizonSim(
     p,
+    cid,
+    use_egl=True,
     offset=[0.0, 0.0, 0.0],
     control_dt=time_step,
-    seed=64,
+    seed=46,
     randomize_initial_ee_pose=True,
 )
 
@@ -96,7 +98,7 @@ sim.make_scene(
 
     # Keep AssemblySim's post-grasp pose randomization, but use a conservative
     # range so the extracted gear does not get teleported into the support pin.
-    fix_gear_to_gripper=False,
+    fix_gear_to_gripper=True,
     randomize_object_in_hand_pose=True,
     object_in_hand_x_jit=0.002,
     object_in_hand_y_jit=0.002,

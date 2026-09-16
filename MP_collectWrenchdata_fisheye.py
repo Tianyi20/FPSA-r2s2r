@@ -170,9 +170,9 @@ def collect_episode_in_worker(
         wrench_mesh_path = "data/objects/wrench/wrench_v3/wrench_attached_v3.obj",
         clipper_obj_path   = "data/objects/clipper/clipper_v3/clipper_v3.obj",
         initial_grasp_path = "data/objects/wrench/wrench_v2/wrench_engage.yaml",
-        if_FPSA = False,
-        fpsa_aug_root = "./data/objects/bracket/fpsa_aug_outputs",
-        fpsa_include_base = True,
+        if_FPSA_tool = False,
+        fpsa_tool_aug_root = "./data/objects/bracket/fpsa_aug_outputs",
+        fpsa_tool_include_base = True,
         obj_pose_base = [0.75, -0.05, 0.24],
         obj_euler_base = [0.0, 0.0, 0.0],# screw is a hexagon, 0-60 covers all space
         randomize_lighting= True,
