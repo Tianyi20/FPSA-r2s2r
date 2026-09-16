@@ -308,7 +308,7 @@ class TextureDR:
         return rgba
 
     # ------------------------------- public API -------------------------------
-    def sample_and_apply_robot_texture_randomization(
+    def sample_and_apply_texture_randomization(
         self,
         body_id,
         patterns=None,
@@ -319,10 +319,10 @@ class TextureDR:
         alpha=None,
         original_texture_prob=0.10,
     ):
-        """Apply procedural textures to a robot body.
+        """Apply procedural textures to a PyBullet body.
 
-        Pass only the robot body id here. Task objects and rigid tools are not
-        touched unless the caller explicitly passes those body ids.
+        Only the explicitly passed body is modified. Callers remain responsible
+        for deciding which scene bodies should receive texture randomization.
 
         original_texture_prob gives an episode-level chance of keeping the
         body's currently loaded visual appearance unchanged. The sampled
@@ -400,6 +400,29 @@ class TextureDR:
         }
         self.last_cfg = cfg
         return cfg
+
+    def sample_and_apply_robot_texture_randomization(
+        self,
+        body_id,
+        patterns=None,
+        texture_size=128,
+        per_link=True,
+        link_indices=None,
+        specular_range=(0.02, 0.25),
+        alpha=None,
+        original_texture_prob=0.10,
+    ):
+        """Backward-compatible robot-specific entry point."""
+        return self.sample_and_apply_texture_randomization(
+            body_id=body_id,
+            patterns=patterns,
+            texture_size=texture_size,
+            per_link=per_link,
+            link_indices=link_indices,
+            specular_range=specular_range,
+            alpha=alpha,
+            original_texture_prob=original_texture_prob,
+        )
 
     def reset(self, body_id=None, restore_original=False):
         """Reset stored config, optionally restoring the cached original texture."""

@@ -7,30 +7,25 @@ import pybullet_data
 
 from GearSim import GearSim
 
-import pkgutil
 
-
-p.connect(p.GUI)
+cid = p.connect(p.DIRECT)
 p.setAdditionalSearchPath(pybullet_data.getDataPath())
-# egl = pkgutil.get_loader('eglRenderer')
-# if (egl):
-#     pluginId = p.loadPlugin(egl.get_filename(), "_eglRendererPlugin")
-# else:
-#     pluginId = p.loadPlugin("eglRendererPlugin")
 
 time_step = 1.0 / 120.0
 p.setTimeStep(time_step)
 p.setGravity(0.0, 0.0, -9.8)
 
-sim = GearSim(
+Sim = GearSim(
     p,
+    cid,
+    use_egl=True,
     offset=[0.0, 0.0, 0.0],
     control_dt=time_step,
-    seed=1222,
+    seed=51,
     randomize_initial_ee_pose=True,
 )
 
-sim.make_scene(
+Sim.make_scene(
     env_mesh_path="./data/background/repaired_table/tabletop.obj",
     gear_path="./data/objects/gear_extraction/gear/gear.obj",
     supportor_path="./data/objects/gear_extraction/supportor/supportor.obj",
@@ -39,7 +34,7 @@ sim.make_scene(
     supportor_collision_path=None,
 
     if_FPSA_gear=True,
-    fpsa_gear_aug_root="./data/objects/gear_extraction/gear/Gear_aug_outputs_uniform_scaling_baseline",
+    fpsa_gear_aug_root="./data/objects/gear_extraction/gear/Gear_aug_outputs",
     fpsa_gear_include_base=True,
 
     # The gear origin is located at supportor-local (0, 0, 0.31).
@@ -93,8 +88,8 @@ sim.make_scene(
 
     # Keep AssemblySim's post-grasp pose randomization, but use a conservative
     # range so the extracted gear does not get teleported into the support pin.
-    fix_gear_to_gripper=True,
-    randomize_object_in_hand_pose=True,
+    fix_gear_to_gripper=False,
+    randomize_object_in_hand_pose=False,
     object_in_hand_x_jit=0.002,
     object_in_hand_y_jit=0.002,
     object_in_hand_z_jit=0.002,
@@ -104,34 +99,38 @@ sim.make_scene(
     object_in_hand_debug=False,
 )
 
-sim.enable_high_quality_rendering()
+Sim.enable_high_quality_rendering()
 
 sim_step = 0
 record_idx = 0
 record_every_n_sim_steps = 12
 
 try:
-    while not sim.done:
+    while (not Sim.done):
         p.stepSimulation()
-        sim.step()
+        Sim.step()
         sim_step += 1
-        time.sleep(0.01)
-
         if sim_step % record_every_n_sim_steps == 0:
             start = time.time()
 
-            # eye_rgb = sim.get_eye_in_hand_image()
-            # RGB_agent = sim.direct_get_agent_view()
-            # cv2.imwrite("temp_fisheye.png",cv2.cvtColor(eye_rgb, cv2.COLOR_RGB2BGR))
-            # cv2.imwrite("temp_agentview.png",cv2.cvtColor(RGB_agent, cv2.COLOR_RGBA2BGRA))
+            # RGB = Sim.get_eye_in_hand_image()
+            # RGB_agent = Sim.direct_get_agent_view()
+            # result = Sim.get_agentview_image()
+            # w, h, RGB_agent, depth, seg = result
+            obs = Sim.collect_observation(direct= False,
+                                          use_eye_in_hand= True)
+            cv2.imwrite("temp_fisheye.png", cv2.cvtColor(obs["robot0_eye_in_hand_image"], cv2.COLOR_RGB2BGR))
+            cv2.imwrite("temp_agentview.png", cv2.cvtColor(obs["agentview_image"], cv2.COLOR_RGBA2BGRA))
 
             stop = time.time()
             print("renderImage %f" % (stop - start))
 
             record_idx += 1
-            print(record_idx, sim.state, sim.is_success(debug=False))
+            # print(obs["robot0_gripper_qpos"])
+            print(record_idx)
+            print(Sim.is_success(debug= False))
 
-    print(sim.is_success(require_done=True, return_info=True, debug=True))
+        #Sim.collect_action()
 
 except KeyboardInterrupt:
     print("Stopped by user")

@@ -7,7 +7,7 @@ _target_: diffusion_policy.workspace.PhyDomain_AgentImage_workspace.PhyAgentImag
 
 task_name: ${task.name}
 shape_meta: ${task.shape_meta}
-exp_name: "default"
+exp_name: "baseline"
 
 horizon: 16
 n_obs_steps: 2

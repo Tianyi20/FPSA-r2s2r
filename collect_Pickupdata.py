@@ -60,7 +60,7 @@ def collect_one_episode(sim :PickUpSim,
 
 
 if __name__ == "__main__":
-    p.connect(p.DIRECT)
+    cid = p.connect(p.DIRECT)
     # turn off GUI shadows 
     # seed
     np.random.seed(42)
@@ -82,7 +82,14 @@ if __name__ == "__main__":
         episode_dir = BASE_DIR / f"episode_{ep:06d}"
         episode_dir.mkdir(parents=True, exist_ok=True)
 
-        Sim = PickUpSim(p, offset=[0, 0, 0], control_dt = timeStep, seed = _seed)
+        Sim = PickUpSim(
+            p,
+            cid,
+            use_egl=True,
+            offset=[0, 0, 0],
+            control_dt=timeStep,
+            seed=_seed,
+        )
 
         Sim.make_scene(
             env_mesh_path= "./data/background/repaired_table/tabletop.obj",

@@ -1671,7 +1671,7 @@ class ShapeAugmentor:
             "01_original_wrench_ghost",
             _mesh(self.V, [0.45, 0.46, 0.48, 1.0]),
             _material(
-                [0.45, 0.46, 0.48, 0.85],
+                [0.45, 0.46, 0.48, 0.55],
                 "defaultLitTransparency",
                 0.05,
                 0.75,
@@ -1682,7 +1682,7 @@ class ShapeAugmentor:
             "02_deformed_wrench",
             _mesh(self.V_opt, [0.45, 0.46, 0.48, 1.0]),
             _material(
-                [0.45, 0.46, 0.48, 0.85],
+                [0.45, 0.46, 0.48, 0.55],
                 "defaultLitTransparency",
                 0.05,
                 0.75,

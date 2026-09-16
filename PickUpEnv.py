@@ -81,6 +81,8 @@ class PickUpEnv(gym.Env):
 
         self.sim = PickUpSim(
             bullet_client=self._pybullet_client,
+            cid=self._pybullet_client._client,
+            use_egl=True,
             control_dt = 1. / 120.,
             offset=[0, 0, 0],
             seed=self._seed,

@@ -1,13 +1,13 @@
 defaults:
   - _self_
-  - task: wrench_engagement
+  - task: bracket_pickup
 
 name: train_Phy_AgentOnly_image
 _target_: diffusion_policy.workspace.PhyDomain_AgentImage_workspace.PhyAgentImageWorkspace
 
 task_name: ${task.name}
 shape_meta: ${task.shape_meta}
-exp_name: "default"
+exp_name: "baseline_scaling"
 
 horizon: 16
 n_obs_steps: 2

@@ -63,7 +63,7 @@ class CollectorConfig:
 
 def default_base_dir() -> Path:
     run_time = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return Path("/mnt/storage/DP_data/fpsa_bracket") / run_time / "episodes"
+    return Path("/mnt/storage/DP_data/baseline_bracket") / run_time / "episodes"
 
 
 def build_scene_kwargs() -> Dict[str, Any]:
@@ -72,7 +72,7 @@ def build_scene_kwargs() -> Dict[str, Any]:
         "manipulated_obj_path": "./data/objects/bracket/bracket_texture/bracket.obj",
         "initial_grasp_path": "./data/objects/bracket/bracket_texture/bracket_grasp.yaml",
         "if_FPSA": True,
-        "fpsa_aug_root": "./data/objects/bracket/fpsa_aug_outputs",
+        "fpsa_aug_root": "data/objects/bracket/fpsa_aug_outputs_uniform_scaling_baseline",
         "fpsa_include_base": True,
         "obj_pose_base": [0.55, 0.0, 0.1],
         "obj_euler_base": [0.0, 0.0, 0.0],
@@ -195,7 +195,14 @@ def collect_episode_in_worker(
         pass
 
     np.random.seed(seed)
-    sim = PickUpSim(client, offset=[0, 0, 0], control_dt=cfg.time_step, seed=seed)
+    sim = PickUpSim(
+        client,
+        client._client,
+        use_egl=True,
+        offset=[0, 0, 0],
+        control_dt=cfg.time_step,
+        seed=seed,
+    )
     sim.make_scene(**build_scene_kwargs())
     sim.enable_high_quality_rendering()
 

@@ -243,8 +243,8 @@ def collect_dataset_from_phydomain_parallel(
 
 
 if __name__ == "__main__":
-    data_root = "/mnt/storage/DP_data/Assembly/20260718_203133/episodes"
-    out_path = "./data/DP_data/Assembly/Assembly.zarr"
+    data_root = "/mnt/storage/DP_data/baseline_gear/20260813_193855/episodes"
+    out_path = "./data/DP_data_baseline/BaselineGear/Gear.zarr"
 
     buffer = collect_dataset_from_phydomain_parallel(
         data_root,

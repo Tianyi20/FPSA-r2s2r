@@ -1,4 +1,4 @@
-from WrenchSim_GPU import WrenchSim
+from WrenchSim import WrenchSim
 import pybullet as p
 import os
 from episode_writer import EpisodeWriter
@@ -30,7 +30,7 @@ Sim.make_scene(
     clipper_obj_path   = "data/objects/clipper/clipper_v3/clipper_v3.obj",
     initial_grasp_path = "data/objects/screw/wrench_engage.yaml",
     if_FPSA_tool = True,
-    fpsa_tool_aug_root = "data/objects/wrench/wrench_aug_outputs_uniform_scaling_baseline",
+    fpsa_tool_aug_root = "data/objects/wrench/wrench_aug_outputs",
     fpsa_tool_include_base = False,
     wrench_collision_path = None,
     base_wrench_to_tcp_pos = (0.06989, 0.0, 0.0),
@@ -104,7 +104,7 @@ try:
             # RGB_agent = Sim.direct_get_agent_view()
             # result = Sim.get_agentview_image()
             # w, h, RGB_agent, depth, seg = result
-            obs = Sim.collect_observation(direct= True,
+            obs = Sim.collect_observation(direct= False,
                                           use_eye_in_hand= True)
             cv2.imwrite("temp_fisheye.png", cv2.cvtColor(obs["robot0_eye_in_hand_image"], cv2.COLOR_RGB2BGR))
             cv2.imwrite("temp_agentview.png", cv2.cvtColor(obs["agentview_image"], cv2.COLOR_RGBA2BGRA))

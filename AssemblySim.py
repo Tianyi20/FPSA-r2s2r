@@ -1,23 +1,13 @@
-import time
-import cv2
-import gym
 import numpy as np
 import math
 import pybullet_data
-from VisualDR import (
-    LightingDR, DistractorDR, PoseDR, ObjectColorDR,
-    ImgNoiseDR, IntrinsicDR, TextureDR, FPSAObjectDR
-)
+from VisualDR import FPSAObjectDR, PoseDR
 from pybullet_utility import (
     load_models,
     coacd_convex_decomposition,
     get_com,
     get_true_PositionAndOrientation,
-    get_COM_PositionAndOrientation,
-    quat_diff_rotvec,
     quat_slerp,
-    cvK2BulletP,
-    cvPose2BulletView
 )
 
 from utility import (
@@ -29,6 +19,7 @@ from utility import (
 
 from icecream import ic
 from scipy.spatial.transform import Rotation as R
+from BaseSimulation import BaseSimulation
 
 useNullSpace = 1
 ikSolver = 0
@@ -53,217 +44,43 @@ jointPositions = [
 rp = jointPositions
 
 
-class AssemblySim(object):
-    def __init__(self, bullet_client, offset, 
-                 control_dt = 1.0 / 120.0, seed = 42,
-                 randomize_initial_ee_pose = True,
-                 initial_ee_x_jit = 0.04,
-                 initial_ee_y_jit = 0.05,
-                 initial_ee_z_jit = 0.05,
-                 initial_ee_eul_jit = 0.12):
-        self.bullet_client = bullet_client
-        self.bullet_client.setPhysicsEngineParameter(solverResidualThreshold=0)
-
-        # Visual domain randomizers. Each randomizer owns its own RNG and state.
-        # Keep bullet_client inside every module so each multiprocessing worker can
-        # create an independent PickUpSim / VisualDR stack.
-        self.lightingDR = LightingDR(self.bullet_client, seed=seed)
-
-        # Camera-specific image-level DR. Keep scene-level randomization shared
-        # across cameras, but model each camera's own ISP / white balance /
-        # exposure / gamma / sensor noise with independent RNG states.
-        self.agentviewImgDR = ImgNoiseDR(
-            self.bullet_client,
+class AssemblySim(BaseSimulation):
+    def __init__(
+        self,
+        bullet_client,
+        cid,
+        use_egl=True,
+        offset=(0.0, 0.0, 0.0),
+        control_dt=1.0 / 120.0,
+        seed=42,
+        randomize_initial_ee_pose=True,
+        initial_ee_x_jit=0.04,
+        initial_ee_y_jit=0.05,
+        initial_ee_z_jit=0.05,
+        initial_ee_eul_jit=0.12,
+    ):
+        super().__init__(
+            bullet_client=bullet_client,
+            cid=cid,
+            use_egl=use_egl,
+            offset=offset,
+            control_dt=control_dt,
             seed=seed,
-            camera_name="agentview",
+            joint_positions=jointPositions,
+            randomize_initial_ee_pose=randomize_initial_ee_pose,
+            initial_ee_x_jit=initial_ee_x_jit,
+            initial_ee_y_jit=initial_ee_y_jit,
+            initial_ee_z_jit=initial_ee_z_jit,
+            initial_ee_eul_jit=initial_ee_eul_jit,
+            eye_far=2.5,
         )
-        self.eyeImgDR = ImgNoiseDR(
-            self.bullet_client,
-            seed=seed + 1000,
-            camera_name="eye_in_hand",
-        )
-        # Backward-compatible alias for any old external debug code.
-        self.ImgNoiseDR = self.agentviewImgDR
-
         self.parentPoseDR = PoseDR(self.bullet_client, seed=seed)
-        self.childPoseDR = PoseDR(self.bullet_client, seed=seed + 10)
-        # Backward-compatible alias used by some external debug code.
         self.objposeDR = self.parentPoseDR
-        self.camposeDR  = PoseDR(self.bullet_client, seed=seed)
-        self.outsceneDR = PoseDR(self.bullet_client, seed=seed)
-        self.collplaneDR = PoseDR(self.bullet_client, seed=seed)
-        self.distractorDR = DistractorDR(self.bullet_client, seed=seed)
-        self.objectColorDR = ObjectColorDR(self.bullet_client, seed=seed)
-        self.robotTextureDR = TextureDR(self.bullet_client, seed=seed + 4000)
-        self.fisheyeCamDR = PoseDR(self.bullet_client, seed=seed)
-        self.initialEePoseDR = PoseDR(self.bullet_client, seed=seed + 2000)
-        self.camIntrinsicDR = IntrinsicDR(seed=seed + 3000)
-        # Post-grasp object-in-hand pose randomization. The nominal grasp target
-        # remains fixed; only the parent pose relative to the EE is perturbed
-        # after the gripper closes.
+        self.childPoseDR = PoseDR(self.bullet_client, seed=seed + 10)
         self.objectInHandPoseDR = PoseDR(self.bullet_client, seed=seed + 5000)
-        # Backward-compatible alias for external code that still references it.
         self.fpsaObjectDR = FPSAObjectDR(seed=seed + 6000)
-
-        self.offset = np.array(offset)
-        self.control_dt = control_dt
-        self.t = 0.0
-        # Set GUI's Sky to white, only influence GUI
-        self.bullet_client.configureDebugVisualizer(rgbBackground=[1, 1, 1])
-
-        # Based Agent-view camera calibration / pose state.
-        self.agentview_width = 960
-        self.agentview_height = 540
-        self.agentview_near = 0.02
-        self.agentview_far = 2.0
-        self.agentview_base_extrinsic_cam = np.array([
-            [-0.808,   0.3283, -0.4892,  0.8758],
-            [ 0.5837,  0.3327, -0.7407,  0.6006],
-            [-0.0804, -0.884,  -0.4604,  0.4729],
-            [ 0.0,     0.0,     0.0,     1.0   ],
-        ], dtype=np.float32)
-        self.agentview_base_intrinsic = np.array([
-            [691.7508,   0.0,     486.7637],
-            [  0.0,    692.2195, 273.4784],
-            [  0.0,      0.0,       1.0   ],
-        ], dtype=np.float32)
-        self.agentview_intrinsic = self.agentview_base_intrinsic.copy()
-
-        # Eye-in-hand camera calibration: equidistant / Kannala-Brandt 4 (KB4).
-        # The real camera is 640x480, but the policy consumes a 224x224 image.
-        # Therefore we render a low-res cubemap and directly remap it into the
-        # final 224x224 KB4 fisheye observation.
-        self.eye_raw_width = 640
-        self.eye_raw_height = 480
-        self.eye_obs_width = 224
-        self.eye_obs_height = 224
-        self.eye_face_size = 256  # use 320 for a little sharper image, 512 for debugging
-        self.eye_near = 0.005
-        self.eye_far = 1.0
-
-        self.eye_base_K = np.array([
-            [242.78325327,   0.0,        316.28355305],
-            [  0.0,        243.37493553, 211.80725024],
-            [  0.0,          0.0,          1.0],
-        ], dtype=np.float64)
-        self.eye_K = self.eye_base_K.copy()
-
-        self.eye_D = np.array(
-            [-0.04749038, 0.01991722, -0.02552236, 0.0084535],
-            dtype=np.float64,
-        )
-
-        # Calibration convention assumed here:
-        #   T_world_cam = T_world_eye_parent @ T_eye_parent_cam
-        # User-provided physical meaning: camera is mounted on the Franka
-        # panda_joint7 base coordinate, about +5.1 cm forward and -7.3 cm down.
-        self.T_eye_base_parent_cam = np.array([
-            [0, -1, 0,  0.05054945],
-            [1,  0, 0, -0.00619893],
-            [0,  0, 1,  0.01294445],
-            [0,  0, 0,  1.0],
-        ], dtype=np.float64)
-
-        self.eye_parent_link = 8
-    
-        # Five 90-degree faces cover this KB4 camera. The farthest rays are just
-        # beyond 90 degrees from optical axis, so the back face is unnecessary.
-        self.eye_face_names = ("pos_z", "pos_x", "neg_x", "pos_y", "neg_y")
-        self.eye_face_basis = self._build_eye_face_basis()
-        self.eye_face_proj_90 = self.bullet_client.computeProjectionMatrixFOV(
-            fov=90.0,
-            aspect=1.0,
-            nearVal=self.eye_near,
-            farVal=self.eye_far,
-        )
-        self.eye_fisheye_remap = self.build_eye_fisheye_remap(
-            out_width=self.eye_obs_width,
-            out_height=self.eye_obs_height,
-            face_size=self.eye_face_size,
-        )
-
-        # Gripper command convention for policy / real robot interface:
-        #   1.0 = open, 0.0 = closed.
-        # PyBullet still needs a physical finger width, so the binary state is
-        # converted to width only inside the simulator control layer.
-        self.GRIPPER_CLOSED = 0.0
-        self.GRIPPER_OPEN = 1.0
-        self.gripper_closed_width = 0.0
-        self.gripper_open_width = 0.04
-        self.gripper_state_threshold_width = 0.8 * (
-            self.gripper_open_width + self.gripper_closed_width
-        )
-        self.target_gripper = self.GRIPPER_OPEN
-        self.finger_target = self.gripper_open_width
-
-        # Fixed grasp orientation convention:
-        # local +Z of the end-effector is treated as the positive grasp normal.
-        # It is locked to a world-frame normal, so object yaw randomization
-        # (e.g. banana rotated by 180 deg) will not flip the gripper angle.
-        # Change these two vectors if the real gripper frame uses a different
-        # positive normal / in-plane tangent convention.
-        self.grasp_world_normal = np.array([0.0, 0.0, -1.0], dtype=float)
-        self.grasp_world_tangent = np.array([1.0, 0.0, 0.0], dtype=float)
-
-        self.safe_approach = 0.05
-        self.safe_grasp_offset = 0.05
-        self.arm_force = 200.0
         self.gripper_force = 200.0
 
-        flags = self.bullet_client.URDF_ENABLE_CACHED_GRAPHICS_SHAPES
-        base_orn = self.bullet_client.getQuaternionFromEuler([0, 0, 0])
-
-        ################## Load Panda robot #################
-        self.panda = self.bullet_client.loadURDF(
-            "franka_panda/panda_wristcam.urdf",
-            np.array([0, 0, 0]) + self.offset,
-            base_orn,
-            useFixedBase=True,
-            flags=flags,
-        )
-        c = self.bullet_client.createConstraint(
-            self.panda, 9, self.panda, 10,
-            jointType=self.bullet_client.JOINT_GEAR,
-            jointAxis=[1, 0, 0],
-            parentFramePosition=[0, 0, 0],
-            childFramePosition=[0, 0, 0]
-        )
-        self.bullet_client.changeConstraint(c, gearRatio=-1, erp=0.1, maxForce=100)
-
-        index = 0
-        for j in range(self.bullet_client.getNumJoints(self.panda)):
-            self.bullet_client.changeDynamics(self.panda, j, linearDamping=0, angularDamping=0)
-            info = self.bullet_client.getJointInfo(self.panda, j)
-            jointType = info[2]
-
-            if jointType == self.bullet_client.JOINT_PRISMATIC:
-                self.bullet_client.resetJointState(self.panda, j, jointPositions[index])
-                index += 1
-            if jointType == self.bullet_client.JOINT_REVOLUTE:
-                self.bullet_client.resetJointState(self.panda, j, jointPositions[index])
-                index += 1
-        # Home pose and joints. Optionally randomize around the initial gripper EE pose
-        # before caching home, so the whole state machine starts from this sampled pose.
-        base_ee_pos, base_ee_orn = self.get_ee_pose()
-        if randomize_initial_ee_pose:
-            init_ee_pos, init_ee_orn = self.initialEePoseDR.sample_SE3_randomization(
-                pos=base_ee_pos,
-                orn=base_ee_orn,
-                x_jitter_range=initial_ee_x_jit,
-                y_jitter_range=initial_ee_y_jit,
-                z_jitter_range=initial_ee_z_jit,
-                x_euler_jitter_range=initial_ee_eul_jit,
-                y_euler_jitter_range=initial_ee_eul_jit,
-                z_euler_jitter_range=initial_ee_eul_jit,
-            )
-            self.solve_ik_and_apply(init_ee_pos, init_ee_orn, input_frame="parent_ee", reset=True)
-
-        self.home_joint = np.array(self.get_current_arm_joints(), dtype=float)
-        self.home_ee_pos, self.home_ee_orn = self.get_ee_pose()
-        self.home_ee_pos = np.array(self.home_ee_pos, dtype=float)
-        self.home_ee_orn = np.array(self.home_ee_orn, dtype=float)
-
-        #########========= assembly state machine =========###################
         self.states = [
             "home",
             "move_pregrasp",
@@ -739,6 +556,8 @@ class AssemblySim(object):
                    robot_texture_per_link=True,
                    robot_texture_specular_range=(0.02, 0.25),
                    robot_original_texture_prob=0.10,
+                   skybox_texture_patterns=("checkers", "gradient", "noise", "plain"),
+                   skybox_texture_size=256,
                    randomize_object_color=True,
                    object_color_mode="bounded",
                    object_color_strength=0.35,
@@ -893,6 +712,11 @@ class AssemblySim(object):
             self.lightingDR.sample_lighting_randomization()
         else:
             self.lightingDR.reset_to_default()
+
+        self._create_randomized_skybox(
+            patterns=skybox_texture_patterns,
+            texture_size=skybox_texture_size,
+        )
 
         if randomize_robot_texture:
             self.robot_texture_cfg = self.robotTextureDR.sample_and_apply_robot_texture_randomization(
@@ -1150,7 +974,7 @@ class AssemblySim(object):
                 robot_body_id=self.panda,
                 robot_base_offset=self.offset,
                 planned_waypoints=self.get_state_machine_ee_waypoints(),
-                render_agentview_fn=self.get_agentview_image,
+                render_agentview_fn=lambda: self.get_agentview_image(segmentation=True),
                 end_effector_index=pandaEndEffectorIndex,
                 ik_lower_limits=ll,
                 ik_upper_limits=ul,
@@ -1288,34 +1112,6 @@ class AssemblySim(object):
         grasp_orn = self.get_fixed_normal_grasp_orn(raw_grasp_orn)
         return np.asarray(grasp_pos, dtype=float), np.asarray(grasp_orn, dtype=float)
 
-    def get_ee_pose(self):
-        link_state = self.bullet_client.getLinkState(
-            self.panda, pandaEndEffectorIndex, computeForwardKinematics=True
-        )
-        return np.asarray(link_state[4], dtype=float), np.asarray(link_state[5], dtype=float)
-
-    def gripper_state_to_width(self, state):
-        """Map binary gripper state to simulated Panda finger width."""
-        state = float(state)
-        return self.gripper_open_width if state >= 0.5 else self.gripper_closed_width
-
-    def gripper_width_to_state(self, width):
-        """Map measured simulated finger width back to binary gripper state."""
-        width = float(width)
-        return self.GRIPPER_OPEN if width >= self.gripper_state_threshold_width else self.GRIPPER_CLOSED
-
-    def set_gripper_width(self, opening):
-        """Low-level simulator command. Policy/action should not call this directly."""
-        self.finger_target = float(opening)
-        for i in [9, 10]:
-            self.bullet_client.setJointMotorControl2(
-                self.panda,
-                i,
-                self.bullet_client.POSITION_CONTROL,
-                targetPosition=self.finger_target,
-                force=self.gripper_force,
-            )
-
     def set_gripper_state(self, state):
         """High-level binary gripper command: 1=open, 0=closed.
 
@@ -1342,61 +1138,6 @@ class AssemblySim(object):
             self.set_gripper_width(
                 self.gripper_state_to_width(self.target_gripper)
             )
-
-    def set_gripper(self, command):
-        """Compatibility wrapper.
-
-        Accepts the new binary command 0/1 and the old width command such as
-        0.04. New policy/action code should call set_gripper_state() directly.
-        """
-        command = float(command)
-        if command in (self.GRIPPER_CLOSED, self.GRIPPER_OPEN):
-            self.set_gripper_state(command)
-        else:
-            self.set_gripper_width(command)
-
-    def solve_ik_and_apply(self, target_pos, target_orn, input_frame="ee", reset=False):
-        """Solve IK directly for the original Franka Panda end-effector frame."""
-        del input_frame
-        current_q = self.get_current_arm_joints()
-        jointPoses = self.bullet_client.calculateInverseKinematics(
-            self.panda,
-            pandaEndEffectorIndex,
-            np.asarray(target_pos, dtype=float).tolist(),
-            np.asarray(target_orn, dtype=float).tolist(),
-            ll,
-            ul,
-            jr,
-            current_q,
-            maxNumIterations=50,
-        )
-        for i in range(pandaNumDofs):
-            if reset:
-                self.bullet_client.resetJointState(self.panda, i, jointPoses[i])
-            self.bullet_client.setJointMotorControl2(
-                self.panda,
-                i,
-                self.bullet_client.POSITION_CONTROL,
-                targetPosition=jointPoses[i],
-                force=self.arm_force,
-            )
-        return np.asarray(jointPoses[:pandaNumDofs], dtype=float)
-
-    def setJoint(self, jointPoses):
-        for i in range(pandaNumDofs):
-          self.bullet_client.setJointMotorControl2(
-              self.panda,
-              i,
-              self.bullet_client.POSITION_CONTROL,
-              targetPosition=jointPoses[i],
-              force=self.arm_force,
-          )
-    def get_current_arm_joints(self):
-        q = []
-        for i in range(pandaNumDofs):
-            js = self.bullet_client.getJointState(self.panda, i)
-            q.append(js[0])
-        return q
 
 
     def offset_pos_along_local_axis(self, pos, quat_xyzw, local_axis, distance):
@@ -1593,445 +1334,6 @@ class AssemblySim(object):
             axis=0,
         ).astype(np.float32)
 
-    def _build_eye_face_basis(self):
-        """Return cubemap face frames in the OpenCV camera convention.
-
-        Camera convention used by cvPose2BulletView and the KB4 ray model:
-            +X right, +Y down, +Z forward.
-
-        Each 3x3 matrix R_cam_face has columns equal to the face camera local
-        x/y/z axes expressed in the original fisheye camera frame. Therefore:
-            ray_face = ray_cam @ R_cam_face
-        for row-vector rays.
-        """
-        return {
-            # front face: face frame equals fisheye camera frame
-            "pos_z": np.array([
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [0.0, 0.0, 1.0],
-            ], dtype=np.float64),
-
-            # right face: face +Z looks along camera +X
-            "pos_x": np.array([
-                [ 0.0, 0.0, 1.0],
-                [ 0.0, 1.0, 0.0],
-                [-1.0, 0.0, 0.0],
-            ], dtype=np.float64),
-
-            # left face: face +Z looks along camera -X
-            "neg_x": np.array([
-                [0.0, 0.0, -1.0],
-                [0.0, 1.0,  0.0],
-                [1.0, 0.0,  0.0],
-            ], dtype=np.float64),
-
-            # lower face in image coordinates: face +Z looks along camera +Y
-            "pos_y": np.array([
-                [1.0,  0.0, 0.0],
-                [0.0,  0.0, 1.0],
-                [0.0, -1.0, 0.0],
-            ], dtype=np.float64),
-
-            # upper face in image coordinates: face +Z looks along camera -Y
-            "neg_y": np.array([
-                [1.0, 0.0,  0.0],
-                [0.0, 0.0, -1.0],
-                [0.0, 1.0,  0.0],
-            ], dtype=np.float64),
-
-            # Available for debugging only. The 224 KB4 observation normally
-            # should not need it with this calibration.
-            "neg_z": np.array([
-                [-1.0, 0.0,  0.0],
-                [ 0.0, 1.0,  0.0],
-                [ 0.0, 0.0, -1.0],
-            ], dtype=np.float64),
-        }
-
-    def print_panda_link_info(self):
-        """Print PyBullet joint/link indices to verify eye_parent_link."""
-        for j in range(self.bullet_client.getNumJoints(self.panda)):
-            info = self.bullet_client.getJointInfo(self.panda, j)
-            joint_name = info[1].decode("utf-8") if isinstance(info[1], bytes) else str(info[1])
-            link_name = info[12].decode("utf-8") if isinstance(info[12], bytes) else str(info[12])
-            print(f"joint/link index {j}: joint={joint_name}, link={link_name}")
-
-    def pose_to_T(self, pos, quat_xyzw):
-        """Convert a PyBullet pose into a 4x4 transform."""
-        T = np.eye(4, dtype=np.float64)
-        T[:3, :3] = np.array(
-            self.bullet_client.getMatrixFromQuaternion(quat_xyzw),
-            dtype=np.float64,
-        ).reshape(3, 3)
-        T[:3, 3] = np.asarray(pos, dtype=np.float64)
-        return T
-
-    def get_eye_in_hand_T_world_cam(self):
-        """Return the current eye-in-hand camera pose in world frame.
-
-        Assumed calibration direction:
-            T_world_cam = T_world_eye_parent @ T_eye_parent_cam
-
-        If your calibration file actually stores cam->parent instead of
-        parent->cam, replace self.T_eye_parent_cam below with
-        np.linalg.inv(self.T_eye_parent_cam).
-        """
-        link_state = self.bullet_client.getLinkState(
-            self.panda,
-            self.eye_parent_link,
-            computeForwardKinematics=True,
-        )
-
-        parent_pos = np.array(link_state[4], dtype=np.float64)
-        parent_quat = np.array(link_state[5], dtype=np.float64)
-        T_world_parent = self.pose_to_T(parent_pos, parent_quat)
-
-        # debug_euler_xyz_deg = np.array([90, 0, 0], dtype=np.float64)
-
-        # debug_rot = np.eye(4, dtype=np.float64)
-        # debug_rot[:3, :3] = R.from_euler(
-        #     "xyz",
-        #     debug_euler_xyz_deg,
-        #     degrees=True,
-        # ).as_matrix()
-
-        # T_world_parent = T_world_parent @ debug_rot
-        # # Right-multiply: rotate the camera frame around its own local x/y/z axes.
-        # self.debug_draw_axes(T_world_parent, length= 0.1, life_time= 200000)
-        return T_world_parent @ self.T_eye_parent_cam
-
-    def kb4_fisheye_rays_for_obs(self, out_width, out_height):
-        """Return 224x224 observation rays using the original 640x480 KB4 model.
-
-        The policy image is treated as a resize of the real 640x480 fisheye
-        frame into out_width x out_height. We therefore map each output pixel
-        center back to the corresponding raw 640x480 pixel coordinate before
-        applying the KB4 inverse projection.
-        """
-        fx = float(self.eye_K[0, 0])
-        fy = float(self.eye_K[1, 1])
-        cx = float(self.eye_K[0, 2])
-        cy = float(self.eye_K[1, 2])
-        k1, k2, k3, k4 = [float(x) for x in self.eye_D]
-
-        u_obs, v_obs = np.meshgrid(
-            np.arange(out_width, dtype=np.float64),
-            np.arange(out_height, dtype=np.float64),
-        )
-
-        # Equivalent pixel-center mapping for cv2.resize from 640x480 to 224x224.
-        u_raw = (u_obs + 0.5) * (self.eye_raw_width / float(out_width)) - 0.5
-        v_raw = (v_obs + 0.5) * (self.eye_raw_height / float(out_height)) - 0.5
-
-        mx = (u_raw - cx) / fx
-        my = (v_raw - cy) / fy
-
-        theta_d = np.sqrt(mx * mx + my * my)
-        phi = np.arctan2(my, mx)
-
-        # Newton solve for theta in:
-        # theta_d = theta * (1 + k1 theta^2 + k2 theta^4 + k3 theta^6 + k4 theta^8)
-        theta = theta_d.copy()
-        for _ in range(8):
-            t2 = theta * theta
-            t4 = t2 * t2
-            t6 = t4 * t2
-            t8 = t4 * t4
-            f = theta * (1.0 + k1*t2 + k2*t4 + k3*t6 + k4*t8) - theta_d
-            df = 1.0 + 3.0*k1*t2 + 5.0*k2*t4 + 7.0*k3*t6 + 9.0*k4*t8
-            theta = theta - f / np.maximum(np.abs(df), 1e-12)
-
-        sin_t = np.sin(theta)
-        cos_t = np.cos(theta)
-
-        rays = np.empty((out_height, out_width, 3), dtype=np.float64)
-        rays[..., 0] = sin_t * np.cos(phi)
-        rays[..., 1] = sin_t * np.sin(phi)
-        rays[..., 2] = cos_t
-
-        center_mask = theta_d < 1e-12
-        rays[center_mask] = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-
-        rays /= np.linalg.norm(rays, axis=-1, keepdims=True).clip(min=1e-12)
-        return rays
-
-    def build_eye_fisheye_remap(self, out_width=224, out_height=224, face_size=256):
-        """Precompute all KB4 fisheye -> cubemap face remap arrays.
-
-        Runtime rendering then only needs to render the five faces and call
-        cv2.remap with these cached maps.
-        """
-        rays = self.kb4_fisheye_rays_for_obs(out_width, out_height)
-        x, y, z = rays[..., 0], rays[..., 1], rays[..., 2]
-        ax, ay, az = np.abs(x), np.abs(y), np.abs(z)
-
-        face_idx = -np.ones((out_height, out_width), dtype=np.int32)
-        face_to_idx = {name: i for i, name in enumerate(self.eye_face_names)}
-
-        # Choose the cubemap face whose forward axis is closest to the ray.
-        if "pos_z" in face_to_idx:
-            face_idx[(az >= ax) & (az >= ay) & (z >= 0.0)] = face_to_idx["pos_z"]
-        if "pos_x" in face_to_idx:
-            face_idx[(ax > az) & (ax >= ay) & (x >= 0.0)] = face_to_idx["pos_x"]
-        if "neg_x" in face_to_idx:
-            face_idx[(ax > az) & (ax >= ay) & (x < 0.0)] = face_to_idx["neg_x"]
-        if "pos_y" in face_to_idx:
-            face_idx[(ay > ax) & (ay > az) & (y >= 0.0)] = face_to_idx["pos_y"]
-        if "neg_y" in face_to_idx:
-            face_idx[(ay > ax) & (ay > az) & (y < 0.0)] = face_to_idx["neg_y"]
-        if "neg_z" in face_to_idx:
-            face_idx[(az >= ax) & (az >= ay) & (z < 0.0)] = face_to_idx["neg_z"]
-
-        remap = {}
-        for name in self.eye_face_names:
-            idx = face_to_idx[name]
-            mask = face_idx == idx
-            R_cam_face = self.eye_face_basis[name]
-
-            # row-vector form: ray_face = R_cam_face.T @ ray_cam
-            ray_face = rays @ R_cam_face
-            rz = ray_face[..., 2]
-            valid = mask & (rz > 1e-8)
-
-            xn = ray_face[..., 0] / np.maximum(rz, 1e-8)
-            yn = ray_face[..., 1] / np.maximum(rz, 1e-8)
-
-            # For a 90-degree face, normalized coordinates are in [-1, 1].
-            map_x = ((xn + 1.0) * 0.5 * (face_size - 1)).astype(np.float32)
-            map_y = ((yn + 1.0) * 0.5 * (face_size - 1)).astype(np.float32)
-
-            # Invalid pixels are remapped to black but will not be copied anyway.
-            map_x[~valid] = 0.0
-            map_y[~valid] = 0.0
-
-            remap[name] = {
-                "mask": valid,
-                "map_x": map_x,
-                "map_y": map_y,
-            }
-
-        self.eye_invalid_pixel_count = int(np.sum(face_idx < 0))
-        return remap
-
-    def get_eye_face_view_matrix(self, T_world_cam, face_name):
-        """Build a PyBullet view matrix for one cubemap face."""
-        T_cam_face = np.eye(4, dtype=np.float64)
-        T_cam_face[:3, :3] = self.eye_face_basis[face_name]
-        T_world_face = T_world_cam @ T_cam_face
-        return cvPose2BulletView(T_world_face)
-
-    def render_eye_cubemap_faces(self):
-        """Render the low-res pinhole faces used to synthesize the KB4 image."""
-        T_world_cam = self.get_eye_in_hand_T_world_cam()
-        faces = {}
-        for face_name in self.eye_face_names:
-            view = self.get_eye_face_view_matrix(T_world_cam, face_name)
-            _, _, rgba, _, _ = self.render_camera_raw(
-                self.eye_face_size,
-                self.eye_face_size,
-                view,
-                self.eye_face_proj_90,
-            )
-            faces[face_name] = rgba[..., :3]
-        return faces
-
-    def debug_draw_axes(self, T, length=0.08, life_time=0.1):
-        """Draw eye camera axes in the PyBullet GUI for calibration debugging."""
-        o = T[:3, 3]
-        Rwc = T[:3, :3]
-        self.bullet_client.addUserDebugLine(o, o + length * Rwc[:, 0], [1, 0, 0], 2, life_time)
-        self.bullet_client.addUserDebugLine(o, o + length * Rwc[:, 1], [0, 1, 0], 2, life_time)
-        self.bullet_client.addUserDebugLine(o, o + length * Rwc[:, 2], [0, 0, 1], 2, life_time)
-
-    def render_camera_raw(self, width, height, view_matrix, proj_matrix):
-        """Render a camera without image noise.
-
-        This is used by the fisheye cubemap renderer. Noise is applied once
-        after the five faces are remapped into a single fisheye image, avoiding
-        visible seams between cubemap faces.
-        """
-        light_cfg = self.lightingDR.light_cfg
-
-        w, h, rgba, depth, seg = self.bullet_client.getCameraImage(
-            width=width,
-            height=height,
-            viewMatrix=view_matrix,
-            projectionMatrix=proj_matrix,
-            renderer=self.bullet_client.ER_BULLET_HARDWARE_OPENGL,
-            lightDirection=light_cfg["lightDirection"],
-            lightColor=light_cfg["lightColor"],
-            lightDistance=light_cfg["lightDistance"],
-            lightAmbientCoeff=light_cfg["lightAmbientCoeff"],
-            lightDiffuseCoeff=light_cfg["lightDiffuseCoeff"],
-            lightSpecularCoeff=light_cfg["lightSpecularCoeff"],
-            shadow=light_cfg["shadow"],
-        )
-
-        rgba = np.asarray(rgba, dtype=np.uint8).reshape(h, w, 4).copy()
-        depth = np.asarray(depth, dtype=np.float32).reshape(h, w)
-        seg = np.asarray(seg, dtype=np.int64).reshape(h, w)
-
-        bg_mask = seg < 0
-        rgba[bg_mask, :3] = 0
-        rgba[bg_mask, 3] = 255
-
-        return w, h, rgba, depth, seg
-
-    def render_camera(self, width, height, view_matrix, proj_matrix):
-        light_cfg = self.lightingDR.light_cfg
-
-        w, h, rgba, depth, seg = self.bullet_client.getCameraImage(
-            width=width,
-            height=height,
-            viewMatrix=view_matrix,
-            projectionMatrix=proj_matrix,
-            renderer=self.bullet_client.ER_BULLET_HARDWARE_OPENGL,
-            lightDirection=light_cfg["lightDirection"],
-            lightColor=light_cfg["lightColor"],
-            lightDistance=light_cfg["lightDistance"],
-            lightAmbientCoeff=light_cfg["lightAmbientCoeff"],
-            lightDiffuseCoeff=light_cfg["lightDiffuseCoeff"],
-            lightSpecularCoeff=light_cfg["lightSpecularCoeff"],
-            shadow=light_cfg["shadow"],
-        )
-
-        rgba = np.asarray(rgba, dtype=np.uint8).reshape(h, w, 4).copy()
-        depth = np.asarray(depth, dtype=np.float32).reshape(h, w)
-        seg = np.asarray(seg, dtype=np.int64).reshape(h, w)
-
-        # DIRECT/headless change sky to pure black
-
-        bg_mask = seg < 0
-        rgba[bg_mask, :3] = 0
-        rgba[bg_mask, 3] = 255
-
-        rgb = rgba[..., :3]
-        rgb = self.agentviewImgDR.apply_image_noise(rgb)
-        rgba[..., :3] = rgb
-
-
-        return w, h, rgba, depth, seg
-
-    def get_cropped_agentview_image(self, out_size=224):
-        _, _, rgba, _, _ = self.get_agentview_image()
-        rgb = rgba[..., :3]
-        cropped_rgb = resize_rgb(rgb, out_size)
-        return cropped_rgb
-
-    def get_agentview_image(self):
-        projectionMatrix = cvK2BulletP(self.agentview_intrinsic,
-                                       self.agentview_width, self.agentview_height,
-                                       self.agentview_near, self.agentview_far)
-
-        viewMatrix = cvPose2BulletView(self.extrinsic_cam)
-
-        return self.render_camera(self.agentview_width, self.agentview_height, viewMatrix, projectionMatrix)
-
-    def direct_get_agent_view(self, out_size=224):
-        """
-        Directly render agent view at out_size x out_size.
-
-        This approximates:
-            get_agentview_image() at 960x540
-            -> cv2.resize(..., (out_size, out_size), interpolation=cv2.INTER_AREA)
-
-        Because your resize_rgb directly stretches 960x540 to 224x224,
-        we scale fx, cx by out_size / 960 and fy, cy by out_size / 540.
-        """
-        W0 = self.agentview_width
-        H0 = self.agentview_height
-
-        W = out_size
-        H = out_size
-
-        near = self.agentview_near
-        far = self.agentview_far
-
-        extrinsic_cam = self.extrinsic_cam.copy()
-        intrinsic_960x540 = self.agentview_intrinsic.copy()
-
-        sx = W / W0
-        sy = H / H0
-
-        intrinsic = intrinsic_960x540.copy()
-        intrinsic[0, 0] *= sx  # fx
-        intrinsic[0, 2] *= sx  # cx
-        intrinsic[1, 1] *= sy  # fy
-        intrinsic[1, 2] *= sy  # cy
-
-        projectionMatrix = cvK2BulletP(intrinsic, W, H, near, far)
-        viewMatrix = cvPose2BulletView(extrinsic_cam)
-
-        _, _, rgba, _, _ = self.render_camera(W, H, viewMatrix, projectionMatrix)
-
-        rgb = rgba[..., :3]
-        return rgb.astype(np.uint8)
-
-  
-    def get_eye_in_hand_image(self, width=None, height=None, face_size=None):
-        """Return the eye-in-hand KB4/equidistant fisheye observation.
-
-        Default output is 224x224 for Diffusion Policy training. The image is
-        generated by rendering five low-resolution 90-degree pinhole faces and
-        remapping them with the precomputed KB4 model derived from the original
-        640x480 calibration.
-        """
-        if width is None:
-            width = self.eye_obs_width
-        if height is None:
-            height = self.eye_obs_height
-
-        # Fast path: default precomputed remap.
-        if (
-            int(width) == self.eye_obs_width
-            and int(height) == self.eye_obs_height
-            and (face_size is None or int(face_size) == self.eye_face_size)
-        ):
-            remap = self.eye_fisheye_remap
-            old_face_size = self.eye_face_size
-        else:
-            # Debug path for non-default sizes. This recomputes maps and should
-            # not be used inside high-throughput training loops.
-            old_face_size = self.eye_face_size
-            if face_size is not None:
-                self.eye_face_size = int(face_size)
-            remap = self.build_eye_fisheye_remap(
-                out_width=int(width),
-                out_height=int(height),
-                face_size=self.eye_face_size,
-            )
-
-        faces = self.render_eye_cubemap_faces()
-        out = np.zeros((int(height), int(width), 3), dtype=np.uint8)
-
-        for face_name in self.eye_face_names:
-            face = faces[face_name]
-            m = remap[face_name]
-            sampled = cv2.remap(
-                face,
-                m["map_x"],
-                m["map_y"],
-                interpolation=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=0,
-            )
-            mask = m["mask"]
-            out[mask] = sampled[mask]
-
-        if self.eye_invalid_pixel_count > 0:
-            # This should be 0 with the current 5-face setup. If not, switch
-            # self.eye_face_names to include "neg_z" and rebuild the remap.
-            pass
-
-        # Apply eye-camera image DR once after fisheye composition.
-        # Do not apply it per cubemap face, otherwise color/noise seams can show up.
-        out = self.eyeImgDR.apply_image_noise(out)
-
-        # Restore face size if debug path changed it.
-        self.eye_face_size = old_face_size
-        return out.astype(np.uint8)
-
 
     def _quat_axis(self, quat_xyzw, local_axis):
         quat_xyzw = np.asarray(quat_xyzw, dtype=float)
@@ -2097,13 +1399,6 @@ class AssemblySim(object):
             bodyB=self.assembly_parent_id,
         )
         return len(contacts) > 0 and self.get_gripper_mean_width() < 0.03
-
-    def get_gripper_mean_width(self):
-        finger_widths = np.array([
-            self.bullet_client.getJointState(self.panda, 9)[0],
-            self.bullet_client.getJointState(self.panda, 10)[0],
-        ], dtype=float)
-        return float(np.mean(finger_widths))
 
     def is_success(self,
                    radial_tol=0.018,
@@ -2176,15 +1471,3 @@ class AssemblySim(object):
 
         info["reason"] = "success"
         return finish(True)
-
-    def enable_high_quality_rendering(self):
-        try:
-            self.bullet_client.configureDebugVisualizer(
-                self.bullet_client.COV_ENABLE_SHADOWS, 1
-            )
-            self.bullet_client.configureDebugVisualizer(
-                self.bullet_client.COV_ENABLE_RENDERING, 1
-            )
-            print("Enabled high quality rendering.")
-        except Exception:
-            pass
