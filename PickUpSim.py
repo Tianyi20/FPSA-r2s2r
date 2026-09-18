@@ -11,7 +11,6 @@ from pybullet_utility import (
 
 from utility import (
     load_initial_grasp_pose, 
-    resize_rgb, 
     normalize_vector, 
     quat_from_rotation_matrix
     ) 
@@ -622,56 +621,6 @@ class PickUpSim(BaseSimulation):
             self.switch_to_next_state()
 
         return self.target_pos, self.target_orn
-
-    def collect_observation(self, direct = False):
-        """
-        TODO: Collect observations for diffusion policy
-        obs = {
-            "agentview_image": (H, W, 3),          # 可选（camera）
-            "robot0_eye_in_hand_image": (H, W, 3),
-            "robot0_eef_pos": (3,),             # 末端位置 xyz
-            "robot0_eef_quat": (4,),            # 末端姿态 quaternion
-            "robot0_gripper_qpos": (1,),        # 二值手爪状态：1=open, 0=closed
-        }
-        """
-        eef_pos, eef_quat = self.get_ee_pose()
-
-        finger_widths = np.array([
-            self.bullet_client.getJointState(self.panda, 9)[0],
-            self.bullet_client.getJointState(self.panda, 10)[0],
-        ], dtype=np.float32)
-        gripper_state = np.array([
-            self.gripper_width_to_state(np.mean(finger_widths))
-        ], dtype=np.float32)
-
-        # direct get 224 by approximate intrinsic
-        # else get 960 540 then rescale 
-        if direct: 
-            agentview224 = self.direct_get_agent_view()
-        else:
-            _, _, agentview_rgba, _, _ = self.get_agentview_image()
-            agentview = agentview_rgba[..., :3]
-            agentview224 = resize_rgb(agentview, out_size=224)
-        # eye_in_hand = self.get_eye_in_hand_image()
-
-        obs = {
-            "agentview_image": agentview224.astype(np.uint8),                  # (H,W,3)
-            # "robot0_eye_in_hand_image": eye_in_hand.astype(np.uint8),      # (H,W,3)
-            # pickup only use agent view
-            "robot0_eef_pos": np.asarray(eef_pos, dtype=np.float32),       # (3,)
-            "robot0_eef_quat": np.asarray(eef_quat, dtype=np.float32),     # (4,)
-            "robot0_gripper_qpos": gripper_state,                          # (1,), 1=open, 0=closed
-        }
-        return obs
-    
-  
-    def collect_action(self):      
-        # 1维 binary gripper command：1=open, 0=closed
-        gripper = np.array([self.target_gripper], dtype=np.float32)
-
-        action = np.concatenate([self.target_pos, self.target_orn, gripper], axis=0).astype(np.float32)
-        return action
-    
 
     def is_success(self, lift_height_threshold=0.08, require_contact=True):
         if not hasattr(self, "pick_up_obj_id"):

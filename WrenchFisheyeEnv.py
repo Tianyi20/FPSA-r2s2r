@@ -168,8 +168,7 @@ class WrenchEnv(gym.Env):
         self._build_sim()
         obs = self.sim.collect_observation(use_agent_cam= self.use_agent_cam, 
                                            direct= True, 
-                                           use_eye_in_hand= self.use_fisheye_cam,
-                                           collect_wrench_ee= False)
+                                           use_eye_in_hand= self.use_fisheye_cam)
         self._last_obs = obs
         return obs
 
@@ -200,8 +199,7 @@ class WrenchEnv(gym.Env):
         # use native get obs and is success
         obs = self.sim.collect_observation(use_agent_cam= self.use_agent_cam, 
                                            direct= True, 
-                                           use_eye_in_hand= self.use_fisheye_cam,
-                                           collect_wrench_ee= False)
+                                           use_eye_in_hand= self.use_fisheye_cam)
         self._last_obs = obs
         done = self.sim.is_success()
         # reward is done, sparse reward

@@ -14,7 +14,6 @@ from pybullet_utility import (
 
 from utility import (
     load_initial_grasp_pose, 
-    resize_rgb, 
     normalize_vector, 
     quat_from_rotation_matrix,
     shrink_mesh,
@@ -1062,78 +1061,20 @@ class WrenchSim(BaseSimulation):
 
         return self.target_pos, self.target_orn
 
-    def collect_observation(self, use_agent_cam = True, direct = False, 
-                            collect_wrench_ee = False, 
-                            use_eye_in_hand = True):
-        """
-        TODO: Collect observations for diffusion policy
-        obs = {
-            "agentview_image": (H, W, 3),          # 可选（camera）
-            "robot0_eye_in_hand_image": (H, W, 3),
-            "robot0_eef_pos": (3,),             # 末端位置 xyz
-            "robot0_eef_quat": (4,),            # 末端姿态 quaternion
-            "robot0_gripper_qpos": (1,),        # 二值手爪状态：1=open, 0=closed
-        }
-        Use origional franka ee pose instead of new wrench's pose
-        """
-        if collect_wrench_ee:
-            eef_pos, eef_quat = self.get_ee_pose()
-        else:
-            eef_pos, eef_quat = self.get_parent_ee_pose()
-
-        finger_widths = np.array([
-            self.bullet_client.getJointState(self.panda, 9)[0],
-            self.bullet_client.getJointState(self.panda, 10)[0],
-        ], dtype=np.float32)
-        gripper_state = np.array([
-            self.gripper_width_to_state(np.mean(finger_widths))
-        ], dtype=np.float32)
-
-        # basic robot state
-        obs = {
-            # "agentview_image": agentview224.astype(np.uint8),              # (224,224,3)
-            "robot0_eef_pos": np.asarray(eef_pos, dtype=np.float32),       # (3,)
-            "robot0_eef_quat": np.asarray(eef_quat, dtype=np.float32),     # (4,)
-            "robot0_gripper_qpos": gripper_state,                          # (1,), 1=open, 0=closed
-        }
-
-        if use_agent_cam:
-            # direct get 224 by approximate intrinsic
-            # else get 960 540 then rescale 
-            if direct: 
-                agentview224 = self.direct_get_agent_view()
-            else:
-                _, _, agentview_rgba, _, _ = self.get_agentview_image()
-                agentview = agentview_rgba[..., :3]
-                agentview224 = resize_rgb(agentview, out_size=224)
-
-            obs["agentview_image"] = agentview224.astype(np.uint8) # (224,224,3)
-
-
-        if use_eye_in_hand:
-            eye_in_hand = self.get_eye_in_hand_image()
-            obs["robot0_eye_in_hand_image"] = eye_in_hand.astype(np.uint8)  # (224,224,3)
-
-        return obs
-    
-  
-    def collect_action(self):      
-        "Always collect original ee tcp instead of wrench tcp"
-        # 1维 binary gripper command：1=open, 0=closed
-        gripper = np.array([self.target_gripper], dtype=np.float32)
-
+    def collect_action(self):
+        """Collect the wrench TCP target in the original Franka EE frame."""
         parent_target_pos, parent_target_orn = self.tcp_pose_to_parent_pose(
             self.target_pos,
             self.target_orn,
         )
-
-        action = np.concatenate(
-            [parent_target_pos, parent_target_orn, gripper],
+        return np.concatenate(
+            [
+                parent_target_pos,
+                parent_target_orn,
+                np.asarray([self.target_gripper], dtype=float),
+            ],
             axis=0,
         ).astype(np.float32)
-
-        return action
-
 
     def get_screw_rotation_about_initial_z(self):
         """Return screw yaw/twist change about its initial local z axis in radians.

@@ -12,7 +12,6 @@ from pybullet_utility import (
 
 from utility import (
     load_initial_grasp_pose, 
-    resize_rgb, 
     normalize_vector, 
     quat_from_rotation_matrix,
     ) 
@@ -1290,50 +1289,6 @@ class AssemblySim(BaseSimulation):
             self.switch_to_next_state()
 
         return self.target_pos, self.target_orn
-
-    def collect_observation(self, use_agent_cam=True, direct=False,
-                            collect_wrench_ee=False, use_eye_in_hand=True):
-        """Collect policy observations in the original Franka EE frame."""
-        del collect_wrench_ee
-        eef_pos, eef_quat = self.get_ee_pose()
-        finger_widths = np.array([
-            self.bullet_client.getJointState(self.panda, 9)[0],
-            self.bullet_client.getJointState(self.panda, 10)[0],
-        ], dtype=np.float32)
-        gripper_state = np.array([
-            self.gripper_width_to_state(np.mean(finger_widths))
-        ], dtype=np.float32)
-
-        obs = {
-            "robot0_eef_pos": np.asarray(eef_pos, dtype=np.float32),
-            "robot0_eef_quat": np.asarray(eef_quat, dtype=np.float32),
-            "robot0_gripper_qpos": gripper_state,
-        }
-
-        if use_agent_cam:
-            if direct:
-                agentview224 = self.direct_get_agent_view()
-            else:
-                _, _, agentview_rgba, _, _ = self.get_agentview_image()
-                agentview224 = resize_rgb(agentview_rgba[..., :3], out_size=224)
-            obs["agentview_image"] = agentview224.astype(np.uint8)
-
-        if use_eye_in_hand:
-            obs["robot0_eye_in_hand_image"] = self.get_eye_in_hand_image().astype(np.uint8)
-        return obs
-
-    def collect_action(self):
-        """Return [EE xyz, EE quaternion, binary gripper] with no wrench TCP conversion."""
-        gripper = np.array([self.target_gripper], dtype=np.float32)
-        return np.concatenate(
-            [
-                np.asarray(self.target_pos, dtype=float),
-                np.asarray(self.target_orn, dtype=float),
-                gripper,
-            ],
-            axis=0,
-        ).astype(np.float32)
-
 
     def _quat_axis(self, quat_xyzw, local_axis):
         quat_xyzw = np.asarray(quat_xyzw, dtype=float)

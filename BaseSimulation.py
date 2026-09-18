@@ -45,6 +45,8 @@ DEFAULT_JOINT_POSITIONS = (
 class BaseSimulation:
     """Common robot, camera, rendering, and visual-randomization layer."""
 
+    collect_eye_in_hand_by_default = True
+
     def __init__(
         self,
         bullet_client,
@@ -357,8 +359,17 @@ class BaseSimulation:
     def get_gripper_mean_width(self):
         return float(np.mean([self.bullet_client.getJointState(self.panda, i)[0] for i in (9, 10)]))
 
-    def collect_observation(self, use_agent_cam=True, direct=False, use_eye_in_hand=True, **_):
-        eef_pos, eef_quat = self.get_ee_pose()
+    def collect_observation(
+        self,
+        use_agent_cam=True,
+        direct=False,
+        use_eye_in_hand=None,
+    ):
+        """Collect policy observations in the original Franka EE frame."""
+        # Bypass task-specific get_ee_pose() overrides (for example a tool TCP).
+        eef_pos, eef_quat = BaseSimulation.get_ee_pose(self)
+        if use_eye_in_hand is None:
+            use_eye_in_hand = self.collect_eye_in_hand_by_default
         obs = {
             "robot0_eef_pos": np.asarray(eef_pos, dtype=np.float32),
             "robot0_eef_quat": np.asarray(eef_quat, dtype=np.float32),
@@ -376,6 +387,17 @@ class BaseSimulation:
         if use_eye_in_hand:
             obs["robot0_eye_in_hand_image"] = self.get_eye_in_hand_image().astype(np.uint8)
         return obs
+
+    def collect_action(self):
+        """Collect [EE xyz, EE quaternion, binary gripper] for policy data."""
+        return np.concatenate(
+            [
+                np.asarray(self.target_pos, dtype=float),
+                np.asarray(self.target_orn, dtype=float),
+                np.asarray([self.target_gripper], dtype=float),
+            ],
+            axis=0,
+        ).astype(np.float32)
 
     def _build_eye_face_basis(self):
         return {
