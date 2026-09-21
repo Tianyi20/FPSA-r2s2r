@@ -6,7 +6,7 @@ import trimesh
 import slippage_reshaping as sr
 from pathlib import Path
 import open3d as o3d
-from ultility import load_initial_grasp_pose, coacd_convex_decomposition
+from sim_world.src.ultility import load_initial_grasp_pose, coacd_convex_decomposition
 from icecream import ic
 
 class ShapeAugmentor:

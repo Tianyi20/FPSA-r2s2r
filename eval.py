@@ -1,6 +1,6 @@
 """
 Usage:
-python eval.py --checkpoint data/outputs/2026.06.02/19.59.16_train_Phy_AgentOnly_image_PhyDomainAgentImage/checkpoints/latest.ckpt -o data/PhyDomain_eval
+python eval.py --checkpoint data/outputs/<run>/checkpoints/latest.ckpt -o data/FPSA_eval
 """
 
 import sys
@@ -20,8 +20,8 @@ import json
 # from diffusion_policy.workspace.PhyDomain_Unet_workspace import PhyDomainWorkspace
 # from diffusion_policy.env_runner.PhyDomain_Unet_runner import PhyDomainImageRunner
 
-from diffusion_policy.workspace.PhyDomain_AgentImage_workspace import PhyAgentImageWorkspace
-from diffusion_policy.env_runner.PhyDomain_PickUpEnv_debug_runner import PickUpEnvDebugRunner
+from diffusion_policy.workspace.FPSA_workspace import FPSAImageWorkspace
+from diffusion_policy.env_runner.FPSA_PickUpEnv_debug_runner import PickUpEnvDebugRunner
 
 import numpy as np
 
@@ -53,7 +53,7 @@ def main(checkpoint, output_dir, device):
     cfg = payload['cfg']
     cls = hydra.utils.get_class(cfg._target_)
     workspace = cls(cfg, output_dir=output_dir)
-    workspace: PhyAgentImageWorkspace
+    workspace: FPSAImageWorkspace
     workspace.load_payload(payload, exclude_keys=None, include_keys=None)
     
     # get policy from workspace
