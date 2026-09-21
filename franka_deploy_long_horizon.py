@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Franka long-horizon gear deployment using a single-cycle policy.
 
-Loads a checkpoint trained on PickUpEnv (`PhyDomain_AgentImage_workspace`)
+Loads a checkpoint trained with `FPSA_FishEye_workspace` and `task=FPSA_GearHorizon`.
 and repeats the trained extraction cycle three times inside one episode:
     - obs.agentview_image  <-  Intel RealSense L515 (serial = L515_SERIALS[0])
     - obs.robot0_eye_in_hand_image <- USB wrist fisheye (640x480 -> 224x224)
@@ -80,7 +80,7 @@ from diffusion_policy.common.pose_trajectory_interpolator import (  # noqa: E402
     PoseTrajectoryInterpolator,
 )
 # Re-import to register the workspace target class for hydra
-import diffusion_policy.workspace.PhyDomain_AgentImage_workspace  # noqa: F401,E402
+import diffusion_policy.workspace.FPSA_workspace  # noqa: F401,E402
 
 
 # ======================== Sim-home joints ========================

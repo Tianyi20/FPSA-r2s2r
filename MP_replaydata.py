@@ -1,4 +1,5 @@
 from pathlib import Path
+import argparse
 import json
 import shutil
 import gc
@@ -196,7 +197,7 @@ def collect_dataset_from_phydomain_parallel(
       - Lowest RAM: num_workers=1
       - Faster but still safe: num_workers=2 or 4, prefetch_factor=1
     """
-    data_root = Path(data_root)
+    data_root = Path(data_root) / "episodes"
     episode_dirs = sorted(data_root.glob("episode_*"))
 
     if num_workers is None:
@@ -243,23 +244,53 @@ def collect_dataset_from_phydomain_parallel(
 
 
 if __name__ == "__main__":
-    data_root = "/mnt/storage/DP_data/baseline_gear/20260813_193855/episodes"
-    out_path = "./data/DP_data_baseline/BaselineGear/Gear.zarr"
+    parser = argparse.ArgumentParser(
+        description="Convert PhyDomain episodes to Diffusion Policy zarr replay buffer."
+    )
+
+    parser.add_argument(
+        "--data_root",
+        type=str,
+        required=True,
+        help="Path to the dataset root directory.",
+    )
+
+    parser.add_argument(
+        "--out_path",
+        type=str,
+        required=True,
+        help="Output zarr path.",
+    )
+
+    parser.add_argument(
+        "--use_eye_in_hand",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Whether to use eye-in-hand camera. Default: True.",
+    )
+
+    parser.add_argument(
+        "--num_workers",
+        type=int,
+        default=25,
+        help="Number of parallel workers. Default: 25.",
+    )
+
+    args = parser.parse_args()
 
     buffer = collect_dataset_from_phydomain_parallel(
-        data_root,
-        out_path,
+        data_root=args.data_root,
+        out_path=args.out_path,
         only_success=True,
-        use_eye_in_hand=True,
-        # Start with 1 for lowest RAM. Increase to 2 or 4 only after checking RAM.
-        num_workers=25,
+        use_eye_in_hand=args.use_eye_in_hand,
+        num_workers=args.num_workers,
         prefetch_factor=20,
         print_each=False,
     )
 
     print("done")
 
-    buffer = ReplayBuffer.create_from_path(out_path, mode="r")
+    buffer = ReplayBuffer.create_from_path(args.out_path, mode="r")
     print(buffer.meta)
     print(buffer.data.keys())
     print(buffer["action"].shape, buffer["action"].dtype)

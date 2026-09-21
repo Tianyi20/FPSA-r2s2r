@@ -41,7 +41,7 @@ blender --background --python bake_ply_vertex_color_blender.py
 
 Note always `--restart-every` after 5 collections to prevent the process ran out of memory
 ```shell
-python MP_collectdata.py --num-episodes 3000 --num-processes 24 --restart-every 2
+python MP_collect.py Config_PickUp.yaml --num-episodes 3000 --num-processes 24 --restart-every 2
 ```
 
 ```shell

@@ -1,9 +1,8 @@
 """
 Usage:
 Training:
-python train.py --config-name=PhyDomain_AgentImage_workspace
-python train.py --config-name=PhyDomain_FishEye_workspace
-
+python train.py --config-name=FPSA_AgentOnly_workspace
+python train.py --config-name=FPSA_FishEye_workspace
 """
 
 import sys

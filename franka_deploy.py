@@ -2,7 +2,7 @@
 """
 Franka sim-to-real deployment of a diffusion policy trained in PyBullet.
 
-Loads a checkpoint trained on PickUpEnv (`PhyDomain_AgentImage_workspace`)
+Loads a checkpoint trained on PickUpEnv (`FPSA_AgentOnly_workspace`)
 and runs closed-loop control on the real Franka:
     - obs.agentview_image  <-  Intel RealSense L515 (serial = L515_SERIALS[0])
     - obs.robot0_eef_pos   <-  Franka tip xyz (base frame)
@@ -71,7 +71,7 @@ from diffusion_policy.common.pose_trajectory_interpolator import (  # noqa: E402
     PoseTrajectoryInterpolator,
 )
 # Re-import to register the workspace target class for hydra
-import diffusion_policy.workspace.PhyDomain_AgentImage_workspace  # noqa: F401,E402
+import diffusion_policy.workspace.FPSA_workspace  # noqa: F401,E402
 
 
 # ======================== Sim-home joints ========================
