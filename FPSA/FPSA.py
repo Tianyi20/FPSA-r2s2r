@@ -51,6 +51,26 @@ class ShapeAugmentor:
         # Later FPSA outputs reuse this decomposition topology and only update
         # the convex-part vertices by barycentric transfer from self.V -> self.V_opt.
         self.mesh_coacd = coacd_convex_decomposition(str(self.obj_path))
+
+        # default slippare reshaping weights
+        # VertexSolveParams 的默认值与 reshaping_params.h 保持一致。
+        # 每次调用 optimize_mesh 前都可以创建或修改它。
+        self.vertex_solve_params = sr.VertexSolveParams()
+        self.vertex_solve_params.normal_weight = 10.0
+        self.vertex_solve_params.edge_weight = 1.0
+        self.vertex_solve_params.sphericity_weight = 1.0
+        self.vertex_solve_params.sphericity_k_max_const = 2.0
+        self.vertex_solve_params.straightness_weight = 1e5
+        self.vertex_solve_params.regularizer_weight = 1e-4
+        self.vertex_solve_params.bc_weight = 1e5
+
+        # 如果启用 handle error distribution，其内部参数也可以调整。
+        # self.vertex_solve_params.handle_error_distrib.num_rings = 4
+        # self.vertex_solve_params.handle_error_distrib.off_zone_hc_weight = 1e5
+        # self.vertex_solve_params.handle_error_distrib.weakened_hc_weight = 1e2
+        # self.vertex_solve_params.handle_error_distrib.inner_ring_error_tol = 2.0
+        # self.vertex_solve_params.handle_error_distrib.min_error_tol = np.deg2rad(10.0)
+
     # ============================================================
     # Mesh utilities
     # ============================================================
@@ -187,6 +207,7 @@ class ShapeAugmentor:
             max_iters=max_iters,
             handle_error_distrib_enabled=handle_error_distrib_enabled,
             input_name=input_name or self.obj_path.stem,
+            vertex_solve_params=self.vertex_solve_params,
         )
 
         # sr.optimize_mesh returns vertices whose displacement is still in the
