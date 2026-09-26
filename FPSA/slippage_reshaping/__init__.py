@@ -1,9 +1,11 @@
 """Python package wrapper for slippage-preserving reshaping."""
 
 from .slippage_reshaping_cpp import (
+    HandleErrorDistribParams,
     Options,
     Result,
     ReshapingOptimizer,
+    VertexSolveParams,
     optimize,
     optimize_from_edit_file,
     save_obj,
@@ -22,6 +24,7 @@ def optimize_mesh(
     handle_error_distrib_enabled=True,
     debug_folder="",
     input_name="python_binding",
+    vertex_solve_params=None,
 ):
     """Convenience API returning only optimized vertices.
 
@@ -33,11 +36,15 @@ def optimize_mesh(
         constraint_vertex_ids: list[int]
         constraint_positions: (N, 3), absolute target positions
     """
+    if vertex_solve_params is None:
+        vertex_solve_params = VertexSolveParams()
+
     options = Options(
         max_iters=max_iters,
         handle_error_distrib_enabled=handle_error_distrib_enabled,
         debug_folder=debug_folder,
         input_name=input_name,
+        vertex_solve_params=vertex_solve_params,
     )
     result = optimize(
         vertices,
@@ -52,9 +59,11 @@ def optimize_mesh(
 
 
 __all__ = [
+    "HandleErrorDistribParams",
     "Options",
     "Result",
     "ReshapingOptimizer",
+    "VertexSolveParams",
     "optimize",
     "optimize_mesh",
     "optimize_from_edit_file",
