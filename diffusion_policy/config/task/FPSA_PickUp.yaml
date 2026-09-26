@@ -44,8 +44,10 @@ env_runner:
   # past_action: ${past_action_visible}
   # abs_action: *abs_action
   # tqdm_interval_sec: 1.0
-  n_envs: 25
-# evaluation at this config requires a 26 core 128GB instance.
+  # Agent-only observations are lighter than the two-camera FPSA tasks, so a
+  # larger rollout chunk remains comparable in host/GPU memory use.
+  n_envs: 10
+  # this needs at least 16 GB of memory
 
 dataset:
   _target_: diffusion_policy.dataset.PhyAgentImageDataset.PhyAgentImageDataset
@@ -54,7 +56,7 @@ dataset:
   horizon: ${horizon}
   pad_before: ${eval:'${n_obs_steps}-1+${n_latency_steps}'}
   pad_after: ${eval:'${n_action_steps}-1'}
-  # n_obs_steps: ${dataset_obs_steps}
+  n_obs_steps: ${eval:'${dataset_obs_steps} if ${obs_as_global_cond} else ${horizon}'}
   # abs_action: *abs_action
   # rotation_rep: 'rotation_6d'
   # use_legacy_normalizer: False

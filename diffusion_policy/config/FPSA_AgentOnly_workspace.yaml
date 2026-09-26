@@ -76,15 +76,19 @@ ema:
   max_value: 0.9999
 
 dataloader:
-  batch_size: 160
-  num_workers:  5
+  # One 224x224 camera stream permits a larger batch than the two-camera
+  # workspace while keeping the prefetched host-memory footprint bounded.
+  batch_size: 192
+  num_workers: 4
+  prefetch_factor: 1
   shuffle: True
   pin_memory: True
   persistent_workers: False
 
 val_dataloader:
-  batch_size: 160
-  num_workers: 5
+  batch_size: 192
+  num_workers: 4
+  prefetch_factor: 1
   shuffle: False
   pin_memory: True
   persistent_workers: False

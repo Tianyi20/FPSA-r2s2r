@@ -317,34 +317,47 @@ class AsyncVectorEnv(VectorEnv):
             are terminated.
         """
         timeout = 0 if terminate else timeout
-        try:
-            if self._state != AsyncState.DEFAULT:
-                logger.warn(
-                    "Calling `close` while waiting for a pending "
-                    "call to `{0}` to complete.".format(self._state.value)
-                )
-                function = getattr(self, "{0}_wait".format(self._state.value))
-                function(timeout)
-        except mp.TimeoutError:
-            terminate = True
+        deadline = None if timeout is None else time.monotonic() + timeout
 
-        if terminate:
+        def remaining():
+            return None if deadline is None else max(0, deadline - time.monotonic())
+
+        try:
+            if not terminate and self._state != AsyncState.DEFAULT:
+                function = getattr(self, "{0}_wait".format(self._state.value))
+                function(remaining())
+            if not terminate:
+                for pipe in self.parent_pipes:
+                    if pipe is not None and not pipe.closed:
+                        pipe.send(("close", None))
+                for pipe in self.parent_pipes:
+                    if pipe is not None and not pipe.closed:
+                        if not pipe.poll(remaining()):
+                            raise mp.TimeoutError('Environment close timed out')
+                        pipe.recv()
+        except (mp.TimeoutError, EOFError, OSError):
+            terminate = True
+        except BaseException:
+            terminate = True
+            raise
+        finally:
+            for pipe in self.parent_pipes:
+                if pipe is not None:
+                    pipe.close()
             for process in self.processes:
+                if terminate and process.is_alive():
+                    process.terminate()
+                process.join(timeout=2.0 if terminate else remaining())
                 if process.is_alive():
                     process.terminate()
-        else:
-            for pipe in self.parent_pipes:
-                if (pipe is not None) and (not pipe.closed):
-                    pipe.send(("close", None))
-            for pipe in self.parent_pipes:
-                if (pipe is not None) and (not pipe.closed):
-                    pipe.recv()
-
-        for pipe in self.parent_pipes:
-            if pipe is not None:
-                pipe.close()
-        for process in self.processes:
-            process.join()
+                    process.join(timeout=2.0)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=2.0)
+                if process.is_alive():
+                    raise RuntimeError(f'Environment worker {process.pid} did not exit')
+            self.error_queue.close()
+            self.error_queue.join_thread()
 
     def _poll(self, timeout=None):
         self._assert_is_running()

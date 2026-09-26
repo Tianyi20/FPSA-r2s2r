@@ -633,7 +633,7 @@ class AssemblySim(Base_Simulation):
             assembly_parent_collision_path = self.fpsa_sample["collision_path"]
             initial_grasp_path = self.fpsa_sample["grasp_path"]
 
-            ic(assembly_parent_path, assembly_parent_collision_path)
+            # ic(assembly_parent_path, assembly_parent_collision_path)
 
         self.env_mesh_path = env_mesh_path
         self.assembly_parent_path = assembly_parent_path

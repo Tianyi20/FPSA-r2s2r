@@ -18,10 +18,13 @@ class PhyFisheyeImageDataset(BaseImageDataset):
             pad_after=0,
             seed=42,
             val_ratio=0.0,
-            max_train_episodes=None
+            max_train_episodes=None,
+            n_obs_steps=None,
             ):
         
         super().__init__()
+        if n_obs_steps is not None and not 1 <= n_obs_steps <= horizon:
+            raise ValueError('n_obs_steps must be between 1 and horizon')
         # self.replay_buffer = ReplayBuffer.copy_from_path(
         #     zarr_path, keys=['action', 'agentview_image', 'robot0_eef_pos', 
         #                      'robot0_eef_quat', 'robot0_gripper_qpos'])
@@ -41,16 +44,28 @@ class PhyFisheyeImageDataset(BaseImageDataset):
             max_n=max_train_episodes, 
             seed=seed)
 
+        obs_keys = (
+            'agentview_image',
+            'robot0_eye_in_hand_image',
+            'robot0_eef_pos',
+            'robot0_eef_quat',
+            'robot0_gripper_qpos',
+        )
+        key_first_k = {} if n_obs_steps is None else dict.fromkeys(obs_keys, n_obs_steps)
+
         self.sampler = SequenceSampler(
             replay_buffer=self.replay_buffer, 
             sequence_length=horizon,
             pad_before=pad_before, 
             pad_after=pad_after,
-            episode_mask=train_mask)
+            episode_mask=train_mask,
+            key_first_k=key_first_k)
         self.train_mask = train_mask
         self.horizon = horizon
         self.pad_before = pad_before
         self.pad_after = pad_after
+        self.n_obs_steps = n_obs_steps
+        self.key_first_k = key_first_k
 
     def get_validation_dataset(self):
         val_set = copy.copy(self)
@@ -59,7 +74,8 @@ class PhyFisheyeImageDataset(BaseImageDataset):
             sequence_length=self.horizon,
             pad_before=self.pad_before, 
             pad_after=self.pad_after,
-            episode_mask=~self.train_mask
+            episode_mask=~self.train_mask,
+            key_first_k=self.key_first_k
             )
         val_set.train_mask = ~self.train_mask
         return val_set
@@ -82,24 +98,26 @@ class PhyFisheyeImageDataset(BaseImageDataset):
         return len(self.sampler)
 
     def _sample_to_data(self, sample):
+        # Slice before float32 conversion; actions still span the full horizon.
+        obs_slice = slice(self.n_obs_steps)
         # agent_pos = sample['state'][:,:2].astype(np.float32) # (agent_posx2, block_posex3)
         # image = np.moveaxis(sample['img'],-1,1)/255
         # agentview_image = np.moveaxis(sample['agentview_image'],-1,1)/255
         agentview_image = np.moveaxis(
-            sample['agentview_image'], -1, 1
+            sample['agentview_image'][obs_slice], -1, 1
         ).astype(np.float32) / 255.0
 
         robot0_eye_in_hand_image = np.moveaxis(
-            sample['robot0_eye_in_hand_image'], -1, 1
+            sample['robot0_eye_in_hand_image'][obs_slice], -1, 1
         ).astype(np.float32) / 255.0
         # robot0_eye_in_hand_image = np.moveaxis(sample['robot0_eye_in_hand_image'],-1,1)/255
         data = {
             'obs': {
                 'agentview_image': agentview_image,
                 'robot0_eye_in_hand_image' : robot0_eye_in_hand_image,
-                'robot0_eef_pos': sample['robot0_eef_pos'].astype(np.float32), # T, 3
-                'robot0_eef_quat': sample['robot0_eef_quat'].astype(np.float32), # T, 4
-                'robot0_gripper_qpos': sample['robot0_gripper_qpos'].astype(np.float32), # T, 1
+                'robot0_eef_pos': sample['robot0_eef_pos'][obs_slice].astype(np.float32), # T, 3
+                'robot0_eef_quat': sample['robot0_eef_quat'][obs_slice].astype(np.float32), # T, 4
+                'robot0_gripper_qpos': sample['robot0_gripper_qpos'][obs_slice].astype(np.float32), # T, 1
             },
             'action': sample['action'].astype(np.float32) 
         }
