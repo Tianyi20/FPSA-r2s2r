@@ -76,15 +76,19 @@ ema:
   max_value: 0.9999
 
 dataloader:
-  batch_size: 84
-  num_workers: 8
+  batch_size: 124
+  # Each batch contains two 224x224 camera streams. Keep the prefetch queue
+  # bounded so training does not leave tens of GiB of batches in host RAM.
+  num_workers: 4
+  prefetch_factor: 1
   shuffle: True
   pin_memory: True
   persistent_workers: False
 
 val_dataloader:
-  batch_size: 84
-  num_workers: 8
+  batch_size: 124
+  num_workers: 4
+  prefetch_factor: 1
   shuffle: False
   pin_memory: True
   persistent_workers: False

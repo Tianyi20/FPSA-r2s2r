@@ -1,9 +1,5 @@
-from matplotlib.pylab import sample
-import wandb
 import numpy as np
 import torch
-import collections
-import math
 import pybullet as p
 
 from diffusion_policy.policy.base_image_policy import BaseImagePolicy
@@ -67,7 +63,8 @@ class PickUpEnvDebugRunner(BaseImageRunner):
                 max_episode_steps=max_steps
             )
         
-        self.env = env_fn()
+        self.env_fn = env_fn
+        self.env = None
 
     def _prepare_obs(self, obs):
         np_obs_dict = dict(obs)
@@ -86,33 +83,26 @@ class PickUpEnvDebugRunner(BaseImageRunner):
         return np_obs_dict
 
 
+    def close(self):
+        if self.env is not None:
+            try:
+                self.env.env.video_recoder.stop()
+            finally:
+                super().close()
+
+    @torch.no_grad()
     def run(self, policy: BaseImagePolicy):
-        device = policy.device
-
-        obs = self.env.reset()
-        policy.reset()
-
-        done = False
-        while not done:
-            np_obs_dict = self._prepare_obs(obs)
-
-            obs_dict = dict_apply(
-                np_obs_dict,
-                lambda x: torch.from_numpy(x).unsqueeze(0).to(device=device)
-            )
-            with torch.no_grad():
-                action_dict = policy.predict_action(obs_dict)
-
-            np_action_dict = dict_apply(
-                action_dict,
-                lambda x: x.detach().cpu().numpy()
-            )
-
-            action = np_action_dict['action']   # (1, 8, 7)
-            action = action[:, :self.n_action_steps, :].squeeze(0)
-            ic(action.shape)
-            # 期望形状: (n_envs, n_action_steps, action_dim)
-            obs, reward, done, info = self.env.step(action)
-            done = np.all(done)
-
-        return
+        self.env = self.env_fn()
+        try:
+            obs = self.env.reset()
+            policy.reset()
+            done = False
+            while not done:
+                obs_dict = dict_apply(self._prepare_obs(obs),
+                    lambda x: torch.from_numpy(x).unsqueeze(0).to(policy.device))
+                action = policy.predict_action(obs_dict)['action'].cpu().numpy()
+                action = action[:, :self.n_action_steps, :].squeeze(0)
+                obs, _, done, _ = self.env.step(action)
+                done = np.all(done)
+        finally:
+            self.close()

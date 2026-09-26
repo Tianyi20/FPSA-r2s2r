@@ -25,6 +25,12 @@ class BaseWorkspace:
         if output_dir is None:
             output_dir = HydraConfig.get().runtime.output_dir
         return output_dir
+
+    def _wait_for_saving_thread(self):
+        """Release the previous checkpoint payload before copying another one."""
+        if self._saving_thread is not None:
+            self._saving_thread.join()
+            self._saving_thread = None
     
     def run(self):
         """
@@ -36,6 +42,9 @@ class BaseWorkspace:
             exclude_keys=None,
             include_keys=None,
             use_thread=True):
+        # A checkpoint payload contains a CPU copy of the model and optimizer.
+        # Serializing async saves prevents latest + top-k copies from coexisting.
+        self._wait_for_saving_thread()
         if path is None:
             path = pathlib.Path(self.output_dir).joinpath('checkpoints', f'{tag}.ckpt')
         else:
@@ -64,10 +73,10 @@ class BaseWorkspace:
                 payload['pickles'][key] = dill.dumps(value)
         if use_thread:
             self._saving_thread = threading.Thread(
-                target=lambda : torch.save(payload, path.open('wb'), pickle_module=dill))
+                target=_save_payload, args=(payload, path))
             self._saving_thread.start()
         else:
-            torch.save(payload, path.open('wb'), pickle_module=dill)
+            _save_payload(payload, path)
         return str(path.absolute())
     
     def get_checkpoint_path(self, tag='latest'):
@@ -121,9 +130,11 @@ class BaseWorkspace:
         However, loading a snapshot assumes the code stays exactly the same.
         Use save_checkpoint for long-term storage.
         """
+        self._wait_for_saving_thread()
         path = pathlib.Path(self.output_dir).joinpath('snapshots', f'{tag}.pkl')
         path.parent.mkdir(parents=False, exist_ok=True)
-        torch.save(self, path.open('wb'), pickle_module=dill)
+        with path.open('wb') as file:
+            torch.save(self, file, pickle_module=dill)
         return str(path.absolute())
     
     @classmethod
@@ -143,3 +154,8 @@ def _copy_to_cpu(x):
         return [_copy_to_cpu(k) for k in x]
     else:
         return copy.deepcopy(x)
+
+
+def _save_payload(payload, path):
+    with path.open('wb') as file:
+        torch.save(payload, file, pickle_module=dill)

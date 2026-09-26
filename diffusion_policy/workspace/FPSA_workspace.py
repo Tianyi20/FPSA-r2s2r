@@ -8,6 +8,7 @@ if __name__ == "__main__":
     os.chdir(ROOT_DIR)
 
 import os
+from contextlib import contextmanager
 import hydra
 import torch
 from omegaconf import OmegaConf
@@ -18,7 +19,6 @@ import random
 import wandb
 import tqdm
 import numpy as np
-import shutil
 from diffusion_policy.workspace.base_workspace import BaseWorkspace
 from diffusion_policy.policy.FPSA_policy import FPSAImagePolicy
 from diffusion_policy.dataset.base_dataset import BaseImageDataset
@@ -30,6 +30,58 @@ from diffusion_policy.model.diffusion.ema_model import EMAModel
 from diffusion_policy.model.common.lr_scheduler import get_scheduler
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
+
+
+def make_dataloader(dataset, config):
+    kwargs = OmegaConf.to_container(config, resolve=True)
+    if kwargs.get('num_workers', 0) == 0:
+        kwargs.pop('prefetch_factor', None)
+        kwargs['persistent_workers'] = False
+    return DataLoader(dataset, **kwargs)
+
+
+@contextmanager
+def epoch_batches(loader, **kwargs):
+    iterator = iter(loader)
+    try:
+        with tqdm.tqdm(iterator, **kwargs) as progress:
+            yield progress
+    finally:
+        # PyTorch exposes no public iterator.close(); also drain early debug exits.
+        if loader.num_workers and not loader.persistent_workers:
+            iterator._shutdown_workers()
+
+
+@contextmanager
+def rollout_memory(model, optimizer, policy):
+    """Offload training state without changing pending gradients or state devices."""
+    device = next(model.parameters()).device
+    gradients = []
+    state_devices = []
+    try:
+        for param in model.parameters():
+            if param.grad is not None:
+                gradients.append((param, param.grad.cpu()))
+                param.grad = None
+        if model is not policy:
+            model.to('cpu')
+        for state in optimizer.state.values():
+            for key in state:
+                if isinstance(state[key], torch.Tensor):
+                    state_devices.append((state, key, state[key].device))
+                    state[key] = state[key].cpu()
+        if device.type == 'cuda':
+            with torch.cuda.device(device):
+                torch.cuda.empty_cache()
+        yield
+    finally:
+        if model is not policy:
+            model.to(device)
+        for state, key, original_device in state_devices:
+            state[key] = state[key].to(original_device)
+        for param, grad in gradients:
+            param.grad = grad.to(param.device)
+
 
 class FPSAImageWorkspace(BaseWorkspace):
     include_keys = ['global_step', 'epoch']
@@ -72,12 +124,12 @@ class FPSAImageWorkspace(BaseWorkspace):
         dataset: BaseImageDataset
         dataset = hydra.utils.instantiate(cfg.task.dataset)
         assert isinstance(dataset, BaseImageDataset)
-        train_dataloader = DataLoader(dataset, **cfg.dataloader)
+        train_dataloader = make_dataloader(dataset, cfg.dataloader)
         normalizer = dataset.get_normalizer()
 
         # configure validation dataset
         val_dataset = dataset.get_validation_dataset()
-        val_dataloader = DataLoader(val_dataset, **cfg.val_dataloader)
+        val_dataloader = make_dataloader(val_dataset, cfg.val_dataloader)
 
         self.model.set_normalizer(normalizer)
         if cfg.training.use_ema:
@@ -102,15 +154,6 @@ class FPSAImageWorkspace(BaseWorkspace):
             ema = hydra.utils.instantiate(
                 cfg.ema,
                 model=self.ema_model)
-
-        # configure env
-        # Do not reuse env runners that create at beginning
-        # Move env runner creation before every rollout
-        # env_runner: BaseImageRunner
-        # env_runner = hydra.utils.instantiate(
-        #     cfg.task.env_runner,
-        #     output_dir=self.output_dir)
-        # assert isinstance(env_runner, BaseImageRunner)
 
         # configure logging
         wandb_run = wandb.init(
@@ -160,13 +203,15 @@ class FPSAImageWorkspace(BaseWorkspace):
                     self.model.obs_encoder.requires_grad_(False)
 
                 train_losses = list()
-                with tqdm.tqdm(train_dataloader, desc=f"Training epoch {self.epoch}", 
+                with epoch_batches(train_dataloader, desc=f"Training epoch {self.epoch}",
                         leave=False, mininterval=cfg.training.tqdm_interval_sec) as tepoch:
                     for batch_idx, batch in enumerate(tepoch):
                         # device transfer
                         batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
                         if train_sampling_batch is None:
-                            train_sampling_batch = batch
+                            # Only transfer this batch back for sampling.
+                            train_sampling_batch = dict_apply(
+                                batch, lambda x: x.detach().cpu())
 
                         # compute loss
                         raw_loss = self.model.compute_loss(batch)
@@ -201,9 +246,12 @@ class FPSAImageWorkspace(BaseWorkspace):
                             json_logger.log(step_log)
                             self.global_step += 1
 
+                        del batch, raw_loss, loss
                         if (cfg.training.max_train_steps is not None) \
                             and batch_idx >= (cfg.training.max_train_steps-1):
                             break
+
+                del tepoch
 
                 # at the end of each epoch
                 # replace train_loss with epoch average
@@ -216,39 +264,34 @@ class FPSAImageWorkspace(BaseWorkspace):
                     policy = self.ema_model
                 policy.eval()
 
-                # run rollout
-                # if (self.epoch % cfg.training.rollout_every) == 0:
-                #     runner_log = env_runner.run(policy)
-                #     # log all
-                #     step_log.update(runner_log)
                 if (self.epoch % cfg.training.rollout_every) == 0:
-                    env_runner = hydra.utils.instantiate(
-                        cfg.task.env_runner,
-                        output_dir=self.output_dir
-                    )
-                    assert isinstance(env_runner, BaseImageRunner)
-
-                    try:
-                        runner_log = env_runner.run(policy)
-                        step_log.update(runner_log)
-                    finally:
-                        env_runner.env.close()
-                        del env_runner
+                    with rollout_memory(self.model, self.optimizer, policy):
+                        env_runner = hydra.utils.instantiate(
+                            cfg.task.env_runner, output_dir=self.output_dir)
+                        try:
+                            assert isinstance(env_runner, BaseImageRunner)
+                            step_log.update(env_runner.run(
+                                policy, global_step=self.global_step))
+                        finally:
+                            env_runner.close()
+                            del env_runner
 
 
                 # run validation
                 if (self.epoch % cfg.training.val_every) == 0:
                     with torch.no_grad():
                         val_losses = list()
-                        with tqdm.tqdm(val_dataloader, desc=f"Validation epoch {self.epoch}", 
+                        with epoch_batches(val_dataloader, desc=f"Validation epoch {self.epoch}",
                                 leave=False, mininterval=cfg.training.tqdm_interval_sec) as tepoch:
                             for batch_idx, batch in enumerate(tepoch):
                                 batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
                                 loss = self.model.compute_loss(batch)
-                                val_losses.append(loss)
+                                val_losses.append(loss.item())
+                                del batch, loss
                                 if (cfg.training.max_val_steps is not None) \
                                     and batch_idx >= (cfg.training.max_val_steps-1):
                                     break
+                        del tepoch
                         if len(val_losses) > 0:
                             val_loss = torch.mean(torch.tensor(val_losses)).item()
                             # log epoch average validation loss
@@ -266,12 +309,7 @@ class FPSAImageWorkspace(BaseWorkspace):
                         pred_action = result['action_pred']
                         mse = torch.nn.functional.mse_loss(pred_action, gt_action)
                         step_log['train_action_mse_error'] = mse.item()
-                        del batch
-                        del obs_dict
-                        del gt_action
-                        del result
-                        del pred_action
-                        del mse
+                        del batch, obs_dict, gt_action, result, pred_action, mse
                 
                 # checkpoint
                 if (self.epoch % cfg.training.checkpoint_every) == 0:

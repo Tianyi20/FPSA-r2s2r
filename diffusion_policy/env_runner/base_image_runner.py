@@ -7,3 +7,10 @@ class BaseImageRunner:
 
     def run(self, policy: BaseImagePolicy) -> Dict:
         raise NotImplementedError()
+
+    def close(self):
+        """Close an owned vector environment, if the runner still has one."""
+        env = getattr(self, 'env', None)
+        if env is not None:
+            env.close()
+            self.env = None
