@@ -10,7 +10,7 @@ demo:
   max_steps: 0
   sleep_seconds: 0.0
 mp_collect:
-  output_root: /mnt/storage/DP_data/baseline_bracket
+  output_root: /mnt/storage/FPSA_data/task_pickup/
   num_episodes: 3000
   num_processes: 10
   base_seed: 43
@@ -20,11 +20,11 @@ mp_collect:
   record_every_n_sim_steps: 12
   restart_every: 1
 make_scene:
-  env_mesh_path: ./data/background/repaired_table/tabletop.obj
-  manipulated_obj_path: ./data/objects/bracket/bracket_texture/bracket.obj
-  initial_grasp_path: ./data/objects/bracket/bracket_texture/bracket_grasp.yaml
+  env_mesh_path: data/background/repaired_table/tabletop.obj
+  manipulated_obj_path: data/objects/bracket/bracket.obj
+  initial_grasp_path: data/objects/bracket/bracket_grasp.yaml
   if_FPSA: true
-  fpsa_aug_root: ./data/objects/bracket/fpsa_aug_outputs
+  fpsa_aug_root: data/objects/bracket/fpsa_aug_outputs
   fpsa_include_base: true
   obj_pose_base:
   - 0.55

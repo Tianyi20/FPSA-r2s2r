@@ -19,7 +19,7 @@ manual_panda_grasp_editor.py
 
     python get_initial_grasp_guess.py data/objects/gear_extraction/gear/gear.obj --out tool_grasp.yaml
 
-    python get_initial_grasp_guess.py /home/iadc/GeoBridge/data/objects/banana/banana.obj --out /home/iadc/GeoBridge/data/objects/banana/grasp.yaml
+    python get_initial_grasp_guess.py ./data/objects/banana/banana.obj --out ./data/objects/banana/grasp.yaml
 快捷键（建议先看终端，会持续打印当前 pose）：
     平移（沿 mesh 坐标系）
       A / D : -X / +X

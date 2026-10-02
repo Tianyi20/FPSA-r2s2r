@@ -10,7 +10,7 @@ demo:
   max_steps: 0
   sleep_seconds: 0.0
 mp_collect:
-  output_root: /mnt/storage/DP_data/fisheye_wrench_engagement
+  output_root: /mnt/storage/FPSA_data/task_wrench/
   num_episodes: 3000
   num_processes: 10
   base_seed: 43
@@ -21,14 +21,14 @@ mp_collect:
   restart_every: 1
 make_scene:
   env_mesh_path: ./data/background/repaired_table/tabletop.obj
-  manipulated_obj_path: ./data/objects/screw/screw_v3/screw_v3.obj
-  manipulated_obj_collision_path: ./data/objects/screw/screw_v3/screw_collision_v3.obj
-  wrench_mesh_path: data/objects/wrench/high_quality/wrench.obj
+  manipulated_obj_path: ./data/objects/screw/screw_v3.obj
+  manipulated_obj_collision_path: ./data/objects/screw/screw_collision_v3.obj
+  wrench_mesh_path: data/objects/wrench/wrench.obj
   clipper_obj_path: data/objects/clipper/clipper_v3/clipper_v3.obj
   initial_grasp_path: data/objects/screw/wrench_engage.yaml
   if_FPSA_tool: true
-  fpsa_tool_aug_root: data/objects/wrench/wrench_aug_outputs
-  fpsa_tool_include_base: false
+  fpsa_tool_aug_root: data/objects/wrench/fpsa_aug_outputs
+  fpsa_tool_include_base: true
   wrench_collision_path: null
   base_wrench_to_tcp_pos:
   - 0.06989

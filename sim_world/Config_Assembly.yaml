@@ -10,7 +10,7 @@ demo:
   max_steps: 0
   sleep_seconds: 0.0
 mp_collect:
-  output_root: /mnt/storage/FPSA_data/Assembly/
+  output_root: /mnt/storage/FPSA_data/task_assembly/
   num_episodes: 3000
   num_processes: 10
   base_seed: 43
@@ -26,8 +26,8 @@ make_scene:
   assembly_child_path: data/objects/assembly/child/assembly_child.obj
   initial_grasp_path: data/objects/assembly/tool/tool_grasp.yaml
   if_FPSA_tool: true
-  fpsa_tool_aug_root: data/objects/assembly/tool/assemblyTool_aug_outputs
-  fpsa_tool_include_base: false
+  fpsa_tool_aug_root: data/objects/assembly/tool/fpsa_aug_outputs
+  fpsa_tool_include_base: true
   parentobj_pose_base:
   - 0.45
   - -0.1

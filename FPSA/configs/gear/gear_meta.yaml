@@ -1,47 +1,25 @@
-# FPSA manual annotation.
-# Edit `range` manually before running FPSA_batch_randomizer.py.
-# `constrained_ids` includes `reshaped_ids`.
-# `reshaped_vector` and `range` are per-handle and match the order of `reshaped_ids`.
 object:
-  obj_path: /home/iadc/GeoBridge/data/objects/gear_extraction/gear/gear.obj
-  initial_grasp_path: /home/iadc/GeoBridge/data/objects/gear_extraction/gear/grasp.yaml
+  obj_path: ./data/objects/gear_extraction/gear/gear.obj
+  initial_grasp_path: ./data/objects/gear_extraction/gear/grasp.yaml
   name: gear
 
 solver:
   max_iters: 50
-  method_max_iters:
-    APAP: 50
-    slippage: 50
-  k_ring: 3
-  use_distance_weights: true
-  quat_order: xyzw
-  patch_method: k_ring
+  vertex_solve_params:
+    bc_weight: 10000000.0
 
 sampler:
-  n_shapes: 100
-  seed: 43
   max_workers: 24
-  mp_start_method: spawn
-  label_mode: balanced       # balanced/random_one/random_k/all
   labels: [gear_streching]
-  labels_per_shape: 1
-  value_sampling: linspace   # linspace/random
-  sampling_strategy: cartesian
+  linspace_points_per_stage: 60
 
 output:
-  root: Gear_aug_outputs
-  layout: per_shape_dir      # per_shape_dir/flat
+  root: ./data/objects/gear_extraction/gear/fpsa_aug_outputs
   overwrite: true
-  write_coacd: true
-  save_raw_deformed: false
-  save_debug: true
 
 
 deformations:
   - label: gear_streching
-    type: displacement
-    method: slippage
-    description: Manually annotated FPSA deformation label
     constrained_ids: [260, 257, 5437, 255, 469, 468, 467, 466, 464, 462, 459, 455,
       453, 450, 447, 275, 272, 269, 265, 263, 267, 1, 451, 452, 460, 461, 465, 258,
       259, 254, 270, 271, 273, 274, 276, 644, 648, 5463, 5405, 5454, 5416, 5320, 5170,
@@ -56,16 +34,4 @@ deformations:
       - [0.7071067811865476, -0.7071067811865476, 0.0]
       - [-0.7071067811865476, -0.7071067811865476, 0.0]
       - [-0.7071067811865476, 0.7071067811865476, 0.0]
-    range:
-      - [-0.03, 0.12]
-      - [-0.03, 0.12]
-      - [-0.03, 0.12]
-      - [-0.03, 0.12]
-      - [-0.03, 0.12]
-      - [-0.03, 0.12]
-      - [-0.03, 0.12]
-      - [-0.03, 0.12]
-    coupled: false
-    normalize_vector: true
-    distribution: uniform
-    weight: 1.0
+    range: [-0.03, 0.10]

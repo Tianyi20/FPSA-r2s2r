@@ -8,9 +8,8 @@ import numpy as np
 # IO helpers
 # ----------------------------
 
-import argparse
 import yaml
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence
 from pathlib import Path
 import json
 
@@ -111,8 +110,8 @@ def to_builtin(x: Any) -> Any:
     return x
 
 if __name__ == "__main__":
-    obj_path = "/home/iadc/GeoBridge/data/objects/assembly/tool/tool.obj"
-    initial_grasp_path = "/home/iadc/GeoBridge/data/objects/assembly/tool/tool_grasp.yaml"
+    obj_path = "./data/objects/assembly/tool/tool.obj"
+    initial_grasp_path = "./data/objects/assembly/tool/tool_grasp.yaml"
 
     augmentor = ShapeAugmentor(
         obj_path=obj_path,
@@ -133,7 +132,7 @@ if __name__ == "__main__":
     T_origin = np.eye(4)
     T_origin[:3, 3] = [0.0, 0.0, 0.0]
     # ============================================================
-    # Step 1: APAP refinement
+    # Step 1: ARAP refinement
     # ============================================================
     # This call starts from Step 1's result, not from the original mesh.
     # The displacements below are therefore incremental displacements on top of
@@ -161,12 +160,12 @@ if __name__ == "__main__":
         displace_idxs=jaw_move_ids,
         displacements=jaw_slippage_displacements,
         max_iters=200,
-        reshape_method="APAP",
-        input_name="step01_apap",
+        reshape_method="ARAP",
+        input_name="step01_arap",
     )
 
     augmentor.write_augment_obj(
-        output_path="step01_apap.obj",
+        output_path="step01_arap.obj",
         write_coacd=False,
     )
 
@@ -178,7 +177,7 @@ if __name__ == "__main__":
     # Step 2: slippage reshaping
     # ============================================================
     # This starts from the original mesh. After this call, augmentor.V_work is
-    # automatically updated to the slippage result, so the next APAP call will
+    # automatically updated to the slippage result, so the next ARAP call will
     # use the slippage-deformed mesh as input.
     constraint_ids = [17, 15, 19, 13, 208, 164, 105, 106, 107, 108, 103, 118, 119,
       120, 121, 122, 128, 78, 93, 92, 91, 90, 89, 88, 123, 18, 16, 14, 12, 81, 82,
@@ -186,8 +185,8 @@ if __name__ == "__main__":
       126, 66, 39, 184, 173, 48, 46, 45, 6, 149, 148, 147, 57, 40, 41, 28, 29, 1,
       169, 165, 26, 51, 191, 273, 281, 278, 262, 4, 5, 52, 9, 11, 23, 22, 71, 72,
       73, 133, 134, 135, 355, 354]
-    apap_move_ids = [9, 11, 23, 22, 71, 72, 73, 133, 134, 135, 355, 354]
-    apap_refine_displacements = np.array([
+    arap_move_ids = [9, 11, 23, 22, 71, 72, 73, 133, 134, 135, 355, 354]
+    arap_refine_displacements = np.array([
         [0.0, 0.03, 0.0],
         [0.0, 0.03, 0.0],
         [0.0, 0.03, 0.0],
@@ -204,8 +203,8 @@ if __name__ == "__main__":
 
     V_final = augmentor.displacement_reshape(
         constraint_ids=constraint_ids,
-        displace_idxs=apap_move_ids,
-        displacements=apap_refine_displacements,
+        displace_idxs=arap_move_ids,
+        displacements=arap_refine_displacements,
         max_iters=120,
         reshape_method="slippage",
         input_name="step02_slippage",
@@ -222,7 +221,7 @@ if __name__ == "__main__":
     # Grasp transfer and visualization
     # ============================================================
     # self.V is still the original reference mesh. self.V_opt is the final mesh
-    # after slippage -> APAP, so grasp transfer maps the original grasp to the
+    # after ARAP -> slippage, so grasp transfer maps the original grasp to the
     # final chained deformation.
 
 
@@ -245,6 +244,3 @@ if __name__ == "__main__":
     
 
     write_grasp_yaml("transferred_grasp.yaml",T_new, mesh_path="step02_slippage.obj" )
-
-    
-

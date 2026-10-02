@@ -7,12 +7,12 @@ This version is intentionally simple and stable:
   3. Direction selection is button-based; there is no large center axis selector in the scene.
   4. Direction buttons include +X/-X/+Y/-Y/+Z/-Z plus diagonal plane directions such as +XY, +X-Y, -X+Y, -XY.
   5. Every handle has a direction. Newly selected handles default to +X.
-  6. The output YAML is directly compatible with FPSA_batch_randomizer.py and uses
+  6. The output YAML is directly compatible with grasp_randomizer.py and uses
      per-handle `reshaped_vector` and per-handle `range` lists.
 
 Typical usage:
     python FPSA_annotation_helper_gui_axis.py \
-        --mesh /home/iadc/GeoBridge/data/objects/gear_extraction/gear/gear.obj \
+        --mesh ./data/objects/gear_extraction/gear/gear.obj \
         --label gear_streching \
         --out gear_streching.yaml
 
@@ -366,7 +366,7 @@ def write_deformation_yaml(path: str | Path, record: dict, wrap_deformations: bo
 
     header = (
         "# FPSA manual annotation.\n"
-        "# Edit `range` manually before running FPSA_batch_randomizer.py.\n"
+        "# Edit `range` manually before running grasp_randomizer.py.\n"
         "# `constrained_ids` includes `reshaped_ids`.\n"
         "# `reshaped_vector` and `range` are per-handle and match the order of `reshaped_ids`.\n"
     )

@@ -7,7 +7,6 @@ import slippage_reshaping as sr
 from pathlib import Path
 import open3d as o3d
 from sim_world.src.ultility import load_initial_grasp_pose, coacd_convex_decomposition
-from icecream import ic
 
 class ShapeAugmentor:
     def __init__(self, obj_path, initial_grasp_path=None):
@@ -277,8 +276,8 @@ class ShapeAugmentor:
                 handle_error_distrib_enabled=handle_error_distrib_enabled,
                 input_name=input_name,
             )
-        elif method == "apap":
-            return self.APAP_reshape(
+        elif method == "arap":
+            return self.ARAP_reshape(
                 constraint_ids=constraint_ids,
                 target_positions=target_positions,
                 max_iters=max_iters,
@@ -286,7 +285,10 @@ class ShapeAugmentor:
                 input_name=input_name,
             )
         else:
-            raise ValueError(f"Unknown reshape_method: {reshape_method}. Supported: 'slippage', 'APAP'")
+            raise ValueError(
+                f"Unknown reshape_method: {reshape_method}. "
+                "Supported: 'slippage', 'ARAP'"
+            )
 
     def write_augment_obj(self, output_path, write_coacd=True, return_paths=False):
         if self.V_opt is None:
@@ -309,9 +311,9 @@ class ShapeAugmentor:
     
 
     # ============================================================
-    # APAP deformation
+    # ARAP deformation
     # ============================================================
-    def APAP_reshape(self, 
+    def ARAP_reshape(self,
                      constraint_ids,
                      target_positions=None,
                      max_iters=20,
@@ -352,7 +354,7 @@ class ShapeAugmentor:
         )
 
         with o3d.utility.VerbosityContextManager(
-                o3d.utility.VerbosityLevel.Debug) as cm:
+                o3d.utility.VerbosityLevel.Debug):
             mesh_prime = mesh.deform_as_rigid_as_possible(constraint_ids_o3d,
                                                         target_positions_o3d,
                                                         max_iter=max_iters,
@@ -361,7 +363,7 @@ class ShapeAugmentor:
         V_new = np.asarray(mesh_prime.vertices, dtype=np.float64)
         if V_new.shape != V_in.shape:
             raise ValueError(
-                f"APAP returned V_new with shape {V_new.shape}, expected {V_in.shape}"
+                f"ARAP returned V_new with shape {V_new.shape}, expected {V_in.shape}"
             )
 
         self.V_opt = V_new.copy()

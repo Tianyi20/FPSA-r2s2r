@@ -10,7 +10,7 @@ demo:
   max_steps: 0
   sleep_seconds: 0.0
 mp_collect:
-  output_root: /mnt/storage/DP_data/GPU_test
+  output_root: /mnt/storage/FPSA_data/task_gear_extraction/
   num_episodes: 3000
   num_processes: 10
   base_seed: 43
@@ -27,7 +27,7 @@ make_scene:
   gear_collision_path: null
   supportor_collision_path: null
   if_FPSA_gear: true
-  fpsa_gear_aug_root: ./data/objects/gear_extraction/gear/Gear_aug_outputs
+  fpsa_gear_aug_root: data/objects/gear_extraction/gear/fpsa_aug_outputs
   fpsa_gear_include_base: true
   supportor_pose_base:
   - 0.62
@@ -46,7 +46,7 @@ make_scene:
   - 3.141592653589793
   - 3.141592653589793
   support_to_place_pos:
-  - -0.15
+  - -0.19
   - 0.0
   - 0.1
   support_to_place_euler: null
@@ -98,8 +98,8 @@ make_scene:
   distractor_clearance: 0.06
   distractor_path_clearance: 0.06
   distractor_min_target_mask_pixels: 10
-  fix_gear_to_gripper: false
-  randomize_object_in_hand_pose: false
+  fix_gear_to_gripper: True
+  randomize_object_in_hand_pose: True
   object_in_hand_x_jit: 0.002
   object_in_hand_y_jit: 0.002
   object_in_hand_z_jit: 0.002
