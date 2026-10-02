@@ -1,43 +1,23 @@
-version: 1
-
 object:
   name: bracket
-  obj_path: /home/iadc/GeoBridge/data/objects/bracket/bracket_texture/bracket.obj
-  initial_grasp_path: /home/iadc/GeoBridge/data/objects/bracket/bracket_texture/bracket_grasp.yaml
-  auto_repair: false
+  obj_path: ./data/objects/bracket/bracket.obj
+  initial_grasp_path: ./data/objects/bracket/bracket_grasp.yaml
 
 output:
-  root: /home/iadc/GeoBridge/data/objects/bracket/fpsa_aug_outputs
-  layout: flat          # flat | per_shape_dir
-  overwrite: false
-  save_grasp: true
-  save_debug: false
+  root: ./data/objects/bracket/fpsa_aug_outputs
+  overwrite: True
 
 solver:
   max_iters: 70
-  handle_error_distrib_enabled: false
   k_ring: 1
-  use_distance_weights: true
-  quat_order: xyzw
-  return_format: dict
-  visualize_grasp_transfer: false
 
 sampler:
-  seed: 42
-  n_shapes: 800
   max_workers: 20
-  mp_start_method: spawn
   labels: [bracket_x_stretch, bracket_y_stretch, bracket_symetric_stretch_annot]
-  label_mode: balanced  # balanced | random_one | random_k | all
-  labels_per_shape: 1 # Used only by label-mode=random_k
+  linspace_points_per_stage: 70
 
-# 每个 deformation 是一个 function-preserving shape augmentation label。
-# constrained_ids 是固定/约束点；reshaped_ids 是 handle points。
-# runner 会自动把 reshaped_ids 也加入 constraint_ids，避免 FPSA.displacement_reshape 的 subset 限制。
 deformations:
   - label: bracket_x_stretch
-    type: displacement
-    description: Shrink + enlarge bracket by uniformly reshaping four corner vertices along x-axis
     constrained_ids: [346, 339, 343, 345, 330, 337, 344, 329, 1116, 1114, 835, 378, 406, 846]
     reshaped_ids: [835, 378, 406, 846]
     reshaped_vector:
@@ -45,19 +25,9 @@ deformations:
       - [-1.0, 0.0, 0.0]
       - [1.0, 0.0, 0.0]
       - [1.0, 0.0, 0.0]
-    range:
-      - [-0.03, 0.08]
-      - [-0.03, 0.08]
-      - [-0.03, 0.08]
-      - [-0.03, 0.08]
-    coupled: false
-    normalize_vector: true
-    distribution: uniform
-    weight: 1.0
+    range: [-0.03, 0.08]
 
   - label: bracket_y_stretch
-    type: displacement
-    description: Manually annotated FPSA deformation label
     constrained_ids: [339, 346, 343, 345, 966, 1002, 347, 341, 973, 340, 843, 848,
       315, 18, 17, 47]
     reshaped_ids: [843, 848, 315, 18, 17, 47]
@@ -68,22 +38,10 @@ deformations:
       - [0.0, 1.0, 0.0]
       - [0.0, 1.0, 0.0]
       - [0.0, 1.0, 0.0]
-    range:
-      - [-0.035, 0.06]
-      - [-0.035, 0.06]
-      - [-0.035, 0.06]
-      - [-0.035, 0.06]
-      - [-0.035, 0.06]
-      - [-0.035, 0.06]
-    coupled: false
-    normalize_vector: true
-    distribution: uniform
-    weight: 1.0
+    range: [-0.035, 0.06]
 
 
   - label: bracket_symetric_stretch_annot
-    type: displacement
-    description: Manually annotated FPSA deformation label
     constrained_ids: [339, 346, 1114, 343, 345, 333, 340, 341, 1017, 330, 344, 313,
       318, 44, 15]
     reshaped_ids: [313, 318, 44, 15]
@@ -92,12 +50,4 @@ deformations:
       - [0.7071067811865476, -0.7071067811865476, 0.0]
       - [0.7071067811865476, 0.7071067811865476, 0.0]
       - [-0.7071067811865476, 0.7071067811865476, 0.0]
-    range:
-      - [-0.035, 0.06]
-      - [-0.035, 0.06]
-      - [-0.035, 0.06]
-      - [-0.035, 0.06]
-    coupled: false
-    normalize_vector: true
-    distribution: uniform
-    weight: 1.0
+    range: [-0.035, 0.06]

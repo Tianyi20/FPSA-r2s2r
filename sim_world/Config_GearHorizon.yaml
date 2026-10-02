@@ -10,7 +10,7 @@ demo:
   max_steps: 0
   sleep_seconds: 0.0
 mp_collect:
-  output_root: /mnt/storage/DP_data/gear_horizon
+  output_root: /mnt/storage/FPSA_data/task_gear_horizon/
   num_episodes: 3000
   num_processes: 10
   base_seed: 43

@@ -5,8 +5,8 @@ import numpy as np
 
 
 if __name__ == "__main__":
-    obj_path = "/home/iadc/GeoBridge/data/objects/wrench/high_quality/wrench.obj"
-    #initial_grasp_path = "/home/iadc/GeoBridge/data/objects/wrench/wrench_v2/wrench_engage.yaml"
+    obj_path = "./data/objects/wrench/high_quality/wrench.obj"
+    #initial_grasp_path = "./data/objects/wrench/wrench_v2/wrench_engage.yaml"
 
     augmentor = ShapeAugmentor(
         obj_path=obj_path,
@@ -31,7 +31,7 @@ if __name__ == "__main__":
     T_origin = np.eye(4)
     T_origin[:3, 3] = [0.0, 0.0, 0.0]
     # ============================================================
-    # Step 1: APAP refinement
+    # Step 1: ARAP refinement
     # ============================================================
     # This call starts from Step 1's result, not from the original mesh.
     # The displacements below are therefore incremental displacements on top of
@@ -68,12 +68,12 @@ if __name__ == "__main__":
         displace_idxs=jaw_move_ids,
         displacements=jaw_slippage_displacements,
         max_iters=200,
-        reshape_method="APAP",
-        input_name="step01_apap",
+        reshape_method="ARAP",
+        input_name="step01_arap",
     )
 
     augmentor.write_augment_obj(
-        output_path="step01_apap.obj",
+        output_path="step01_arap.obj",
         write_coacd=False,
     )
 
@@ -85,7 +85,7 @@ if __name__ == "__main__":
     # Step 2: slippage reshaping
     # ============================================================
     # This starts from the original mesh. After this call, augmentor.V_work is
-    # automatically updated to the slippage result, so the next APAP call will
+    # automatically updated to the slippage result, so the next ARAP call will
     # use the slippage-deformed mesh as input.
     constraint_ids = [33, 12, 944, 942, 148, 273, 149, 151, 316, 271, 150, 947, 270,
       951, 949, 32, 283, 13, 757, 152, 749, 153, 154, 524, 279, 771, 272, 946, 945,
@@ -97,9 +97,9 @@ if __name__ == "__main__":
       311, 307, 10, 783, 604, 532, 657, 665, 180, 811, 820, 120, 607, 118, 539, 145,
       548, 520, 577, 131, 551, 538, 606, 183, 5, 4, 104, 28, 293, 17, 18, 294, 27,
       20, 295, 25, 521, 514, 509, 233, 234, 93, 61, 731, 726]
-    apap_move_ids = [5, 4, 104, 28, 293, 17, 18, 294, 27, 20, 295, 25, 521, 514, 509,
+    arap_move_ids = [5, 4, 104, 28, 293, 17, 18, 294, 27, 20, 295, 25, 521, 514, 509,
       233, 234, 93, 61, 731, 726]
-    apap_refine_displacements = np.array([
+    arap_refine_displacements = np.array([
         [-0.02, 0.0, 0.0],
         [-0.02, 0.0, 0.0],
         [-0.02, 0.0, 0.0],
@@ -125,8 +125,8 @@ if __name__ == "__main__":
 
     V_final = augmentor.displacement_reshape(
         constraint_ids=constraint_ids,
-        displace_idxs=apap_move_ids,
-        displacements=apap_refine_displacements,
+        displace_idxs=arap_move_ids,
+        displacements=arap_refine_displacements,
         max_iters=120,
         reshape_method="slippage",
         input_name="step02_slippage",
@@ -143,7 +143,7 @@ if __name__ == "__main__":
     # Grasp transfer and visualization
     # ============================================================
     # self.V is still the original reference mesh. self.V_opt is the final mesh
-    # after slippage -> APAP, so grasp transfer maps the original grasp to the
+    # after ARAP -> slippage, so grasp transfer maps the original grasp to the
     # final chained deformation.
 
 
@@ -181,4 +181,3 @@ if __name__ == "__main__":
 
     # save wrench_to_tcp_T as a yaml file for later use in WrenchSim_equidistant_eye.py
     
-

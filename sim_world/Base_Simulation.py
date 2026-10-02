@@ -185,7 +185,7 @@ class Base_Simulation:
         p = self.bullet_client
         flags = p.URDF_ENABLE_CACHED_GRAPHICS_SHAPES
         self.panda = p.loadURDF(
-            "franka_panda/panda_wristcam.urdf",
+            "data/franka_panda/panda_wristcam.urdf",
             self.offset,
             p.getQuaternionFromEuler([0, 0, 0]),
             useFixedBase=True,

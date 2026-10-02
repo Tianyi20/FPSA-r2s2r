@@ -22,5 +22,4 @@ temp_rgb*.png
 .vscode/
 .idea/
 .DS_Store
-.pybullet-egl-patch
 pybullet-egl-patch

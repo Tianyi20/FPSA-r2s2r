@@ -19,7 +19,7 @@ wrench_get_initial_pose.py
 
     python wrench_get_initial_pose.py ./data/objects/screw/screw.obj --out mug_grasp.yaml
 
-    python wrench_get_initial_pose.py /home/iadc/GeoBridge/data/objects/banana/banana.obj --out /home/iadc/GeoBridge/data/objects/banana/grasp.yaml
+    python wrench_get_initial_pose.py ./data/objects/banana/banana.obj --out ./data/objects/banana/grasp.yaml
 快捷键（建议先看终端，会持续打印当前 pose）：
     平移（沿 mesh 坐标系）
       A / D : -X / +X
@@ -149,7 +149,7 @@ def clamp(v: float, lo: float, hi: float) -> float:
 # T_mesh_hand / T_mesh_hand_tcp / hand_tcp_offset_m。
 # ---------------------------
 
-WRENCH_TOOL_MESH_PATH = "/home/iadc/GeoBridge/data/objects/wrench/wrench_v2/wrench_attached_v2.obj"
+WRENCH_TOOL_MESH_PATH = "./data/objects/wrench/wrench_v2/wrench_attached_v2.obj"
 WRENCH_TCP_OFFSET_M = np.array([0.11417, 0.0, 0.0], dtype=float)
 
 # opening/finger_joint 字段对 wrench 没有物理作用，仅保留原导出接口兼容性
