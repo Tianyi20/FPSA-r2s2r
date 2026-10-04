@@ -149,10 +149,10 @@ See [FPSA/README.md](FPSA/README.md) for all supplied configurations, output fil
 Visualize the augmented objects through MeshLab or our script:
 
 ```
-python visualize_augmented_objects.py   --root ./data/objects/assembly/tool/fpsa_aug_outputs   --samples-per-label 5
+python visualize_augmented_objects.py   --root ./data/objects/wrench/fpsa_aug_outputs   --samples-per-label 7
 ```
 
-![pic](pictures/augmented_assembly_overview.png)
+![pic](pictures/augmented_wrench_overview.png)
 
 
 ### 2. Configure and preview a simulation task
