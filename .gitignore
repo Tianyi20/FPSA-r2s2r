@@ -1,10 +1,12 @@
 # Data
-data/
-DP_data/
+data/outputs
+data/DP_data/
+data/background/recon_background_raw.ply
+data/background/recon_background_simplied.ply
+fpsa_aug_outputs
 franka_standalone/collected_data/
 
 # Checkpoints / large model artifacts
-GeoBridgeCheckpoints/
 *.ckpt
 *.pth
 
@@ -22,4 +24,3 @@ temp_rgb*.png
 .vscode/
 .idea/
 .DS_Store
-pybullet-egl-patch
