@@ -271,7 +271,3 @@ If this repository is useful in your research, please cite:
 }
 ```
 
-
-## License
-
-A project-wide license has not yet been added to the repository. Until the maintainers publish one, the absence of a license means the repository cannot be assumed to grant permission to copy, modify, or redistribute its contents. The two submodules retain their own licenses; see [`pybullet-egl-patch/LICENSE`](pybullet-egl-patch/LICENSE) and [`FPSA/slippage-preserving-reshaping/LICENSE`](FPSA/slippage-preserving-reshaping/LICENSE).
