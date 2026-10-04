@@ -53,7 +53,7 @@ def quat_slerp(q0, q1, t):
 
     dot = np.dot(q0, q1)
 
-    # 解决双覆盖，走最短路径
+    # Resolve the quaternion double cover by taking the shortest path.
     if dot < 0.0:
         q1 = -q1
         dot = -dot
@@ -105,11 +105,11 @@ def load_models(bullet_client,
             meshScale=[1, 1, 1],
         )
     
-    body_id = bullet_client.createMultiBody(baseMass= desired_mass,  # 你可以根据需要指定质量
+    body_id = bullet_client.createMultiBody(baseMass= desired_mass,  # Set the desired mass as needed.
                                 baseCollisionShapeIndex=collision_shape_id,
                                 baseVisualShapeIndex=visual_shape_id,
                                 basePosition=position,
-                                # 这里的 baseInertialFramePosition 是 center of mass 相对于 baseposition. very importatnt property. 的pose。-0.01743, -0.08127,  0.02427
+                                # baseInertialFramePosition is the center-of-mass pose relative to basePosition.
                                 baseInertialFramePosition=center_of_mass, 
                                 #baseInertialFrameOrientation=[0, 0, 0, 1],
                                 baseOrientation=baseOrientation)
@@ -160,10 +160,10 @@ def get_true_PositionAndOrientation(bullet_client, body_id):
     local_inertial_pos = dyn[3]      # baseInertialFramePosition
     local_inertial_orn = dyn[4]      # baseInertialFrameOrientation
 
-    # 2) 刚体（返回的是惯性/COM坐标系）在世界下的位姿
+    # 2) World pose of the rigid body's returned inertial/COM frame.
     com_world_pos, com_world_orn = bullet_client.getBasePositionAndOrientation(body_id)
 
-    # 3) 反求“mesh/基坐标系”的世界位姿：  T^W_base = T^W_com * (T^base_inertial)^(-1)
+    # 3) Recover the world pose of the mesh/base frame: T^W_base = T^W_com * (T^base_inertial)^(-1).
     inv_pos, inv_orn = bullet_client.invertTransform(local_inertial_pos, local_inertial_orn)
     mesh_world_pos, mesh_world_orn = bullet_client.multiplyTransforms(com_world_pos, com_world_orn,
                                                         inv_pos, inv_orn)
@@ -234,15 +234,15 @@ def visualize_debug(bullet_client, pos_to_visualize):
     """
     use a red sphere to visualize given pose
     """
-    radius = 0.01  # 1cm 小球
+    radius = 0.01  # 1 cm sphere
 
     visual_shape = bullet_client.bullet_client.createVisualShape(
         shapeType=bullet_client.bullet_client.GEOM_SPHERE,
         radius=radius,
-        rgbaColor=[1, 0, 0, 1]  # 红色
+        rgbaColor=[1, 0, 0, 1]  # Red
     )
 
-    # 创建一个纯视觉 object（无碰撞）
+    # Create a visual-only object with no collision shape.
     bullet_client.camera_marker = bullet_client.bullet_client.createMultiBody(
         baseMass=0,
         baseVisualShapeIndex=visual_shape,
@@ -265,4 +265,3 @@ def inspect_obj_groups(path):
     print("OBJ:", path)
     print("num object groups 'o':", n_o)
     print("num group tags 'g':", n_g)
-

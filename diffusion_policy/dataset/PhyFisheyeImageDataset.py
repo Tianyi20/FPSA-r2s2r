@@ -173,10 +173,10 @@ def test():
 
     agent = sample['obs']['agentview_image'].numpy()         # (T, C, H, W)
 
-    # 转回 matplotlib 显示格式 (T, H, W, C)
+    # Convert back to the Matplotlib display format (T, H, W, C).
     agent_vis = np.moveaxis(agent, 1, -1)
 
-    # 看第0、1、最后1帧
+    # Inspect the first, second, and final frames.
     frame_ids = [0, min(1, agent_vis.shape[0]-1), agent_vis.shape[0]-1]
 
     fig, axes = plt.subplots(len(frame_ids), 2, figsize=(8, 4 * len(frame_ids)))
@@ -192,11 +192,11 @@ def test():
     plt.tight_layout()
     plt.show()
 
-    # 看相邻帧变化量
+    # Inspect changes between adjacent frames.
     if agent_vis.shape[0] >= 2:
         agent_diff = np.mean(np.abs(agent_vis[1] - agent_vis[0]))
         print(f"mean abs diff agentview t1-t0: {agent_diff}")
-        # 也可视化差分图
+        # Also visualize the difference image.
         fig, axes = plt.subplots(1, 2, figsize=(8, 4))
         axes[0].imshow(np.abs(agent_vis[1] - agent_vis[0]))
         axes[0].set_title('agentview |t1-t0|')

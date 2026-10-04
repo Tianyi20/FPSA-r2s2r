@@ -207,6 +207,8 @@ python MP_replaydata.py \
 
 ### 5. Train a policy
 
+We use Diffusion Policy as a deliberately simple, data-driven test bed. Unlike pretrained policies such as π0 or π0.5, it introduces no large-scale vision-language-action prior, so its behavior more directly reflects the demonstrations on which it is trained. Our data generation method is policy-agnostic, and we expect stronger pretrained policies to benefit from the same data as well, although that evaluation is beyond the present scope.
+
 Update `dataset_path` in the selected file under [`diffusion_policy/config/task/`](diffusion_policy/config/task/) so it points to the converted Zarr dataset. Then choose the workspace that matches the observation setup:
 
 ```bash
@@ -243,7 +245,6 @@ Use `python franka_deploy_wristCam.py --help` for all runtime options and safety
 - Policy observations are 224 × 224 RGB images plus end-effector position and quaternion orientation.
 - Simulation comparisons use 50 held-out environments generated from seeds excluded from training-data generation.
 - Pick-up uses the eye-on-base camera; the contact-rich tasks additionally use the wrist fisheye camera.
-- The reported hardware generated 100 augmented shapes in about 15 seconds; a 3,000-episode dataset took about 30 minutes for pick-up and about 2 hours for two-camera tasks.
 
 Exact asset paths and randomization settings are defined in the checked-in YAML files rather than duplicated in this README.
 

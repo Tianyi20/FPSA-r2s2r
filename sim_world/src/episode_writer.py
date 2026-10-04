@@ -39,7 +39,7 @@ class EpisodeWriter:
                 self.agentview_writer = self._make_writer(
                     self.episode_dir / "agentview.mp4", w, h, self.fps
                 )
-            # cv2.VideoWriter 要 BGR
+            # cv2.VideoWriter expects BGR input.
             self.agentview_writer.write(agent[..., ::-1])
             
         if self._if_eye_in_hand:
@@ -81,4 +81,3 @@ class EpisodeWriter:
         }
         with open(self.episode_dir / "episode_meta.json", "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
-

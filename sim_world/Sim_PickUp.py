@@ -559,7 +559,7 @@ class PickUpSim(Base_Simulation):
             self.set_gripper_state(self.target_gripper)
 
         elif state == "move_pregrasp":
-            # 简单 pick-up：从物体上方接近，不再根据 mug tree / rack 计算侧向 approach。
+            # Simple pick-up: approach from above instead of deriving a lateral approach from the mug tree/rack.
             grasp_pos, grasp_orn = self.get_initial_guess_grasp()
 
             pregrasp_pos = grasp_pos.copy()
@@ -583,7 +583,7 @@ class PickUpSim(Base_Simulation):
             self.target_gripper = self.GRIPPER_CLOSED
 
         elif state == "lift_object":
-            # 闭爪后直接沿 world z 方向抬起物体，完成简单 pick-up。
+            # After closing the gripper, lift along world Z to complete the simple pick-up.
             self.motion_target_pos = ee_pos.copy() + np.array([0.0, 0.0, 0.15], dtype=float)
             self.motion_target_orn = ee_orn.copy()
 

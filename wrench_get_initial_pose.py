@@ -1,49 +1,49 @@
 """
 wrench_get_initial_pose.py
 
-一个轻量的“手动抓取 Pose 编辑器”：
-- 加载任意 mesh（obj/stl/ply/glb/gltf/off）
-- 以 mesh 本地坐标系为参考，手动调节 wrench tool 的 grasp pose
-- 显示 wrench tool mesh 以及 tool/TCP 坐标系
-- 支持平移、旋转；opening 相关字段保留以兼容原有导出格式
-- 导出为 JSON / YAML，便于接到 MoveIt / Isaac Sim / 自己的规划器里
+A lightweight manual wrench-tool pose editor that:
+- loads meshes in OBJ, STL, PLY, GLB, GLTF, or OFF format;
+- adjusts the wrench-tool pose in the mesh-local frame;
+- displays the wrench mesh and tool/TCP coordinate frames;
+- supports translation and rotation while retaining opening fields for export compatibility; and
+- exports JSON or YAML for use with MoveIt, Isaac Sim, or a custom planner.
 
-依赖：
+Required:
     pip install open3d numpy
-可选：
+Optional:
     pip install pyyaml
 
-运行：
+Usage:
     python wrench_get_initial_pose.py /path/to/object_mesh.stl
     python wrench_get_initial_pose.py ./data/objects/screw/screw.obj --out mug_grasp.yaml
 
     python wrench_get_initial_pose.py ./data/objects/screw/screw.obj --out mug_grasp.yaml
 
     python wrench_get_initial_pose.py ./data/objects/banana/banana.obj --out ./data/objects/banana/grasp.yaml
-快捷键（建议先看终端，会持续打印当前 pose）：
-    平移（沿 mesh 坐标系）
+Keyboard shortcuts (the terminal continuously prints the current pose):
+    Translation (along mesh-frame axes)
       A / D : -X / +X
       S / W : -Y / +Y
       Q / E : -Z / +Z
 
-    旋转（绕 tool 局部轴）
+    Rotation (about tool-local axes)
       J / L : -Rx / +Rx
       K / I : -Ry / +Ry
       U / O : -Rz / +Rz
 
-    兼容字段
-      [ / ] : 减小 / 增大 opening（仅用于保持原有导出格式，wrench tool 本身不变形）
+    Compatibility field
+      [ / ] : decrease / increase opening (export only; the wrench mesh does not deform)
 
-    步长
-      , / . : 平移步长 ÷2 / ×2
-      ; / ' : 旋转步长 ÷2 / ×2
+    Step size
+      , / . : halve / double the translation step
+      ; / ' : halve / double the rotation step
 
-    其他
-      R     : 重置到初始位姿
-      P     : 打印当前 pose
-      X     : 导出到 --out 指定的文件
-      H     : 打印帮助
-      ESC   : 退出
+    Other
+      R     : reset to the initial pose
+      P     : print the current pose
+      X     : export to the file specified by --out
+      H     : print help
+      ESC   : quit
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ except Exception:
 
 
 # ---------------------------
-# 线性代数辅助
+# Linear-algebra helpers
 # ---------------------------
 
 def rot_x(a: float) -> np.ndarray:
@@ -140,19 +140,19 @@ def clamp(v: float, lo: float, hi: float) -> float:
 
 
 # ---------------------------
-# Wrench tool 可视化配置
-# 坐标约定：
-#   tool/hand frame: wrench_repaired.obj 的本地坐标系
-#   TCP 相对 tool 原点的偏移为 +X 方向 0.16417 m
+# Wrench-tool visualization configuration
+# Coordinate conventions:
+#   tool/hand frame: the local frame of wrench_repaired.obj
+#   TCP offset from the tool origin: 0.16417 m along +X
 #
-# 注意：为了兼容你原来的下游代码，导出字段名仍然保留
+# For downstream compatibility, exported field names remain
 # T_mesh_hand / T_mesh_hand_tcp / hand_tcp_offset_m。
 # ---------------------------
 
 WRENCH_TOOL_MESH_PATH = "./data/objects/wrench/wrench_v2/wrench_attached_v2.obj"
 WRENCH_TCP_OFFSET_M = np.array([0.11417, 0.0, 0.0], dtype=float)
 
-# opening/finger_joint 字段对 wrench 没有物理作用，仅保留原导出接口兼容性
+# opening/finger_joint have no physical effect on the wrench and are retained only for export compatibility.
 MAX_OPENING = 0.080
 DEFAULT_OPENING = 0.040
 
@@ -260,7 +260,7 @@ class WrenchToolEditor:
         self._print_help()
         self._print_pose()
 
-        # 相机看向物体中心
+        # Aim the camera at the object center.
         ctr = self.vis.get_view_control()
         center = self.mesh.get_center()
         ctr.set_lookat(center)
@@ -272,7 +272,7 @@ class WrenchToolEditor:
         def reg(ch: str, fn):
             self.vis.register_key_callback(ord(ch), fn)
 
-        # 平移
+        # Translation
         reg("A", lambda v: self._translate(np.array([-self.trans_step, 0, 0])))
         reg("D", lambda v: self._translate(np.array([+self.trans_step, 0, 0])))
         reg("S", lambda v: self._translate(np.array([0, -self.trans_step, 0])))
@@ -280,7 +280,7 @@ class WrenchToolEditor:
         reg("Q", lambda v: self._translate(np.array([0, 0, -self.trans_step])))
         reg("E", lambda v: self._translate(np.array([0, 0, +self.trans_step])))
 
-        # 旋转（绕 tool 局部轴）
+        # Rotation about tool-local axes
         reg("J", lambda v: self._rotate_local(rot_x(-self.rot_step)))
         reg("L", lambda v: self._rotate_local(rot_x(+self.rot_step)))
         reg("K", lambda v: self._rotate_local(rot_y(-self.rot_step)))
@@ -288,17 +288,17 @@ class WrenchToolEditor:
         reg("U", lambda v: self._rotate_local(rot_z(-self.rot_step)))
         reg("O", lambda v: self._rotate_local(rot_z(+self.rot_step)))
 
-        # 夹爪
+        # Compatibility opening control
         self.vis.register_key_callback(ord("["), lambda v: self._change_opening(-0.002))
         self.vis.register_key_callback(ord("]"), lambda v: self._change_opening(+0.002))
 
-        # 步长
+        # Step size
         self.vis.register_key_callback(ord(","), lambda v: self._set_trans_step(self.trans_step / 2.0))
         self.vis.register_key_callback(ord("."), lambda v: self._set_trans_step(self.trans_step * 2.0))
         self.vis.register_key_callback(ord(";"), lambda v: self._set_rot_step(self.rot_step / 2.0))
         self.vis.register_key_callback(ord("'"), lambda v: self._set_rot_step(self.rot_step * 2.0))
 
-        # 其他
+        # Other controls
         reg("R", lambda v: self._reset())
         reg("P", lambda v: self._print_pose(True))
         reg("X", lambda v: self._export_pose())
@@ -341,7 +341,7 @@ class WrenchToolEditor:
 
     @property
     def finger_joint(self) -> float:
-        # wrench tool 没有 finger joint；这里仅保留原接口兼容性
+        # The wrench has no finger joint; this property is retained for API compatibility.
         return self.opening / 2.0
 
     def _translate(self, delta_mesh: np.ndarray):
@@ -460,14 +460,14 @@ class WrenchToolEditor:
 PandaHandEditor = WrenchToolEditor
 
 def auto_init_from_bbox(mesh: o3d.geometry.TriangleMesh) -> Tuple[np.ndarray, np.ndarray]:
-    # 默认让 wrench TCP frame 与 screw/object mesh frame 的 origin 和 xyz 轴完全重合。
-    # 因为 T_mesh_hand_tcp = T_mesh_hand @ T_hand_tcp，且
-    # T_hand_tcp 的平移为 WRENCH_TCP_OFFSET_M，所以要满足：
+    # By default, align the wrench TCP frame's origin and axes with the object mesh frame.
+    # Since T_mesh_hand_tcp = T_mesh_hand @ T_hand_tcp and T_hand_tcp is translated by
+    # WRENCH_TCP_OFFSET_M, the following must hold:
     #     T_mesh_hand_tcp == Identity
-    # 需要设置：
+    # Therefore set:
     #     R = I
     #     t = -WRENCH_TCP_OFFSET_M
-    # 这样 wrench TCP 原点在 mesh local origin [0, 0, 0]，TCP xyz 轴也与 mesh xyz 轴同向。
+    # This places the wrench TCP at mesh-local [0, 0, 0] with matching XYZ axes.
     R = np.eye(3, dtype=float)
     t = -R @ WRENCH_TCP_OFFSET_M
     return t, R
@@ -521,4 +521,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

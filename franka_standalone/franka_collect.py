@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Franka 上位机 — Keyboard teleop + multi-camera data collection.
+Franka workstation client — Keyboard teleoperation and multi-camera data collection.
 
 Connects to franka_server.py via ZeroRPC, streams L515 RGB-D + fisheye images,
 and records episodes to disk (numpy .npz per episode).

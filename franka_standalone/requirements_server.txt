@@ -1,4 +1,4 @@
-# NUC 下位机 (franka_server.py)
+# Robot-side NUC (franka_server.py)
 zerorpc
 numpy
 scipy

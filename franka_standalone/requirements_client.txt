@@ -1,4 +1,4 @@
-# Workstation 上位机 (franka_control.py / franka_collect.py)
+# Workstation client (franka_control.py / franka_collect.py)
 zerorpc
 numpy
 scipy

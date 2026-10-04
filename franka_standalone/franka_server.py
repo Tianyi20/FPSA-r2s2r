@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Franka 下位机 Step 2 — ZeroRPC server (runs on NUC with polymetis).
+Franka robot-side Step 2 — ZeroRPC server (runs on the NUC with Polymetis).
 
 Prerequisite: polymetis must already be running (Step 1).
   Terminal 1:  bash launch_polymetis.sh          # or launch_robot.py ...

@@ -16,11 +16,11 @@ the checkpoint's ``cfg.task.shape_meta.obs`` rgb keys (see ``plan_cameras``).
 
 Architecture
 ------------
-NUC (下位机):
+NUC (robot-side computer):
     Terminal 1:  bash launch_polymetis.sh 10.168.1.200
     Terminal 2:  python franka_server.py --gripper_robot_ip 10.168.1.200
 
-Workstation (上位机, this script):
+Workstation (control-side computer, this script):
     python franka_deploy_wristCam.py \
         -c data/outputs/2026.09.23/22.24.15_train_FPSA_Fisheye_image_FPSA_Assembly/checkpoints/latest.ckpt \
         -o data/real_deploy \
