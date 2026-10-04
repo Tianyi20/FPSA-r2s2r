@@ -104,13 +104,13 @@ class WrenchSim(Base_Simulation):
         self.target_gripper = None
         self.done = False
 
-        # 当前 state 对应的一段轨迹
+        # Trajectory segment corresponding to the current state
         self.motion_start_pos = None
         self.motion_start_orn = None
         self.motion_target_pos = None
         self.motion_target_orn = None
 
-        # 抓取参考
+        # Grasp reference
         self.last_grasp_pose = None
         self.last_grasp_orn = None
 
@@ -198,7 +198,7 @@ class WrenchSim(Base_Simulation):
             erp=0.9,
         )
 
-        # 关掉 wrench 和 robot 自身碰撞，避免工具和手爪/手腕打架
+        # Disable wrench-robot collisions so the tool does not collide with the gripper or wrist.
         for link_idx in range(-1, p.getNumJoints(self.panda)):
             p.setCollisionFilterPair(
                 self.panda,
@@ -438,7 +438,7 @@ class WrenchSim(Base_Simulation):
         if self.wrench_mesh_path is None:
             raise ValueError("wrench_mesh_path must be provided")
 
-        # 工具固定在哪个 robot link 上
+        # Robot link to which the tool is attached
         self.tool_parent_link = pandaEndEffectorIndex
 
         # Parent/original EE -> wrench mesh. PoseDR can jitter this mounting pose.

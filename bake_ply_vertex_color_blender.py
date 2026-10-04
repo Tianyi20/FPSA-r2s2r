@@ -15,22 +15,22 @@ OUT_DIR = "data/background/recon_background_baked"
 OUT_OBJ = "recon_background_baked.obj"
 OUT_TEXTURE = "recon_background_baked.png"
 
-# 你的 mesh 有 523k faces。
-# 8192 比较稳；如果还脏，并且显存/内存够，可以改成 16384。
+# The reference mesh has 523k faces.
+# 8192 is a reliable default; use 16384 if artifacts remain and memory permits.
 TEXTURE_SIZE = 8192
 
-# bake 边缘扩张，减少 PyBullet 采样到黑边。
-# 对 523k faces，不建议一上来设太大；margin 太大也会浪费 atlas 空间。
+# Expand baked edges to reduce black-border sampling in PyBullet.
+# For 523k faces, start conservatively because a large margin wastes atlas space.
 BAKE_MARGIN_PX = 8
 
-# UV island 间隔，单位是 UV 空间比例。
-# 通常用 BAKE_MARGIN_PX / TEXTURE_SIZE。
+# UV-island spacing as a fraction of UV space.
+# BAKE_MARGIN_PX / TEXTURE_SIZE is usually appropriate.
 UV_ISLAND_MARGIN = BAKE_MARGIN_PX / TEXTURE_SIZE
 
-# 强制忽略/修正 PLY 顶点 alpha，避免透明区域在 PyBullet 里变黑。
+# Ignore or repair PLY vertex alpha to prevent transparent regions from turning black in PyBullet.
 FORCE_ALPHA_TO_ONE = True
 
-# 是否清理 mesh
+# Whether to clean the mesh
 CLEAN_MESH = True
 
 

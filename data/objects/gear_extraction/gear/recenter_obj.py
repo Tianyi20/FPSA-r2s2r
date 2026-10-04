@@ -10,10 +10,10 @@ def recenter_obj(input_path: str, output_path: str) -> None:
     if mesh.vertices.size == 0:
         raise ValueError("OBJ 文件中没有顶点。")
 
-    # 所有 vertices 的平均位置，作为新的原点
+    # Use the mean position of all vertices as the new origin.
     origin = np.mean(mesh.vertices, axis=0)
 
-    # 平移所有顶点，使 origin 移动到 (0, 0, 0)
+    # Translate all vertices so the origin moves to (0, 0, 0).
     mesh.apply_translation(-origin)
 
     mesh.export(output_path)

@@ -11,9 +11,9 @@ import cv2
 import trimesh
 def load_initial_grasp_pose(path: str):
     """
-    读取 grasp_pose.yaml / grasp_pose.json
+    Read grasp_pose.yaml or grasp_pose.json.
 
-    返回 dict，包含：
+    Return a dictionary containing:
         mesh_path: str
         reference_frame: str
         hand_frame: str
@@ -25,9 +25,9 @@ def load_initial_grasp_pose(path: str):
         T_mesh_hand: np.ndarray (4,4)
         T_mesh_hand_tcp: np.ndarray (4,4)
 
-    优先级：
-      1. 若文件中有 T_mesh_hand，则直接使用它恢复 t 和 R
-      2. 否则使用 position_m + quaternion_xyzw
+    Precedence:
+      1. If T_mesh_hand is present, use it directly to recover t and R.
+      2. Otherwise, use position_m and quaternion_xyzw.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(f"抓取文件不存在: {path}")
@@ -321,7 +321,7 @@ def resize_rgb(img, out_size=224):
     img: RGB image, shape [H, W, 3]
     return: RGB image, shape [out_size, out_size, 3]
     """
-    # resize 到 224x224
+    # Resize to 224x224.
     img_224 = cv2.resize(
         img,
         (out_size, out_size),
@@ -387,7 +387,7 @@ def _uniform_shrink_about_point(mesh: trimesh.Trimesh, scale: float, center: np.
 
 def shrink_mesh_uniform(obj_path: str, scale: float = 0.99, about: str = "centroid") -> str:
     """
-    将 mesh 做一次等比缩放（<1.0），返回输出 OBJ 路径（带缓存，旁存）。
+    Uniformly scale the mesh by a factor below 1.0 and return the cached sidecar OBJ path.
     about: "centroid" | "center_mass" | "bbox"
     """
     assert 0.0 < scale < 1.0, "scale 必须在 (0,1)"
@@ -409,8 +409,8 @@ def shrink_mesh_uniform(obj_path: str, scale: float = 0.99, about: str = "centro
 
 def shrink_mesh_by_margin(obj_path: str, margin_m: float = 0.003, about: str = "centroid") -> str:
     """
-    目标是在“半径”意义上整体向内缩 margin_m 米。
-    等效为选择一个 scale = 1 - margin / R_max，其中 R_max = max(||v - c||)。
+    Shrink the mesh inward by margin_m metres in the radial sense.
+    This is equivalent to scale = 1 - margin / R_max, where R_max = max(||v - c||).
     """
     mesh = trimesh.load(obj_path, force="mesh")
     if about == "center_mass":
@@ -422,9 +422,9 @@ def shrink_mesh_by_margin(obj_path: str, margin_m: float = 0.003, about: str = "
 
     R = np.linalg.norm(mesh.vertices - c, axis=1).max()
     if R <= 1e-9:
-        # 退化情况：几乎是点
+        # Degenerate case: the mesh is effectively a point.
         return obj_path
-    scale = max(0.01, 1.0 - float(margin_m) / float(R))  # 防止缩成0
+    scale = max(0.01, 1.0 - float(margin_m) / float(R))  # Prevent collapse to zero.
     out_path = os.path.splitext(obj_path)[0] + f"_shrink{int(scale*1000):03d}.obj"
     if os.path.exists(out_path):
         return out_path
@@ -440,14 +440,14 @@ def shrink_mesh(collision_asset_path: str,
                 shrink_center: str = "centroid",
                 ) -> str:
     """
-    1) 保证是 .obj (旁存)
-    2) 可选 shrink（优先 by_margin，再 by_scale）
-    返回: COACD 输出 obj 路径
+    1) Ensure the input is an OBJ sidecar.
+    2) Optionally shrink it, preferring by_margin over by_scale.
+    Return the COACD output OBJ path.
     """
-    # 1) 保证是 OBJ
+    # 1) Ensure the asset is an OBJ.
     obj_path = collision_asset_path
 
-    # 2) 缩
+    # 2) Shrink it if requested.
     if shrink_mode == "by_margin":
         obj_shrunk = shrink_mesh_by_margin(obj_path, margin_m=margin_m, about=shrink_center)
     elif shrink_mode == "by_scale":

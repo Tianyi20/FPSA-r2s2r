@@ -35,10 +35,10 @@ class ShapeAugmentor:
 
         self._sync_arrays()
         """ 
-        self.V        # 原始 reference mesh，用于 grasp transfer / COACD barycentric binding
-        self.V_ref    # 原始 mesh 的 copy
-        self.V_work   # 当前链式 reshape 的工作 mesh，下一次 reshape 从这里开始
-        self.V_opt    # 最近一次 / 最终 reshape 结果
+        self.V        # Original reference mesh for grasp transfer and COACD barycentric binding
+        self.V_ref    # Copy of the original mesh
+        self.V_work   # Working mesh for chained reshaping; the next reshape starts here
+        self.V_opt    # Most recent/final reshaping result
         """
         self.V_work = self.V.copy()
 
@@ -52,8 +52,8 @@ class ShapeAugmentor:
         self.mesh_coacd = coacd_convex_decomposition(str(self.obj_path))
 
         # default slippare reshaping weights
-        # VertexSolveParams 的默认值与 reshaping_params.h 保持一致。
-        # 每次调用 optimize_mesh 前都可以创建或修改它。
+        # VertexSolveParams defaults match reshaping_params.h.
+        # Create or modify these parameters before each optimize_mesh call.
         self.vertex_solve_params = sr.VertexSolveParams()
         self.vertex_solve_params.normal_weight = 10.0
         self.vertex_solve_params.edge_weight = 1.0
@@ -63,7 +63,7 @@ class ShapeAugmentor:
         self.vertex_solve_params.regularizer_weight = 1e-4
         self.vertex_solve_params.bc_weight = 1e5
 
-        # 如果启用 handle error distribution，其内部参数也可以调整。
+        # Its nested parameters can also be tuned when handle error distribution is enabled.
         # self.vertex_solve_params.handle_error_distrib.num_rings = 4
         # self.vertex_solve_params.handle_error_distrib.off_zone_hc_weight = 1e5
         # self.vertex_solve_params.handle_error_distrib.weakened_hc_weight = 1e2

@@ -1,49 +1,49 @@
 """
 manual_panda_grasp_editor.py
 
-一个轻量的“手动抓取 Pose 编辑器”：
-- 加载任意 mesh（obj/stl/ply/glb/gltf/off）
-- 以 mesh 本地坐标系为参考，手动调节 Franka Panda Hand 的 grasp pose
-- 显示一个简化版 Panda Hand（掌部 + 两个手指）
-- 支持平移、旋转、夹爪开口调节
-- 导出为 JSON / YAML，便于接到 MoveIt / Isaac Sim / 自己的规划器里
+A lightweight manual grasp-pose editor that:
+- loads meshes in OBJ, STL, PLY, GLB, GLTF, or OFF format;
+- adjusts a Franka Panda hand grasp pose in the mesh-local frame;
+- displays a simplified Panda hand (palm and two fingers);
+- supports translation, rotation, and gripper-opening adjustments; and
+- exports JSON or YAML for use with MoveIt, Isaac Sim, or a custom planner.
 
-依赖：
+Required:
     pip install open3d numpy
-可选：
+Optional:
     pip install pyyaml
 
-运行：
+Usage:
     python get_initial_grasp_guess.py /path/to/object_mesh.stl
     python get_initial_grasp_guess.py data/objects/assembly/tool/tool.obj --out tool_grasp.yaml
 
     python get_initial_grasp_guess.py data/objects/gear_extraction/gear/gear.obj --out tool_grasp.yaml
 
     python get_initial_grasp_guess.py ./data/objects/banana/banana.obj --out ./data/objects/banana/grasp.yaml
-快捷键（建议先看终端，会持续打印当前 pose）：
-    平移（沿 mesh 坐标系）
+Keyboard shortcuts (the terminal continuously prints the current pose):
+    Translation (along mesh-frame axes)
       A / D : -X / +X
       S / W : -Y / +Y
       Q / E : -Z / +Z
 
-    旋转（绕 hand 局部轴）
+    Rotation (about hand-local axes)
       J / L : -Rx / +Rx
       K / I : -Ry / +Ry
       U / O : -Rz / +Rz
 
-    夹爪
-      [ / ] : 减小 / 增大 opening（总开口宽度，单位 m）
+    Gripper
+      [ / ] : decrease / increase the total opening width in metres
 
-    步长
-      , / . : 平移步长 ÷2 / ×2
-      ; / ' : 旋转步长 ÷2 / ×2
+    Step size
+      , / . : halve / double the translation step
+      ; / ' : halve / double the rotation step
 
-    其他
-      R     : 重置到初始位姿
-      P     : 打印当前 pose
-      X     : 导出到 --out 指定的文件
-      H     : 打印帮助
-      ESC   : 退出
+    Other
+      R     : reset to the initial pose
+      P     : print the current pose
+      X     : export to the file specified by --out
+      H     : print help
+      ESC   : quit
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ except Exception:
 
 
 # ---------------------------
-# 线性代数辅助
+# Linear-algebra helpers
 # ---------------------------
 
 def rot_x(a: float) -> np.ndarray:
@@ -140,10 +140,11 @@ def clamp(v: float, lo: float, hi: float) -> float:
 
 
 # ---------------------------
-# Franka Hand 可视化配置
-# 坐标约定：
-#   hand frame: +Z 朝抓取前方，+Y 为左手指方向，+X 为掌部横向
-#   franka_hand_opened.obj 需要已经处于 panda_hand 局部坐标系下
+# Franka hand visualization configuration
+# Coordinate conventions:
+#   hand frame: +Z points forward along the grasp, +Y toward the left finger,
+#   and +X across the palm.
+#   franka_hand_opened.obj must already be expressed in the panda_hand local frame.
 # ---------------------------
 
 FRANKA_HAND_OPENED_MESH_PATH = "franka_panda/franka_hand_opened.obj"
@@ -151,7 +152,7 @@ FRANKA_HAND_OPENED_MESH_PATH = "franka_panda/franka_hand_opened.obj"
 MAX_OPENING = 0.080
 DEFAULT_OPENING = 0.040
 
-# 参考常见 Panda 模型里 hand_tcp 相对 panda_hand 的 +Z 偏移
+# Typical +Z offset from panda_hand to hand_tcp in Panda models.
 HAND_TCP_OFFSET_Z = 0.1034
 
 
@@ -258,7 +259,7 @@ class PandaHandEditor:
         self._print_help()
         self._print_pose()
 
-        # 相机看向物体中心
+        # Aim the camera at the object center.
         ctr = self.vis.get_view_control()
         center = self.mesh.get_center()
         ctr.set_lookat(center)
@@ -270,7 +271,7 @@ class PandaHandEditor:
         def reg(ch: str, fn):
             self.vis.register_key_callback(ord(ch), fn)
 
-        # 平移
+        # Translation
         reg("A", lambda v: self._translate(np.array([-self.trans_step, 0, 0])))
         reg("D", lambda v: self._translate(np.array([+self.trans_step, 0, 0])))
         reg("S", lambda v: self._translate(np.array([0, -self.trans_step, 0])))
@@ -278,7 +279,7 @@ class PandaHandEditor:
         reg("Q", lambda v: self._translate(np.array([0, 0, -self.trans_step])))
         reg("E", lambda v: self._translate(np.array([0, 0, +self.trans_step])))
 
-        # 旋转（绕 hand 局部轴）
+        # Rotation about hand-local axes
         reg("J", lambda v: self._rotate_local(rot_x(-self.rot_step)))
         reg("L", lambda v: self._rotate_local(rot_x(+self.rot_step)))
         reg("K", lambda v: self._rotate_local(rot_y(-self.rot_step)))
@@ -286,17 +287,17 @@ class PandaHandEditor:
         reg("U", lambda v: self._rotate_local(rot_z(-self.rot_step)))
         reg("O", lambda v: self._rotate_local(rot_z(+self.rot_step)))
 
-        # 夹爪
+        # Gripper
         self.vis.register_key_callback(ord("["), lambda v: self._change_opening(-0.002))
         self.vis.register_key_callback(ord("]"), lambda v: self._change_opening(+0.002))
 
-        # 步长
+        # Step size
         self.vis.register_key_callback(ord(","), lambda v: self._set_trans_step(self.trans_step / 2.0))
         self.vis.register_key_callback(ord("."), lambda v: self._set_trans_step(self.trans_step * 2.0))
         self.vis.register_key_callback(ord(";"), lambda v: self._set_rot_step(self.rot_step / 2.0))
         self.vis.register_key_callback(ord("'"), lambda v: self._set_rot_step(self.rot_step * 2.0))
 
-        # 其他
+        # Other controls
         reg("R", lambda v: self._reset())
         reg("P", lambda v: self._print_pose(True))
         reg("X", lambda v: self._export_pose())
@@ -339,7 +340,7 @@ class PandaHandEditor:
 
     @property
     def finger_joint(self) -> float:
-        # Panda 通常每个手指 prismatic joint 的位置等于 opening / 2
+        # Each Panda finger prismatic joint is typically positioned at opening / 2.
         return self.opening / 2.0
 
     def _translate(self, delta_mesh: np.ndarray):
@@ -455,11 +456,11 @@ def auto_init_from_bbox(mesh: o3d.geometry.TriangleMesh) -> Tuple[np.ndarray, np
     center = bbox.get_center()
     extent = bbox.get_extent()
 
-    # 初始在物体上方一点，朝 -Z 看下去
+    # Start slightly above the object, looking down along -Z.
     offset = np.array([0.0, 0.0, max(extent) * 0.6 + 0.10], dtype=float)
     t = center + offset
 
-    # 让 hand 的 +Z 朝向物体中心（这里选一个常用 top grasp 姿态）
+    # Point hand +Z toward the object center using a common top-grasp orientation.
     # hand local +Z -> mesh -Z
     R = rot_x(math.pi)
     return t, R
@@ -513,4 +514,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

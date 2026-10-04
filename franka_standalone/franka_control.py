@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Franka 上位机 — Keyboard teleop (NO camera).
+Franka workstation client — Keyboard teleoperation (no camera).
 
 Connects to franka_server.py via ZeroRPC and uses Cartesian impedance control.
 Keyboard WASD controls the robot end-effector, Z/X controls the gripper.

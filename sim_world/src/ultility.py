@@ -9,9 +9,9 @@ import trimesh
 
 def load_initial_grasp_pose(path: str):
     """
-    读取 grasp_pose.yaml / grasp_pose.json
+    Read grasp_pose.yaml or grasp_pose.json.
 
-    返回 dict，包含：
+    Return a dictionary containing:
         mesh_path: str
         reference_frame: str
         hand_frame: str
@@ -23,9 +23,9 @@ def load_initial_grasp_pose(path: str):
         T_mesh_hand: np.ndarray (4,4)
         T_mesh_hand_tcp: np.ndarray (4,4)
 
-    优先级：
-      1. 若文件中有 T_mesh_hand ，则直接使用它恢复 t 和 R
-      2. 否则使用 position_m + quaternion_xyzw
+    Precedence:
+      1. If T_mesh_hand is present, use it directly to recover t and R.
+      2. Otherwise, use position_m and quaternion_xyzw.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(f"抓取文件不存在: {path}")
@@ -111,7 +111,7 @@ def save_transform_yaml(
     key,
 ) -> None:
     """
-    保存 4x4 齐次变换矩阵到 YAML 文件。
+    Save a 4x4 homogeneous transformation matrix to a YAML file.
     """
     transform = np.asarray(transform, dtype=float)
 
@@ -143,7 +143,7 @@ def load_transform_yaml(
     key,
 ) -> np.ndarray:
     """
-    从 YAML 文件读取 4x4 齐次变换矩阵。
+    Read a 4x4 homogeneous transformation matrix from a YAML file.
     """
     yaml_path = Path(yaml_path)
 

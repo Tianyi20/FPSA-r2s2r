@@ -116,7 +116,7 @@ training:
   freeze_encoder: False
   # training loop control
   # in epochs
-  # save checkpoint 的epoch 必须要rollout 不然就没有 test_mean_score
+  # A checkpoint-saving epoch must run a rollout to produce test_mean_score.
   rollout_every: 5 
   checkpoint_every: 5
   val_every: 2
@@ -145,7 +145,7 @@ logging:
 #   save_last_ckpt: True
 #   save_last_snapshot: False
 
-# 这里的checkpoint 可以改成监控 Env runner出来的 score, 需要封装任务的评测接口
+# Checkpoint selection can monitor the EnvRunner score after a task evaluation interface is implemented.
 checkpoint:
   topk:
     monitor_key: test_mean_score

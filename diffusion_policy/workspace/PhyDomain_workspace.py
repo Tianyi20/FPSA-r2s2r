@@ -73,8 +73,8 @@ class PhyDomainWorkspace(BaseWorkspace):
         self.model.set_normalizer(normalizer)
 
         # configure env
-        # 我发现Env 是用来在训练过程中 rollout评价模型的
-        # 可以后期补上来这个EnvRunner接口评价模型
+        # The environment is used to evaluate the model with rollouts during training.
+        # An EnvRunner evaluation interface can be added later.
         env_runner: BaseImageRunner
         env_runner = hydra.utils.instantiate(
             cfg.task.env_runner,
