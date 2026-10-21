@@ -1,0 +1,53 @@
+name: FPSA_Assembly_6D
+
+shape_meta: &shape_meta
+  # acceptable types: rgb, low_dim
+  obs:
+    agentview_image:
+      shape: [3, 224, 224]
+      type: rgb
+    robot0_eye_in_hand_image:
+      shape: [3, 224, 224]
+      type: rgb
+    robot0_eef_pos:
+      shape: [3]
+      # type default: low_dim
+    robot0_eef_rot6d:
+      shape: [6]
+    robot0_gripper_qpos:
+      shape: [1]
+  action:
+    shape: [10] # pos(3), rotation_6d(6), gripper(1)
+
+task_name: &task_name FPSA_Assembly_6D
+dataset_type: &dataset_type ph
+dataset_path: &dataset_path ./data/DP_data/Assembly/FPSA_Assembly.zarr
+abs_action: &abs_action True
+
+env_runner:
+  _target_: diffusion_policy.env_runner.FPSA_Assembly_runner.AssemblyEnvRunner
+  rotation_rep: rotation_6d
+  use_agent_cam: True
+  use_fisheye_cam: True
+  n_train: 10
+  max_steps: 250
+  n_train_vis: 2
+  n_test: 40
+  n_test_vis: 4
+  train_start_seed: 46
+  test_start_seed: 20043
+  n_obs_steps: ${n_obs_steps}
+  n_action_steps: ${n_action_steps}
+  fps: 10
+  crf: 22
+  n_envs: 10
+
+dataset:
+  _target_: diffusion_policy.dataset.PhyFisheyeImage6DDataset.PhyFisheyeImage6DDataset
+  zarr_path: *dataset_path
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1+${n_latency_steps}'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  n_obs_steps: ${eval:'${dataset_obs_steps} if ${obs_as_global_cond} else ${horizon}'}
+  seed: 42
+  val_ratio: 0.02

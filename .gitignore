@@ -24,3 +24,4 @@ temp_rgb*.png
 .vscode/
 .idea/
 .DS_Store
+newton_pickup_data/

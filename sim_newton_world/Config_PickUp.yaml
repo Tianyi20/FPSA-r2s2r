@@ -1,0 +1,70 @@
+simulation: Sim_PickUp
+sim_init:
+  world_count: 16
+  fps: 120
+  sim_substeps: 10
+  randomize_initial_ee_pose: true
+  verbose: true
+  # Simulation still runs all worlds; ViewerGL only draws a useful subset.
+  viewer_world_limit: 16
+demo:
+  seed: 47
+  max_steps: 1200
+  record_every_n_frames: 6
+  sleep_seconds: 0.0
+cuda_collect:
+  output_root: ./newton_pickup_data
+  num_episodes: 64
+  batch_size: 16
+  base_seed: 43
+  fps: 10
+  max_steps: 1200
+  record_every_n_frames: 6
+make_scene:
+  env_mesh_path: data/background/repaired_table/tabletop.obj
+  manipulated_obj_path: data/objects/bracket/bracket.obj
+  initial_grasp_path: data/objects/bracket/bracket_grasp.yaml
+  # Use the precomputed mesh SDF directly for hard SDF contacts.
+  if_FPSA: true
+  fpsa_aug_root: data/objects/bracket/fpsa_aug_outputs
+  fpsa_include_base: true
+  # Bounds one-time SDF construction and GPU memory for large world batches.
+  fpsa_asset_pool_size: 32
+  obj_pose_base: [0.55, 0.0, 0.10]
+  obj_euler_base: [0.0, 0.0, 0.0]
+  sdf_max_resolution: 128
+  sdf_narrow_band_range: [-0.01, 0.01]
+  sdf_margin: 0.01
+  sdf_texture_format: uint16
+  sdf_cache_dir: ~/.cache/fpsa_newton/sdf
+  # Contact reduction only: the collision surface remains the precomputed SDF.
+  # A bounded manifold avoids dozens of redundant constraints on one rigid body.
+  object_contact_voxel_resolution: [3, 3, 2]
+  randomize_lighting: true
+  randomize_objpose: true
+  obj_x_jit: 0.15
+  obj_y_jit: 0.20
+  obj_z_eul_jit: 3.141592653589793
+  randomize_campose: true
+  cam_xyz_jit: 0.004
+  cam_eul_jit: 0.002
+  randomize_fisheye_cam: true
+  randomize_camera_intrinsic: true
+  randomize_image_noise: true
+  randomize_robot_texture: true
+  randomize_object_color: true
+  object_color_mode: bounded
+  object_color_strength: 1.0
+  randomize_distractors: true
+  distractor_root: /mnt/storage/GoogleScannedObjects
+  # Reuse a bounded set of GSO meshes across the 1k worlds. Every placement
+  # still uses its world's independent seed; this only bounds mesh/texture IO.
+  distractor_asset_pool_size: 32
+  distractor_num_range: [0, 5]
+  distractor_target_size_range: [0.06, 0.25]
+  distractor_workspace: [[-0.2, 0.8], [-0.72, 0.42]]
+  distractor_robot_base_exclusion: 0.18
+collect_observation:
+  use_agent_cam: true
+  use_eye_in_hand: true
+  direct: false
