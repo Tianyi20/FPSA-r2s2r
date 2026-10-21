@@ -1,0 +1,92 @@
+# Newton/Kamino migration (minimal pickup slice)
+
+This folder is the first Newton replacement for `sim_world`.  The implemented
+slice intentionally contains only the shared simulation layer, visual domain
+randomization, and `Sim_PickUp`; the assembly, gear, wrench, and other task
+simulators remain on PyBullet for now.
+
+## Control architecture
+
+`Sim_PickUp.py` follows `example_ik_cube_stacking_kamino.py`:
+
+1. `set_pickup_target_pose_kernel` interpolates the state-machine pose and
+   gripper targets on the Warp device.
+2. Newton's analytic `IKSolver` maps the pose target to the seven Panda arm
+   joint targets.
+3. The two finger targets are copied into the same `Control.joint_target_q`.
+4. Explicit inverse-dynamics gravity compensation feeds the arm joint force.
+5. `CollisionPipeline` and `SolverKamino` advance ten physics substeps per
+   60 Hz control frame.
+6. `advance_pickup_task_kernel` advances only after both the state duration and
+   the 1 mm / 0.5 degree convergence thresholds are satisfied.
+
+The six reproduced states are `home`, `move_pregrasp`, `open_gripper`,
+`move_grasp`, `close_gripper`, and `lift_object`.
+
+## Run
+
+```bash
+conda run -n newton python demo_newton.py
+```
+
+For a non-visual smoke test:
+
+```bash
+conda run -n newton python demo_newton.py \
+  --headless --max-steps 10 --no-background --no-distractors
+```
+
+Collect 64 episodes in CUDA batches of 16 worlds (one process):
+
+```bash
+conda run -n newton python CUDA_collectdata_newton.py \
+  sim_newton_world/Config_PickUp.yaml \
+  --num-episodes 64 --batch-size 16
+```
+
+This migration is CUDA-only and defaults explicitly to `cuda:0`; it raises a
+clear error instead of falling back to CPU.  Physics and analytic IK use CUDA
+graph replay.  Episode collection intentionally uses one process so Newton,
+Warp, Kamino, and `SensorCamera` share one CUDA context.  `--batch-size` is the
+number of simultaneous Newton worlds; if the total is larger, the collector
+runs consecutive CUDA batches.  Physics, IK, and both camera views are launched
+as batches, while each world is still saved as its own legacy episode folder.
+The collector overrides `sim_init.world_count` with the current batch size, so
+that field does not need to be edited for data collection.
+
+Each world receives its own episode seed.  Separate derived seeds drive the
+Panda texture, FPSA object choice, object pose/color, distractors, camera poses,
+camera intrinsics, and per-camera image noise.  The selected values and derived
+seed table are stored in each episode's `episode_meta.json`.
+
+## Rendering and randomization
+
+Observations use Newton `SensorCamera`, so the renderer is Warp-based rather
+than PyBullet EGL. The camera renderer and its batched image buffers are
+initialized lazily on the first observation request; physics-only and ViewerGL
+runs do not allocate them. The package migrates randomized object and camera
+poses, camera intrinsics, lighting direction, robot and object colors, Google
+Scanned Objects distractors, per-camera image noise, and FPSA object-bundle
+selection. The wrist camera uses the original OpenCV fisheye calibration via
+Newton's OpenCV fisheye ray generator.
+
+GSO distractors are discovered from
+`<distractor_root>/*/1/meshes/model.obj`. Their authored mesh, UVs, and texture
+are visual-only; an oriented bounding box at the same scale is the only
+collision geometry. A bounded mesh pool is shared across worlds so a 1k-world
+scene does not upload hundreds of one-off textures. Placement and asset choice
+still use each world's independent randomization seed.
+
+Manipulated objects use their original triangle mesh directly.  Newton cooks a
+sparse mesh SDF at `make_scene()` time and reuses its content-addressed cache on
+later runs (`~/.cache/fpsa_newton/sdf` by default); no `_coacd.obj` file or
+convex-hull decomposition is used.  The authored background mesh is fixed,
+keeps its original material, and is visual-only.  An invisible analytic plane
+provides the ground collision.
+
+For large interactive batches, all configured worlds continue to run on CUDA,
+but `viewer_world_limit` controls how many are uploaded to ViewerGL (16 by
+default). This visibility mask is applied before ViewerGL populates geometry,
+which avoids exhausting GPU memory on a 1k-world model. `fpsa_asset_pool_size`
+and `distractor_asset_pool_size` bound one-time SDF/texture loading without
+making per-world seeds identical.
