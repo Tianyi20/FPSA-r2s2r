@@ -72,8 +72,8 @@ def set_pickup_target_pose_kernel(
     grasp_rotations: wp.array[wp.vec4],
     safe_approach: float,
     lift_distance: float,
-    home_pos: wp.vec3,
-    home_rot: wp.vec4,
+    home_positions: wp.array[wp.vec3],
+    home_rotations: wp.array[wp.vec4],
     ee_index: int,
     ee_offset: wp.transform,
     num_bodies_per_world: int,
@@ -101,13 +101,15 @@ def set_pickup_target_pose_kernel(
     grasp_rot_vec = grasp_rotations[tid]
     grasp_rot = wp.quaternion(grasp_rot_vec[:3], grasp_rot_vec[3])
 
+    home_pos = home_positions[tid]
+    home_rot_vec = home_rotations[tid]
     target_pos = home_pos
-    target_rot = wp.quaternion(home_rot[:3], home_rot[3])
+    target_rot = wp.quaternion(home_rot_vec[:3], home_rot_vec[3])
     gripper_closed = 0.0
 
     if task == PickUpTask.HOME.value:
         target_pos = home_pos
-        target_rot = wp.quaternion(home_rot[:3], home_rot[3])
+        target_rot = wp.quaternion(home_rot_vec[:3], home_rot_vec[3])
     elif task == PickUpTask.MOVE_PREGRASP.value:
         target_pos = grasp_pos + wp.vec3(0.0, 0.0, safe_approach)
         target_rot = grasp_rot
@@ -185,13 +187,19 @@ class PickUpSim(BaseSimulation):
                 object_pose=seeds["camera_intrinsic"] + 101,
                 fpsa_object=seeds["camera_intrinsic"] + 211,
                 distractor=seeds["camera_intrinsic"] + 307,
+                outscene_pose=seeds["camera_intrinsic"] + 401,
+                plane_height=seeds["camera_intrinsic"] + 503,
             )
         self.objposeDRs = [PoseDR(seed=seeds["object_pose"]) for seeds in self.world_randomization_seeds]
         self.fpsaObjectDRs = [FPSAObjectDR(seed=seeds["fpsa_object"]) for seeds in self.world_randomization_seeds]
         self.distractorDRs = [DistractorDR(seed=seeds["distractor"]) for seeds in self.world_randomization_seeds]
+        self.outsceneDRs = [PoseDR(seed=seeds["outscene_pose"]) for seeds in self.world_randomization_seeds]
+        self.collplaneDRs = [PoseDR(seed=seeds["plane_height"]) for seeds in self.world_randomization_seeds]
         self.objposeDR = self.objposeDRs[0]
         self.fpsaObjectDR = self.fpsaObjectDRs[0]
         self.distractorDR = self.distractorDRs[0]
+        self.outsceneDR = self.outsceneDRs[0]
+        self.collplaneDR = self.collplaneDRs[0]
         self.safe_approach = 0.10
         self.lift_distance = 0.15
         self.state = TASK_NAMES[0]
@@ -212,6 +220,94 @@ class PickUpSim(BaseSimulation):
         x_axis = np.cross(y_axis, normal)
         return Rotation.from_matrix(np.column_stack([x_axis, y_axis, normal])).as_quat().astype(np.float32)
 
+    @staticmethod
+    def _apply_robot_textures_to_builder(scene, robot_builder, shape_start, texture_cfg):
+        """Attach sampled image textures to the copied visual meshes.
+
+        Panda's MJCF visual OBJ files do not contain UV coordinates.  A stable
+        planar projection is synthesized for ViewerGL; SensorCamera can also
+        fall back to its cubic projection.  Collision sources are never copied
+        or modified.
+        """
+        specular = texture_cfg.get("specular")
+        roughness = None if specular is None else float(np.clip(1.0 - specular, 0.02, 1.0))
+        mesh_cache = {}
+        for local_shape_id in range(robot_builder.shape_count):
+            if not (robot_builder.shape_flags[local_shape_id] & newton.ShapeFlags.VISIBLE):
+                continue
+            source = robot_builder.shape_source[local_shape_id]
+            if not isinstance(source, newton.Mesh):
+                continue
+            link_id = int(robot_builder.shape_body[local_shape_id])
+            link_cfg = texture_cfg["link_textures"].get(link_id)
+            if link_cfg is None:
+                continue
+            cache_key = (id(source), id(link_cfg["image"]))
+            textured = mesh_cache.get(cache_key)
+            if textured is None:
+                vertices = np.asarray(source.vertices, dtype=np.float32)
+                uvs = source.uvs
+                if uvs is None:
+                    span = np.ptp(vertices, axis=0)
+                    axes = np.argsort(span)[-2:]
+                    projected = vertices[:, axes]
+                    lower = projected.min(axis=0)
+                    denom = np.maximum(projected.max(axis=0) - lower, 1.0e-6)
+                    uvs = (projected - lower) / denom
+                textured = newton.Mesh(
+                    vertices=vertices,
+                    indices=np.asarray(source.indices, dtype=np.int32),
+                    normals=None if source.normals is None else np.asarray(source.normals, dtype=np.float32),
+                    uvs=np.asarray(uvs, dtype=np.float32),
+                    compute_inertia=False,
+                    is_solid=source.is_solid,
+                    color=(1.0, 1.0, 1.0),
+                    roughness=roughness,
+                    metallic=source.metallic,
+                    texture=link_cfg["image"],
+                )
+                mesh_cache[cache_key] = textured
+            global_shape_id = shape_start + local_shape_id
+            scene.shape_source[global_shape_id] = textured
+            scene.shape_color[global_shape_id] = (1.0, 1.0, 1.0)
+
+    def _add_randomized_skybox(self, scene, world_id, patterns, texture_size):
+        """Reproduce the four textured walls and one dark wall from PyBullet."""
+        center_x, center_y, base_z = map(float, self.offset)
+        specs = (
+            ((0.01, 1.2, 1.2), (center_x + 1.2, center_y, base_z + 0.5), True),
+            ((0.01, 1.2, 1.2), (center_x - 1.2, center_y, base_z + 0.5), True),
+            ((1.2, 0.01, 1.2), (center_x, center_y + 1.2, base_z + 0.5), True),
+            ((1.2, 0.01, 1.2), (center_x, center_y - 1.2, base_z + 0.5), False),
+            ((1.2, 1.2, 0.01), (center_x, center_y, base_z - 0.5), True),
+        )
+        visual_cfg = newton.ModelBuilder.ShapeConfig(
+            density=0.0,
+            has_shape_collision=False,
+            has_particle_collision=False,
+            collision_group=0,
+            is_visible=True,
+        )
+        for wall_id, (half_extents, position, randomize_texture) in enumerate(specs):
+            mesh = newton.Mesh.create_box(*half_extents, compute_inertia=False)
+            color = (0.0, 0.0, 0.0)
+            if randomize_texture:
+                texture_cfg = self.skyboxTextureDRs[world_id].sample_procedural_texture(
+                    patterns=patterns,
+                    texture_size=texture_size,
+                )
+                mesh.texture = texture_cfg["image"]
+                mesh.roughness = 0.95
+                color = (1.0, 1.0, 1.0)
+            scene.add_shape_mesh(
+                -1,
+                mesh=mesh,
+                xform=wp.transform(wp.vec3(*position), wp.quat_identity()),
+                cfg=visual_cfg,
+                color=color,
+                label=f"skybox_wall_{wall_id}",
+            )
+
     def make_scene(
         self,
         env_mesh_path=None,
@@ -224,6 +320,11 @@ class PickUpSim(BaseSimulation):
         obj_pose_base=(0.55, 0.0, 0.10),
         obj_euler_base=(0.0, 0.0, 0.0),
         randomize_lighting=True,
+        randomize_outlscene=True,
+        outlscene_xyz_jit=0.02,
+        outlscene_eul_jit=0.01,
+        randomize_plane_height=True,
+        plane_height_jit=0.008,
         sdf_max_resolution=128,
         sdf_narrow_band_range=(-0.01, 0.01),
         sdf_margin=0.0,
@@ -241,27 +342,34 @@ class PickUpSim(BaseSimulation):
         fisheye_eyz_jit=0.005,
         fisheye_eul_jit=0.002,
         randomize_camera_intrinsic=True,
-        agentview_focal_scale_range=(0.88, 1.15),
-        agentview_principal_jit_px=4.0,
-        eye_focal_scale_range=(0.90, 1.12),
-        eye_principal_jit_px=4.0,
+        agentview_focal_scale_range=(0.80, 1.25),
+        agentview_principal_jit_px=8.0,
+        eye_focal_scale_range=(0.82, 1.22),
+        eye_principal_jit_px=8.0,
         randomize_image_noise=True,
         randomize_robot_texture=True,
         robot_texture_patterns=("checkers", "gradient", "noise", "plain"),
         robot_texture_size=128,
         robot_texture_per_link=True,
+        robot_texture_specular_range=(0.02, 0.25),
+        robot_original_texture_prob=0.10,
+        randomize_skybox = True,
+        skybox_texture_patterns=("checkers", "gradient", "noise", "plain"),
+        skybox_texture_size=256,
         randomize_object_color=True,
         object_color_mode="bounded",
         object_color_strength=0.35,
         object_recolor_palette=None,
         object_recolor_target_color=None,
+        object_specular_range=(0.02, 0.8),
         randomize_distractors=True,
         distractor_root="/mnt/storage/GoogleScannedObjects",
         distractor_asset_pool_size=32,
         distractor_num_range=(1, 5),
         distractor_target_size_range=(0.06, 0.16),
         distractor_workspace=((0.25, 0.78), (-0.42, 0.42)),
-        distractor_clearance=0.12,
+        distractor_clearance=0.035,
+        distractor_path_clearance=0.04,
         distractor_robot_base_exclusion=0.18,
         **_unused,
     ):
@@ -278,8 +386,32 @@ class PickUpSim(BaseSimulation):
             else:
                 self.lightingDRs[world_id].reset_to_default()
             if randomize_image_noise:
-                self.agentviewImgDRs[world_id].sample_image_noise_randomization()
-                self.eyeImgDRs[world_id].sample_image_noise_randomization()
+                # Each view owns a distinct RNG (agent_image vs eye_image) and
+                # samples its own fixed per-episode camera response.  The wrist
+                # camera uses a slightly wider sensor-noise distribution.
+                self.agentviewImgDRs[world_id].sample_image_noise_randomization(
+                    brightness_range=(-16.0, 16.0),
+                    contrast_range=(0.85, 1.18),
+                    gamma_range=(0.85, 1.20),
+                    saturation_range=(0.75, 1.30),
+                    rgb_gain_range=(0.85, 1.15),
+                    gaussian_std_range=(0.0, 3.0),
+                    salt_pepper_prob_range=(0.0, 0.0015),
+                    blur_prob_range=(0.0, 0.12),
+                )
+                self.eyeImgDRs[world_id].sample_image_noise_randomization(
+                    brightness_range=(-20.0, 20.0),
+                    contrast_range=(0.82, 1.22),
+                    gamma_range=(0.82, 1.25),
+                    saturation_range=(0.70, 1.35),
+                    rgb_gain_range=(0.82, 1.18),
+                    gaussian_std_range=(0.0, 3.5),
+                    salt_pepper_prob_range=(0.0, 0.002),
+                    blur_prob_range=(0.0, 0.16),
+                )
+            else:
+                self.agentviewImgDRs[world_id].reset()
+                self.eyeImgDRs[world_id].reset()
             if randomize_camera_intrinsic:
                 self.agentview_intrinsics[world_id] = self.camIntrinsicDRs[world_id].sample_intrinsic_randomization(
                     self.agentview_base_intrinsic,
@@ -316,9 +448,9 @@ class PickUpSim(BaseSimulation):
         self.extrinsic_cam = self.extrinsic_cams[0]
         self.T_eye_parent_cam = self.T_eye_parent_cams[0]
 
-        # The authored background is visual-only, fixed at its original pose,
-        # and keeps its original texture/material.  Physics uses one simple,
-        # invisible plane instead of the reconstructed background mesh.
+        # The authored background is visual-only and keeps its authored
+        # texture.  Its reconstruction/calibration pose error and the separate
+        # collision-plane height error are sampled independently per world.
         env_mesh = (
             load_newton_mesh(
                 env_mesh_path,
@@ -330,12 +462,40 @@ class PickUpSim(BaseSimulation):
             if env_mesh_path
             else None
         )
-        env_transform = wp.transform(wp.vec3(0.0, 0.0, -0.005), wp.quat_identity())
-        ground_z = 0.0
+        env_base_pos = np.asarray((0.0, 0.0, -0.005), dtype=np.float32)
+        env_base_quat = np.asarray((0.0, 0.0, 0.0, 1.0), dtype=np.float32)
+        self.env_mesh_positions = []
+        self.env_mesh_orientations = []
+        self.ground_heights = []
+        for world_id in range(self.world_count):
+            if randomize_outlscene:
+                env_pos, env_quat = self.outsceneDRs[world_id].sample_SE3_randomization(
+                    env_base_pos,
+                    env_base_quat,
+                    outlscene_xyz_jit,
+                    outlscene_xyz_jit,
+                    outlscene_xyz_jit,
+                    None,
+                    None,
+                    outlscene_eul_jit,
+                )
+            else:
+                env_pos, env_quat = env_base_pos.copy(), env_base_quat.copy()
+            if randomize_plane_height:
+                ground_pos = self.collplaneDRs[world_id].sample_pos_randomization(
+                    (0.0, 0.0, float(env_pos[2])),
+                    z_jitter_range=plane_height_jit,
+                )
+                ground_z = float(ground_pos[2])
+            else:
+                ground_z = float(env_pos[2])
+            self.env_mesh_positions.append(np.asarray(env_pos, dtype=np.float32))
+            self.env_mesh_orientations.append(np.asarray(env_quat, dtype=np.float32))
+            self.ground_heights.append(ground_z)
 
         # Parse Panda/MJCF and its meshes once.  Re-parsing it per world was the
         # dominant 1k-world initialization cost (about one second per world).
-        robot_builder = self.build_franka(JOINT_POSITIONS)
+        robot_builder = self.build_franka(JOINT_POSITIONS, robot_base_pos=self.offset)
         # Keep the gripper collision distance tight.  The MJCF default is 0.1 m,
         # which is far too large for a tabletop grasp.  Contact uses the object's
         # precomputed SDF directly.
@@ -346,14 +506,21 @@ class PickUpSim(BaseSimulation):
                 continue
             robot_builder.shape_gap[shape_id] = 0.001
         self.world_robot_texture_cfgs = []
+        robot_visual_link_ids = [
+            robot_builder.shape_body[shape_id]
+            for shape_id in range(robot_builder.shape_count)
+            if robot_builder.shape_flags[shape_id] & newton.ShapeFlags.VISIBLE
+        ]
         for world_id in range(self.world_count):
             texture_cfg = None
             if randomize_robot_texture:
-                texture_cfg = self.robotTextureDRs[world_id].sample_shape_colors(
-                    robot_builder.shape_count,
+                texture_cfg = self.robotTextureDRs[world_id].sample_robot_textures(
+                    robot_visual_link_ids,
                     patterns=robot_texture_patterns,
                     texture_size=robot_texture_size,
-                    per_shape=robot_texture_per_link,
+                    per_link=robot_texture_per_link,
+                    specular_range=robot_texture_specular_range,
+                    original_texture_prob=robot_original_texture_prob,
                 )
             self.world_robot_texture_cfgs.append(texture_cfg)
 
@@ -403,6 +570,7 @@ class PickUpSim(BaseSimulation):
                     cache_dir=sdf_cache_dir,
                     load_texture=True,
                 )
+            object_mesh = object_mesh_cache[mesh_path]
             grasp = load_grasp_pose(sample["grasp_path"])
             object_color = None
             if randomize_object_color:
@@ -413,7 +581,13 @@ class PickUpSim(BaseSimulation):
                     recolor_palette=object_recolor_palette,
                     recolor_target_color=object_recolor_target_color,
                 )
-            world_assets.append((object_mesh_cache[mesh_path], grasp, object_color))
+                if object_specular_range is not None:
+                    spec_lo, spec_hi = map(float, object_specular_range)
+                    object_specular = float(self.objectColorDRs[world_id].rng.uniform(spec_lo, spec_hi))
+                    object_mesh = object_mesh.copy()
+                    object_mesh.roughness = float(np.clip(1.0 - object_specular, 0.02, 1.0))
+                    self.objectColorDRs[world_id].last_cfg["specular"] = object_specular
+            world_assets.append((object_mesh, grasp, object_color))
             self.fpsa_object_samples.append(sample if if_FPSA else None)
         self.fpsa_object_sample = self.fpsa_object_samples[0]
 
@@ -446,23 +620,33 @@ class PickUpSim(BaseSimulation):
         initial_positions = []
         grasp_rotations = []
         grasp_local_positions = []
-        gripper_shape_ids = []
+        ground_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.6, is_visible=False)
         for world_id in range(self.world_count):
             world_body_start = scene.body_count
             scene.begin_world() # Newton 会进入一个新的 World 上下文
             robot_shape_start = scene.shape_count
             scene.add_builder(robot_builder)
-            gripper_shape_ids.extend(
+            world_gripper_shape_ids = [
                 robot_shape_start + shape_id
                 for shape_id, body_id in enumerate(robot_builder.shape_body)
                 if body_id in (8, 9, 10)
                 and robot_builder.shape_flags[shape_id] & newton.ShapeFlags.COLLIDE_SHAPES
-            )
+            ]
             texture_cfg = self.world_robot_texture_cfgs[world_id]
-            if texture_cfg is not None:
-                scene.shape_color[
-                    robot_shape_start : robot_shape_start + robot_builder.shape_count
-                ] = [tuple(color) for color in texture_cfg["shape_colors"]]
+            if texture_cfg is not None and texture_cfg["mode"] == "procedural":
+                self._apply_robot_textures_to_builder(
+                    scene,
+                    robot_builder,
+                    robot_shape_start,
+                    texture_cfg,
+                )
+            if randomize_skybox:
+                self._add_randomized_skybox(
+                    scene,
+                    world_id,
+                    skybox_texture_patterns,
+                    skybox_texture_size,
+                )
             if env_mesh is not None:
                 visual_cfg = newton.ModelBuilder.ShapeConfig(
                     density=0.0,
@@ -474,7 +658,10 @@ class PickUpSim(BaseSimulation):
                 scene.add_shape_mesh(
                     -1,
                     mesh=env_mesh,
-                    xform=env_transform,
+                    xform=wp.transform(
+                        wp.vec3(*self.env_mesh_positions[world_id]),
+                        wp.quat(*self.env_mesh_orientations[world_id]),
+                    ),
                     cfg=visual_cfg,
                     color=BACKGROUND_ALBEDO,
                     label="background",
@@ -514,6 +701,24 @@ class PickUpSim(BaseSimulation):
                 label="pickup_object_sdf",
             )
             if randomize_distractors:
+                target_bbox = self.distractorDRs[world_id].read_obj_bbox(
+                    self.fpsa_object_samples[world_id]["obj_path"]
+                    if self.fpsa_object_samples[world_id] is not None
+                    else manipulated_obj_path
+                )
+                if target_bbox is None:
+                    raise ValueError("Cannot compute the pickup object's bounding box")
+                target_bbox_center, target_dims = target_bbox
+                object_rotation = Rotation.from_quat(object_quat)
+                target_world_center = np.asarray(
+                    object_pos + object_rotation.apply(target_bbox_center),
+                    dtype=np.float32,
+                )
+                target_yaw = float(object_rotation.as_euler("xyz")[2])
+                grasp_world_pos = np.asarray(
+                    object_pos + object_rotation.apply(grasp["t"]),
+                    dtype=np.float32,
+                )
                 self.distractorDRs[world_id].sample_and_add_distractors(
                     scene,
                     distractor_root=distractor_root,
@@ -522,23 +727,26 @@ class PickUpSim(BaseSimulation):
                     num_range=distractor_num_range,
                     target_size_range=distractor_target_size_range,
                     workspace=distractor_workspace,
-                    target_xy=object_pos[:2],
+                    target_xy=target_world_center[:2],
+                    target_half_extents=0.5 * np.asarray(target_dims, dtype=np.float32),
+                    target_yaw=target_yaw,
                     clearance=distractor_clearance,
+                    protected_path_xy=(grasp_world_pos[:2],),
+                    path_clearance=distractor_path_clearance,
                     robot_base_exclusion=distractor_robot_base_exclusion,
-                    ground_z=ground_z,
+                    robot_base_xy=self.offset[:2],
+                    ground_z=self.ground_heights[world_id],
                     collision=True,
                 )
+            ground_shape_id = scene.add_ground_plane(
+                height=self.ground_heights[world_id],
+                cfg=ground_cfg,
+                color=None,
+                label="ground",
+            )
+            for shape_id in world_gripper_shape_ids:
+                scene.add_shape_collision_filter_pair(shape_id, ground_shape_id)
             scene.end_world()
-        # Keep the support surface below the finger-pad friction so a slightly
-        # off-centre object can self-centre between the fingers while closing.
-        ground_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.6, is_visible=False)
-        ground_shape_id = scene.add_ground_plane(height=ground_z, cfg=ground_cfg, label="ground")
-        # This grasp is intentionally close to the support plane.  The hand and
-        # finger-pad collision gaps must not create a false table contact before
-        # the fingers reach the object; the object and the rest of the robot
-        # still collide with the plane normally.
-        for shape_id in gripper_shape_ids:
-            scene.add_shape_collision_filter_pair(shape_id, ground_shape_id)
 
         self.object_body_index = int(object_local_indices[0])
         if any(index != self.object_body_index for index in object_local_indices):
@@ -606,7 +814,7 @@ class PickUpSim(BaseSimulation):
         schedule = list(PickUpTask)
         self.task_schedule = wp.array(schedule, dtype=wp.int32, device=self.device)
         self.task_time_soft_limits = wp.array(
-            [0.01, 5.0, 0.25, 2.0, 0.5, 2.0], dtype=wp.float32, device=self.device
+            [0.01, 4.0, 0.25, 2.0, 0.5, 2.0], dtype=wp.float32, device=self.device
         )
         self.task_idx = wp.zeros(self.world_count, dtype=wp.int32, device=self.device)
         self.task_time_elapsed = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
@@ -637,8 +845,8 @@ class PickUpSim(BaseSimulation):
                 self.grasp_rotations,
                 self.safe_approach,
                 self.lift_distance,
-                self.home_pos,
-                self.home_rot[:4],
+                self.home_positions,
+                self.home_rotations,
                 self.ee_index,
                 self.ee_offset,
                 self.num_bodies_per_world,

@@ -78,6 +78,56 @@ class DistractorDR:
         half_extents = np.maximum(0.5 * np.asarray(dims) * scale, 0.008)
         return half_extents.astype(np.float32), scale
 
+    @staticmethod
+    def _obb_xy_overlaps_with_clearance(
+        center_a,
+        half_extents_a,
+        yaw_a,
+        center_b,
+        half_extents_b,
+        yaw_b,
+        clearance=0.0,
+    ):
+        """Conservative 2-D OBB overlap/clearance test using SAT.
+
+        Returning true means the rectangles overlap or their separating gap is
+        smaller than ``clearance``.  This mirrors the old PyBullet collector's
+        post-load closest-point rejection without requiring a finalized Newton
+        model during scene construction.
+        """
+        center_a = np.asarray(center_a, dtype=np.float64)[:2]
+        center_b = np.asarray(center_b, dtype=np.float64)[:2]
+        extents_a = np.asarray(half_extents_a, dtype=np.float64)[:2]
+        extents_b = np.asarray(half_extents_b, dtype=np.float64)[:2]
+
+        def axes(yaw):
+            cosine = float(np.cos(yaw))
+            sine = float(np.sin(yaw))
+            return np.asarray(((cosine, sine), (-sine, cosine)), dtype=np.float64)
+
+        axes_a = axes(yaw_a)
+        axes_b = axes(yaw_b)
+        delta = center_b - center_a
+        required_gap = max(0.0, float(clearance))
+        for axis in (*axes_a, *axes_b):
+            radius_a = float(np.sum(extents_a * np.abs(axes_a @ axis)))
+            radius_b = float(np.sum(extents_b * np.abs(axes_b @ axis)))
+            if abs(float(np.dot(delta, axis))) >= radius_a + radius_b + required_gap:
+                return False
+        return True
+
+    @staticmethod
+    def _point_segment_distance_xy(point_xy, start_xy, end_xy):
+        point = np.asarray(point_xy, dtype=np.float64)[:2]
+        start = np.asarray(start_xy, dtype=np.float64)[:2]
+        end = np.asarray(end_xy, dtype=np.float64)[:2]
+        segment = end - start
+        denominator = float(np.dot(segment, segment))
+        if denominator <= 1.0e-12:
+            return float(np.linalg.norm(point - start))
+        fraction = float(np.clip(np.dot(point - start, segment) / denominator, 0.0, 1.0))
+        return float(np.linalg.norm(point - (start + fraction * segment)))
+
     def sample_and_add_distractors(
         self,
         builder: newton.ModelBuilder,
@@ -89,7 +139,11 @@ class DistractorDR:
         target_size_range=(0.06, 0.16),
         workspace=((0.25, 0.78), (-0.42, 0.42)),
         target_xy=(0.55, 0.0),
+        target_half_extents=(0.0, 0.0, 0.0),
+        target_yaw=0.0,
         clearance=0.12,
+        protected_path_xy=(),
+        path_clearance=0.04,
         robot_base_xy=(0.0, 0.0),
         robot_base_exclusion=0.18,
         ground_z=0.0,
@@ -127,7 +181,9 @@ class DistractorDR:
 
         count = int(self.rng.integers(int(num_range[0]), int(num_range[1]) + 1))
         target_xy = np.asarray(target_xy, dtype=np.float32)
+        target_half_extents = np.asarray(target_half_extents, dtype=np.float32)
         robot_base_xy = np.asarray(robot_base_xy, dtype=np.float32)
+        protected_path_xy = tuple(np.asarray(point, dtype=np.float32)[:2] for point in protected_path_xy)
         for index in range(count):
             accepted = None
             for _ in range(int(max_attempts_per_distractor)):
@@ -142,25 +198,59 @@ class DistractorDR:
                     [self.rng.uniform(*workspace[0]), self.rng.uniform(*workspace[1])],
                     dtype=np.float32,
                 )
+                yaw = float(self.rng.uniform(-np.pi, np.pi))
                 radius_xy = float(np.linalg.norm(half_extents[:2]))
-                if np.linalg.norm(xy - target_xy) < radius_xy + float(clearance):
+                if self._obb_xy_overlaps_with_clearance(
+                    xy,
+                    half_extents,
+                    yaw,
+                    target_xy,
+                    target_half_extents,
+                    target_yaw,
+                    clearance,
+                ):
                     continue
                 if np.linalg.norm(xy - robot_base_xy) < radius_xy + float(robot_base_exclusion):
                     continue
                 if any(
-                    np.linalg.norm(xy - np.asarray(meta["xy"], dtype=np.float32))
-                    < radius_xy + float(meta["radius_xy"]) + float(clearance)
+                    self._obb_xy_overlaps_with_clearance(
+                        xy,
+                        half_extents,
+                        yaw,
+                        meta["xy"],
+                        meta["half_extents"],
+                        meta["yaw"],
+                        clearance,
+                    )
                     for meta in self.distractor_metadata
                 ):
                     continue
-                accepted = (obj_path, bbox_center, target_size, half_extents, scale, xy, radius_xy)
+                if protected_path_xy:
+                    path_segments = zip(protected_path_xy[:-1], protected_path_xy[1:])
+                    if len(protected_path_xy) == 1:
+                        path_segments = ((protected_path_xy[0], protected_path_xy[0]),)
+                    if any(
+                        self._point_segment_distance_xy(xy, start, end)
+                        < radius_xy + float(path_clearance)
+                        for start, end in path_segments
+                    ):
+                        continue
+                accepted = (
+                    obj_path,
+                    bbox_center,
+                    target_size,
+                    half_extents,
+                    scale,
+                    xy,
+                    yaw,
+                    radius_xy,
+                )
                 break
 
             if accepted is None:
                 continue
 
-            obj_path, bbox_center, target_size, half_extents, scale, xy, radius_xy = accepted
-            yaw = float(self.rng.uniform(-np.pi, np.pi))
+            obj_path, bbox_center, target_size, half_extents, scale, xy, yaw, radius_xy = accepted
             rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), yaw)
             center_transform = wp.transform(
                 wp.vec3(

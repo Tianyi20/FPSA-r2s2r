@@ -61,7 +61,11 @@ class EpisodeWriter:
             "success": bool(success),
             "num_steps": len(self.lowdim["timestamp"]),
             "fps": self.fps,
-            **self.extra_meta,
+            **{
+                key: self.extra_meta[key]
+                for key in ("meta_seed", "simulation")
+                if key in self.extra_meta
+            },
         }
         (self.episode_dir / "episode_meta.json").write_text(
             json.dumps(metadata, indent=2), encoding="utf-8"

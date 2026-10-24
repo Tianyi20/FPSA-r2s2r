@@ -21,7 +21,7 @@ import warp as wp
 from sim_newton_world.Sim_PickUp import PickUpSim
 from sim_newton_world.src.config import load_config
 from sim_newton_world.src.episode_writer import EpisodeWriter
-
+from tqdm import tqdm
 
 def _prepare_episode_entries(base_dir, num_episodes, base_seed, overwrite):
     entries = []
@@ -67,8 +67,6 @@ def collect_cuda_batch(entries, config, batch_index):
             f"device={sim.model.device} episode_ids={entries[0]['episode_id']}..{entries[-1]['episode_id']}"
         )
         for world_id, entry in enumerate(entries):
-            asset_sample = sim.fpsa_object_samples[world_id] or {}
-            texture_cfg = sim.world_robot_texture_cfgs[world_id] or {}
             writers.append(
                 EpisodeWriter(
                     entry["episode_dir"],
@@ -77,25 +75,7 @@ def collect_cuda_batch(entries, config, batch_index):
                     if_eye_in_hand=bool(observation_cfg.get("use_eye_in_hand", True)),
                     extra_meta={
                         "meta_seed": entry["episode_seed"],
-                        "batch_seed": batch_seed,
-                        "cuda_world_id": world_id,
-                        "cuda_batch_size": len(entries),
-                        "randomization_seeds": sim.world_randomization_seeds[world_id],
-                        "fpsa_object": {
-                            key: asset_sample.get(key)
-                            for key in ("source", "sample_id", "pool_index")
-                            if key in asset_sample
-                        },
-                        "robot_texture": {
-                            key: texture_cfg.get(key)
-                            for key in ("pattern", "color0", "color1")
-                            if key in texture_cfg
-                        },
-                        "agentview_intrinsic": sim.agentview_intrinsics[world_id].tolist(),
-                        "eye_in_hand_intrinsic": sim.eye_Ks[world_id].tolist(),
-                        "initial_object_position": sim.initial_obj_pos[world_id].tolist(),
-                        "simulation": "Sim_PickUp",
-                        "backend": "newton_kamino_cuda",
+                        "simulation": config.get("simulation", "Sim_PickUp"),
                     },
                 )
             )
@@ -133,7 +113,12 @@ def collect_cuda_batch(entries, config, batch_index):
         for world_id in range(len(entries)):
             finished[world_id] = finished[world_id] or bool(done_mask[world_id])
         for world_id, (entry, writer) in enumerate(zip(entries, writers, strict=True)):
-            success = bool(finished[world_id] and sim.is_success(world_id=world_id))
+            # Match the original collector: success is a task outcome (the
+            # object was lifted), not whether the state machine happened to
+            # report completion before max_steps.  The old conjunction made a
+            # genuinely lifted object false whenever the final convergence
+            # gate had not yet set task_done.
+            success = bool(sim.is_success(world_id=world_id))
             writer.close(success=success)
             results.append({"episode_id": entry["episode_id"], "status": "ok", "success": success})
         return results
@@ -174,7 +159,10 @@ def main():
     entries, results = _prepare_episode_entries(base_dir, num_episodes, base_seed, args.overwrite)
     started = time.perf_counter()
     batch_count = (len(entries) + batch_size - 1) // batch_size
-    for batch_index, start in enumerate(range(0, len(entries), batch_size), start=1):
+    for batch_index, start in enumerate(
+        tqdm(range(0, len(entries), batch_size), total=batch_count,
+            desc="Collecting batches", unit="batch",), start=1,
+        ):
         batch_entries = entries[start : start + batch_size]
         results.extend(collect_cuda_batch(batch_entries, config, batch_index))
         print(f"completed_batch={batch_index}/{batch_count}")

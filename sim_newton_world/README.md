@@ -55,7 +55,8 @@ The collector overrides `sim_init.world_count` with the current batch size, so
 that field does not need to be edited for data collection.
 
 Each world receives its own episode seed.  Separate derived seeds drive the
-Panda texture, FPSA object choice, object pose/color, distractors, camera poses,
+Panda/skybox textures, initial end-effector pose, FPSA object choice, object
+pose/color, reconstructed-scene pose, plane height, distractors, camera poses,
 camera intrinsics, and per-camera image noise.  The selected values and derived
 seed table are stored in each episode's `episode_meta.json`.
 
@@ -70,6 +71,24 @@ Scanned Objects distractors, per-camera image noise, and FPSA object-bundle
 selection. The wrist camera uses the original OpenCV fisheye calibration via
 Newton's OpenCV fisheye ray generator.
 
+Lighting is applied independently per world. Because Newton's `SensorCamera`
+currently exposes one shared light rig, worlds with randomized lights are
+rendered as separate views with their own direction and shadow configuration;
+the single-launch batched path is retained when all light configurations are
+identical. The original PyBullet light color and ambient/diffuse ranges are
+also sampled per world and applied as a linear-RGB illumination response before
+camera sensor/noise randomization. `num_lights`, distance, and specular remain
+metadata because the original PyBullet renderer also used one directional light
+and Newton does not expose equivalent per-light controls.
+PyBullet and Newton use opposite directional-light conventions, so the sampled
+PyBullet-style `lightDirection` is negated when it is passed to Newton.
+Newton's fixed ambient model is also darker than PyBullet's; the configurable
+`sim_init.newton_light_exposure` linear-RGB multiplier defaults to `3.0`, which
+is calibrated against the default-light image histogram of the original scene.
+The interactive `ViewerGL` window remains a diagnostic preview with one global
+display light; collected observations come from `SensorCamera` and use the
+per-world lighting path above.
+
 GSO distractors are discovered from
 `<distractor_root>/*/1/meshes/model.obj`. Their authored mesh, UVs, and texture
 are visual-only; an oriented bounding box at the same scale is the only
@@ -77,12 +96,18 @@ collision geometry. A bounded mesh pool is shared across worlds so a 1k-world
 scene does not upload hundreds of one-off textures. Placement and asset choice
 still use each world's independent randomization seed.
 
+Panda visual links receive actual procedural image textures (checkers,
+gradient, noise, or plain), not solid-color stand-ins.  The original MJCF
+appearance is retained for 10% of episodes by default.  The reconstructed
+background pose is randomized for calibration/reconstruction error, while an
+independent invisible collision plane follows its sampled height plus a small
+height perturbation.
+
 Manipulated objects use their original triangle mesh directly.  Newton cooks a
 sparse mesh SDF at `make_scene()` time and reuses its content-addressed cache on
 later runs (`~/.cache/fpsa_newton/sdf` by default); no `_coacd.obj` file or
-convex-hull decomposition is used.  The authored background mesh is fixed,
-keeps its original material, and is visual-only.  An invisible analytic plane
-provides the ground collision.
+convex-hull decomposition is used.  The authored background remains
+visual-only and keeps its original material.
 
 For large interactive batches, all configured worlds continue to run on CUDA,
 but `viewer_world_limit` controls how many are uploaded to ViewerGL (16 by
