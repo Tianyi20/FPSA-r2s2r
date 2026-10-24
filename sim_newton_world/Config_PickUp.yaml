@@ -3,7 +3,16 @@ sim_init:
   world_count: 16
   fps: 120
   sim_substeps: 10
+  # Same Franka base transform and initial-EE perturbation as sim_world.
+  offset: [0.0, 0.0, 0.0]
   randomize_initial_ee_pose: true
+  initial_ee_x_jit: 0.04
+  initial_ee_y_jit: 0.05
+  initial_ee_z_jit: 0.05
+  initial_ee_eul_jit: 0.12
+  # Linear RGB compensation for Newton's dimmer fixed ambient-light model.
+  # Calibrated against the original PyBullet default-light image histogram.
+  newton_light_exposure: 1.0
   verbose: true
   # Simulation still runs all worlds; ViewerGL only draws a useful subset.
   viewer_world_limit: 16
@@ -13,13 +22,13 @@ demo:
   record_every_n_frames: 6
   sleep_seconds: 0.0
 cuda_collect:
-  output_root: ./newton_pickup_data
-  num_episodes: 64
-  batch_size: 16
+  output_root: /mnt/storage/FPSA_data/task_pickup/
+  num_episodes: 3000
+  batch_size: 256
   base_seed: 43
   fps: 10
   max_steps: 1200
-  record_every_n_frames: 6
+  record_every_n_frames: 12
 make_scene:
   env_mesh_path: data/background/repaired_table/tabletop.obj
   manipulated_obj_path: data/objects/bracket/bracket.obj
@@ -41,6 +50,13 @@ make_scene:
   # A bounded manifold avoids dozens of redundant constraints on one rigid body.
   object_contact_voxel_resolution: [3, 3, 2]
   randomize_lighting: true
+  # Reconstructed background calibration error, followed by an independent
+  # invisible collision-plane height perturbation relative to that mesh.
+  randomize_outlscene: true
+  outlscene_xyz_jit: 0.015
+  outlscene_eul_jit: 0.001
+  randomize_plane_height: true
+  plane_height_jit: 0.005
   randomize_objpose: true
   obj_x_jit: 0.15
   obj_y_jit: 0.20
@@ -52,17 +68,28 @@ make_scene:
   randomize_camera_intrinsic: true
   randomize_image_noise: true
   randomize_robot_texture: true
+  robot_texture_patterns: [checkers, gradient, noise, plain]
+  robot_texture_size: 128
+  robot_texture_per_link: true
+  robot_texture_specular_range: [0.02, 0.25]
+  robot_original_texture_prob: 0.10
+  randomize_skybox: true
+  skybox_texture_patterns: [checkers, gradient, noise, plain]
+  skybox_texture_size: 256
   randomize_object_color: true
   object_color_mode: bounded
   object_color_strength: 1.0
+  object_specular_range: [0.02, 0.8]
   randomize_distractors: true
   distractor_root: /mnt/storage/GoogleScannedObjects
   # Reuse a bounded set of GSO meshes across the 1k worlds. Every placement
   # still uses its world's independent seed; this only bounds mesh/texture IO.
   distractor_asset_pool_size: 32
   distractor_num_range: [0, 5]
-  distractor_target_size_range: [0.06, 0.25]
+  distractor_target_size_range: [0.06, 0.5]
   distractor_workspace: [[-0.2, 0.8], [-0.72, 0.42]]
+  distractor_clearance: 0.035
+  distractor_path_clearance: 0.04
   distractor_robot_base_exclusion: 0.18
 collect_observation:
   use_agent_cam: true

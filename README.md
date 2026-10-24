@@ -197,11 +197,18 @@ python visualize_scenes.py --root /path/to/collection/run --episodes 4 --frames 
 
 ```bash
 python MP_replaydata.py \
-  --data_root /path/to/collection/run \
-  --out_path ./data/DP_data/Assembly/FPSA_Assembly.zarr \
+  --data_root /mnt/storage/FPSA_data/task_pickup/20261022_165350 \
+  --out_path ./data/DP_data/PickUp/FPSA_Assembly.zarr \
   --use_eye_in_hand \
   --num_workers 1
 ```
+
+python MP_replaydata.py \
+  --data_root /mnt/storage/FPSA_data/task_pickup/20261022_165350/episodes \
+  --out_path ./data/DP_data/PickUp/FPSA_Assembly.zarr \
+  --no-use_eye_in_hand \
+  --num_workers 20
+
 
 `data_root` must be the run directory that contains `episodes/`. Use `--no-use_eye_in_hand` for the pick-up task. Video decoding is memory-intensive; start with one worker and increase gradually if sufficient RAM is available.
 
