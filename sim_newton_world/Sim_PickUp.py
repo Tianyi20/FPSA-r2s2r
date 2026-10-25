@@ -161,7 +161,11 @@ def advance_pickup_task_kernel(
     target_vec = ee_rot_target[tid]
     target_rot = wp.quaternion(target_vec[:3], target_vec[3])
     relative = wp.transform_get_rotation(ee_current) * wp.quat_inverse(target_rot)
-    rot_error = wp.abs(wp.degrees(2.0 * wp.atan2(wp.length(relative[:3]), relative[3])))
+    # q and -q encode the same orientation.  Using abs(w) keeps the reported
+    # angular distance on the shortest [0, 180] degree arc; otherwise an
+    # equivalent negative-sign quaternion can look almost 360 degrees away and
+    # permanently block a task transition.
+    rot_error = wp.degrees(2.0 * wp.atan2(wp.length(relative[:3]), wp.abs(relative[3])))
     converged = (
         task_time_elapsed[tid] >= task_time_soft_limits[idx]
         and pos_error < 0.001
@@ -220,8 +224,7 @@ class PickUpSim(BaseSimulation):
         x_axis = np.cross(y_axis, normal)
         return Rotation.from_matrix(np.column_stack([x_axis, y_axis, normal])).as_quat().astype(np.float32)
 
-    @staticmethod
-    def _apply_robot_textures_to_builder(scene, robot_builder, shape_start, texture_cfg):
+    def _apply_robot_textures_to_builder(self, scene, robot_builder, shape_start, texture_cfg):
         """Attach sampled image textures to the copied visual meshes.
 
         Panda's MJCF visual OBJ files do not contain UV coordinates.  A stable
@@ -245,20 +248,30 @@ class PickUpSim(BaseSimulation):
             cache_key = (id(source), id(link_cfg["image"]))
             textured = mesh_cache.get(cache_key)
             if textured is None:
-                vertices = np.asarray(source.vertices, dtype=np.float32)
-                uvs = source.uvs
-                if uvs is None:
-                    span = np.ptp(vertices, axis=0)
-                    axes = np.argsort(span)[-2:]
-                    projected = vertices[:, axes]
-                    lower = projected.min(axis=0)
-                    denom = np.maximum(projected.max(axis=0) - lower, 1.0e-6)
-                    uvs = (projected - lower) / denom
+                geometry = self._robot_visual_geometry_cache.get(id(source))
+                if geometry is None:
+                    vertices = np.asarray(source.vertices, dtype=np.float32)
+                    uvs = source.uvs
+                    if uvs is None:
+                        span = np.ptp(vertices, axis=0)
+                        axes = np.argsort(span)[-2:]
+                        projected = vertices[:, axes]
+                        lower = projected.min(axis=0)
+                        denom = np.maximum(projected.max(axis=0) - lower, 1.0e-6)
+                        uvs = (projected - lower) / denom
+                    geometry = (
+                        vertices,
+                        np.asarray(source.indices, dtype=np.int32),
+                        None if source.normals is None else np.asarray(source.normals, dtype=np.float32),
+                        np.asarray(uvs, dtype=np.float32),
+                    )
+                    self._robot_visual_geometry_cache[id(source)] = geometry
+                vertices, indices, normals, uvs = geometry
                 textured = newton.Mesh(
                     vertices=vertices,
-                    indices=np.asarray(source.indices, dtype=np.int32),
-                    normals=None if source.normals is None else np.asarray(source.normals, dtype=np.float32),
-                    uvs=np.asarray(uvs, dtype=np.float32),
+                    indices=indices,
+                    normals=normals,
+                    uvs=uvs,
                     compute_inertia=False,
                     is_solid=source.is_solid,
                     color=(1.0, 1.0, 1.0),
@@ -289,9 +302,17 @@ class PickUpSim(BaseSimulation):
             is_visible=True,
         )
         for wall_id, (half_extents, position, randomize_texture) in enumerate(specs):
-            mesh = newton.Mesh.create_box(*half_extents, compute_inertia=False)
+            mesh_template = self._skybox_mesh_templates.get(half_extents)
+            if mesh_template is None:
+                mesh_template = newton.Mesh.create_box(*half_extents, compute_inertia=False)
+                self._skybox_mesh_templates[half_extents] = mesh_template
+            mesh = mesh_template
             color = (0.0, 0.0, 0.0)
             if randomize_texture:
+                # Material/texture are mesh properties, so textured walls still
+                # need a lightweight copy.  Box construction and UV generation
+                # are shared by all worlds.
+                mesh = mesh_template.copy()
                 texture_cfg = self.skyboxTextureDRs[world_id].sample_procedural_texture(
                     patterns=patterns,
                     texture_size=texture_size,
@@ -496,6 +517,8 @@ class PickUpSim(BaseSimulation):
         # Parse Panda/MJCF and its meshes once.  Re-parsing it per world was the
         # dominant 1k-world initialization cost (about one second per world).
         robot_builder = self.build_franka(JOINT_POSITIONS, robot_base_pos=self.offset)
+        self._robot_visual_geometry_cache = {}
+        self._skybox_mesh_templates = {}
         # Keep the gripper collision distance tight.  The MJCF default is 0.1 m,
         # which is far too large for a tabletop grasp.  Contact uses the object's
         # precomputed SDF directly.
@@ -544,6 +567,7 @@ class PickUpSim(BaseSimulation):
             )
 
         object_mesh_cache = {}
+        grasp_cache = {}
         world_assets = []
         self.fpsa_object_samples = []
         for world_id in range(self.world_count):
@@ -571,7 +595,11 @@ class PickUpSim(BaseSimulation):
                     load_texture=True,
                 )
             object_mesh = object_mesh_cache[mesh_path]
-            grasp = load_grasp_pose(sample["grasp_path"])
+            grasp_path = sample["grasp_path"]
+            grasp = grasp_cache.get(grasp_path)
+            if grasp is None:
+                grasp = load_grasp_pose(grasp_path)
+                grasp_cache[grasp_path] = grasp
             object_color = None
             if randomize_object_color:
                 object_color = self.objectColorDRs[world_id].sample_color(
@@ -584,8 +612,13 @@ class PickUpSim(BaseSimulation):
                 if object_specular_range is not None:
                     spec_lo, spec_hi = map(float, object_specular_range)
                     object_specular = float(self.objectColorDRs[world_id].rng.uniform(spec_lo, spec_hi))
-                    object_mesh = object_mesh.copy()
-                    object_mesh.roughness = float(np.clip(1.0 - object_specular, 0.02, 1.0))
+                    # SensorCamera currently shades diffuse albedo only, so a
+                    # per-world roughness copy has no effect during headless data
+                    # collection but prevents geometry/SDF deduplication.  Keep
+                    # it only for ViewerGL, which does consume mesh roughness.
+                    if self.viewer is not None:
+                        object_mesh = object_mesh.copy()
+                        object_mesh.roughness = float(np.clip(1.0 - object_specular, 0.02, 1.0))
                     self.objectColorDRs[world_id].last_cfg["specular"] = object_specular
             world_assets.append((object_mesh, grasp, object_color))
             self.fpsa_object_samples.append(sample if if_FPSA else None)
@@ -902,11 +935,24 @@ class PickUpSim(BaseSimulation):
             print(f"state -> {self.state}")
         self.done = bool(np.all(self.task_done.numpy()))
 
-    def is_success(self, lift_height_threshold=0.08, require_contact=False, world_id=0):
+    def is_success(self, lift_height_threshold=0.08, require_contact=True, world_id=0):
+        return bool(
+            self.is_successes(
+                lift_height_threshold=lift_height_threshold,
+                require_contact=require_contact,
+            )[int(world_id)]
+        )
+
+    def is_successes(self, lift_height_threshold=0.08, require_contact=True):
+        """Evaluate every world after one device-to-host state transfer."""
         del require_contact
-        body_id = int(world_id) * self.num_bodies_per_world + self.object_body_index
-        object_pos = self.state_0.body_q.numpy()[body_id, :3]
-        return bool(object_pos[2] - self.initial_obj_pos[int(world_id), 2] > lift_height_threshold)
+        body_q = self.state_0.body_q.numpy()
+        body_ids = (
+            np.arange(self.world_count, dtype=np.int64) * self.num_bodies_per_world
+            + self.object_body_index
+        )
+        heights = body_q[body_ids, 2] - self.initial_obj_pos[:, 2]
+        return heights > float(lift_height_threshold)
 
 
 # Original class name and a concise alias are both supported.

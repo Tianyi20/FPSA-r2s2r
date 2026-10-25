@@ -24,7 +24,7 @@ demo:
 cuda_collect:
   output_root: /mnt/storage/FPSA_data/task_pickup/
   num_episodes: 3000
-  batch_size: 256
+  batch_size: 300
   base_seed: 43
   fps: 10
   max_steps: 1200
@@ -38,7 +38,7 @@ make_scene:
   fpsa_aug_root: data/objects/bracket/fpsa_aug_outputs
   fpsa_include_base: true
   # Bounds one-time SDF construction and GPU memory for large world batches.
-  fpsa_asset_pool_size: 32
+  fpsa_asset_pool_size: 128
   obj_pose_base: [0.55, 0.0, 0.10]
   obj_euler_base: [0.0, 0.0, 0.0]
   sdf_max_resolution: 128

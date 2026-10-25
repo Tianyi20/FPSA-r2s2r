@@ -58,7 +58,13 @@ class FPSAObjectDR:
         if fpsa_aug_root:
             root = Path(fpsa_aug_root).expanduser().resolve()
             if root.is_dir():
-                pool.extend(bundle for path in root.rglob("*.obj") if (bundle := self._bundle(path)) is not None)
+                # Path.rglob() does not guarantee a stable order.  Sort once so
+                # a seed selects the same FPSA asset across filesystems/runs.
+                pool.extend(
+                    bundle
+                    for path in sorted(root.rglob("*.obj"))
+                    if (bundle := self._bundle(path)) is not None
+                )
         if not pool:
             raise FileNotFoundError("No valid FPSA object bundle was found")
         self.sample_pool = pool
@@ -66,7 +72,10 @@ class FPSAObjectDR:
         return pool
 
     def sample_asset(self, pool=None, **kwargs):
-        pool = list(pool) if pool is not None else self.build_sample_pool(**kwargs)
+        # Batched collection passes the same tuple to every world's sampler.
+        # It is already indexable, so copying the complete pool per world only
+        # adds allocation work and does not improve isolation.
+        pool = pool if pool is not None else self.build_sample_pool(**kwargs)
         if not pool:
             raise ValueError("FPSA sample pool must not be empty")
         index = int(self.rng.integers(len(pool)))

@@ -15,8 +15,8 @@ simulators remain on PyBullet for now.
    joint targets.
 3. The two finger targets are copied into the same `Control.joint_target_q`.
 4. Explicit inverse-dynamics gravity compensation feeds the arm joint force.
-5. `CollisionPipeline` and `SolverKamino` advance ten physics substeps per
-   60 Hz control frame.
+5. `CollisionPipeline` and `SolverKamino` advance the configured number of
+   physics substeps per control frame.
 6. `advance_pickup_task_kernel` advances only after both the state duration and
    the 1 mm / 0.5 degree convergence thresholds are satisfied.
 
@@ -49,16 +49,18 @@ clear error instead of falling back to CPU.  Physics and analytic IK use CUDA
 graph replay.  Episode collection intentionally uses one process so Newton,
 Warp, Kamino, and `SensorCamera` share one CUDA context.  `--batch-size` is the
 number of simultaneous Newton worlds; if the total is larger, the collector
-runs consecutive CUDA batches.  Physics, IK, and both camera views are launched
-as batches, while each world is still saved as its own legacy episode folder.
+runs consecutive CUDA batches. Physics and IK are launched as batches; camera
+views also use a batched launch when their physical light configuration is
+shared. Each world is still saved as its own legacy episode folder.
 The collector overrides `sim_init.world_count` with the current batch size, so
 that field does not need to be edited for data collection.
 
 Each world receives its own episode seed.  Separate derived seeds drive the
 Panda/skybox textures, initial end-effector pose, FPSA object choice, object
 pose/color, reconstructed-scene pose, plane height, distractors, camera poses,
-camera intrinsics, and per-camera image noise.  The selected values and derived
-seed table are stored in each episode's `episode_meta.json`.
+camera intrinsics, and per-camera image noise.  The derived seed table and the
+selected FPSA object/grasp bundle are stored in each episode's
+`episode_meta.json`.
 
 ## Rendering and randomization
 
@@ -75,7 +77,10 @@ Lighting is applied independently per world. Because Newton's `SensorCamera`
 currently exposes one shared light rig, worlds with randomized lights are
 rendered as separate views with their own direction and shadow configuration;
 the single-launch batched path is retained when all light configurations are
-identical. The original PyBullet light color and ambient/diffuse ranges are
+identical. In that per-world lighting path, each view's pinhole/fisheye rays are
+also generated directly from its sampled intrinsic matrix; no post-render
+`warpPerspective` is applied. A small reusable GPU ray buffer avoids storing one
+full ray image per world. The original PyBullet light color and ambient/diffuse ranges are
 also sampled per world and applied as a linear-RGB illumination response before
 camera sensor/noise randomization. `num_lights`, distance, and specular remain
 metadata because the original PyBullet renderer also used one directional light
@@ -83,8 +88,8 @@ and Newton does not expose equivalent per-light controls.
 PyBullet and Newton use opposite directional-light conventions, so the sampled
 PyBullet-style `lightDirection` is negated when it is passed to Newton.
 Newton's fixed ambient model is also darker than PyBullet's; the configurable
-`sim_init.newton_light_exposure` linear-RGB multiplier defaults to `3.0`, which
-is calibrated against the default-light image histogram of the original scene.
+`sim_init.newton_light_exposure` linear-RGB multiplier has a class default of
+`3.0` (the supplied pickup YAML explicitly overrides it).
 The interactive `ViewerGL` window remains a diagnostic preview with one global
 display light; collected observations come from `SensorCamera` and use the
 per-world lighting path above.

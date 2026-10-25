@@ -7,13 +7,19 @@ from pathlib import Path
 
 import yaml
 
-_FRACTION = re.compile(r"^\s*([+-]?[0-9.]+)\s*/\s*([+-]?[0-9.]+)\s*$")
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_FRACTION = re.compile(rf"^\s*({_NUMBER})\s*/\s*({_NUMBER})\s*$")
 
 
 def load_config(path):
-    path = Path(path)
+    path = Path(path).expanduser()
+    if not path.is_file() and not path.is_absolute():
+        package_dir = Path(__file__).resolve().parents[1]
+        repository_dir = package_dir.parent
+        candidates = (repository_dir / path, package_dir / path.name)
+        path = next((candidate for candidate in candidates if candidate.is_file()), path)
     if not path.is_file():
-        path = Path(__file__).resolve().parents[1] / path
+        raise FileNotFoundError(path)
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Config must be a mapping: {path}")
