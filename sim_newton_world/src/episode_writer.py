@@ -25,12 +25,15 @@ class EpisodeWriter:
 
     def _writer(self, name, image):
         height, width = image.shape[:2]
-        return cv2.VideoWriter(
+        writer = cv2.VideoWriter(
             str(self.episode_dir / name),
             cv2.VideoWriter_fourcc(*"mp4v"),
             self.fps,
             (width, height),
         )
+        if not writer.isOpened():
+            raise RuntimeError(f"Failed to open video writer: {self.episode_dir / name}")
+        return writer
 
     def add_step(self, observation, action, timestamp):
         if self.if_agent_view:
@@ -61,11 +64,7 @@ class EpisodeWriter:
             "success": bool(success),
             "num_steps": len(self.lowdim["timestamp"]),
             "fps": self.fps,
-            **{
-                key: self.extra_meta[key]
-                for key in ("meta_seed", "simulation")
-                if key in self.extra_meta
-            },
+            **self.extra_meta,
         }
         (self.episode_dir / "episode_meta.json").write_text(
             json.dumps(metadata, indent=2), encoding="utf-8"

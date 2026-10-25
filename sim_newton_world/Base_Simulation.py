@@ -48,6 +48,59 @@ def fill_body_camera_transforms_kernel(
     output[tid] = body_q[body_indices[tid]] * local_transforms[tid]
 
 
+@wp.kernel(enable_backward=False)
+def pack_observation_state_kernel(
+    body_q: wp.array[wp.transform],
+    joint_q: wp.array[wp.float32],
+    dofs_per_world: int,
+    num_bodies_per_world: int,
+    ee_index: int,
+    ee_offset: wp.transform,
+    output: wp.array2d[wp.float32],
+):
+    """Pack only the low-dimensional state needed by the dataset writer."""
+    tid = wp.tid()
+    ee_tf = body_q[tid * num_bodies_per_world + ee_index] * ee_offset
+    position = wp.transform_get_translation(ee_tf)
+    rotation = wp.transform_get_rotation(ee_tf)
+    output[tid, 0] = position[0]
+    output[tid, 1] = position[1]
+    output[tid, 2] = position[2]
+    output[tid, 3] = rotation[0]
+    output[tid, 4] = rotation[1]
+    output[tid, 5] = rotation[2]
+    output[tid, 6] = rotation[3]
+    gripper_open = 0.0
+    joint_start = tid * dofs_per_world
+    if 0.5 * (joint_q[joint_start + 7] + joint_q[joint_start + 8]) >= 0.8 * PANDA_OPEN_POSITION:
+        gripper_open = 1.0
+    output[tid, 7] = gripper_open
+
+
+@wp.kernel(enable_backward=False)
+def pack_action_kernel(
+    positions: wp.array[wp.vec3],
+    rotations: wp.array[wp.vec4],
+    gripper_targets: wp.array2d[wp.float32],
+    output: wp.array2d[wp.float32],
+):
+    """Pack pose and gripper targets into one host-transfer buffer."""
+    tid = wp.tid()
+    position = positions[tid]
+    rotation = rotations[tid]
+    output[tid, 0] = position[0]
+    output[tid, 1] = position[1]
+    output[tid, 2] = position[2]
+    output[tid, 3] = rotation[0]
+    output[tid, 4] = rotation[1]
+    output[tid, 5] = rotation[2]
+    output[tid, 6] = rotation[3]
+    gripper_open = 0.0
+    if gripper_targets[tid, 0] >= 0.8 * PANDA_OPEN_POSITION:
+        gripper_open = 1.0
+    output[tid, 7] = gripper_open
+
+
 class BaseSimulation:
     """Base class following the control/simulate/render split of the Kamino example."""
 
@@ -80,8 +133,14 @@ class BaseSimulation:
         self.viewer = viewer
         self.world_count = int(world_count)
         self.fps = int(fps)
-        self.frame_dt = 1.0 / self.fps
         self.sim_substeps = int(sim_substeps)
+        if self.world_count < 1:
+            raise ValueError("world_count must be positive")
+        if self.fps < 1:
+            raise ValueError("fps must be positive")
+        if self.sim_substeps < 1:
+            raise ValueError("sim_substeps must be positive")
+        self.frame_dt = 1.0 / self.fps
         self.sim_dt = self.frame_dt / self.sim_substeps
         self.seed = int(seed)
         if world_seeds is None:
@@ -282,6 +341,12 @@ class BaseSimulation:
         self._setup_ik()
         self._randomize_and_cache_home_poses()
         self.setup_tasks()
+        self._observation_state_buffer = wp.empty(
+            (self.world_count, 8), dtype=wp.float32, device=self.device
+        )
+        self._action_buffer = wp.empty(
+            (self.world_count, 8), dtype=wp.float32, device=self.device
+        )
         # Viewer/physics-only runs should not pay for two batched camera buffers
         # (roughly 400 MB at 1k x 224 x 224) or SensorCamera acceleration data.
         # Data collection initializes this lazily on the first image request.
@@ -483,43 +548,74 @@ class BaseSimulation:
         # SensorCamera owns one shared light rig.  _render_with_world_lighting
         # switches that rig between world renders whenever lighting differs.
         light = self.lightingDR.light_cfg
+        self._sensor_light_orientation_array = None
+        self._sensor_light_shadow_array = None
         self._set_sensor_light(light)
         self.sensor_camera.default_render_config.enable_shadows = True
         self.sensor_camera.default_render_config.enable_textures = True
+        self._sensor_light_cfgs = [randomizer.light_cfg for randomizer in self.lightingDRs]
+        signatures = [self._light_signature(config) for config in self._sensor_light_cfgs]
+        self._sensor_lighting_is_shared = all(
+            signature == signatures[0] for signature in signatures[1:]
+        )
         # SensorCamera accepts one ray bundle for a batched render.  Use the
-        # per-world intrinsics directly for a single world; for a batch render
-        # from the nominal calibration and apply the exact K_dst @ inv(K_src)
-        # image-plane mapping independently to every world below.
+        # per-world intrinsics directly whenever lighting already forces
+        # per-world rendering.  Only the shared-light batched path needs one
+        # nominal ray bundle plus an image-plane intrinsic remap.
         self.agent_render_intrinsic = (
             self.agentview_intrinsics[0].copy()
             if self.world_count == 1
             else self.agentview_base_intrinsic.copy()
         )
         self.eye_render_K = self.eye_Ks[0].copy() if self.world_count == 1 else self.eye_base_K.copy()
-        self.agent_rays = SensorCamera.compute_camera_rays_pinhole_opencv(
-            self.agentview_width,
-            self.agentview_height,
-            fx=float(self.agent_render_intrinsic[0, 0]),
-            fy=float(self.agent_render_intrinsic[1, 1]),
-            cx=float(self.agent_render_intrinsic[0, 2]),
-            cy=float(self.agent_render_intrinsic[1, 2]),
-            device=self.device,
-        )
-        self.eye_rays = SensorCamera.compute_camera_rays_fisheye_opencv(
-            self.eye_obs_width,
-            self.eye_obs_height,
-            fx=float(self.eye_render_K[0, 0]),
-            fy=float(self.eye_render_K[1, 1]),
-            cx=float(self.eye_render_K[0, 2]),
-            cy=float(self.eye_render_K[1, 2]),
-            image_width=640.0,
-            image_height=480.0,
-            k1=float(self.eye_D[0]),
-            k2=float(self.eye_D[1]),
-            k3=float(self.eye_D[2]),
-            k4=float(self.eye_D[3]),
-            device=self.device,
-        )
+        self.agent_rays = None
+        self.eye_rays = None
+        self._agent_per_world_rays = None
+        self._eye_per_world_rays = None
+        if self._sensor_lighting_is_shared:
+            self.agent_rays = SensorCamera.compute_camera_rays_pinhole_opencv(
+                self.agentview_width,
+                self.agentview_height,
+                fx=float(self.agent_render_intrinsic[0, 0]),
+                fy=float(self.agent_render_intrinsic[1, 1]),
+                cx=float(self.agent_render_intrinsic[0, 2]),
+                cy=float(self.agent_render_intrinsic[1, 2]),
+                device=self.device,
+            )
+            self.eye_rays = SensorCamera.compute_camera_rays_fisheye_opencv(
+                self.eye_obs_width,
+                self.eye_obs_height,
+                fx=float(self.eye_render_K[0, 0]),
+                fy=float(self.eye_render_K[1, 1]),
+                cx=float(self.eye_render_K[0, 2]),
+                cy=float(self.eye_render_K[1, 2]),
+                image_width=640.0,
+                image_height=480.0,
+                k1=float(self.eye_D[0]),
+                k2=float(self.eye_D[1]),
+                k3=float(self.eye_D[2]),
+                k4=float(self.eye_D[3]),
+                device=self.device,
+            )
+        else:
+            # Reuse one bundle per camera.  At 224x224 each is about 1.15 MiB;
+            # caching both bundles for every world would cost about 689 MiB for
+            # a 300-world batch.  Warm generation is cheaper than the removed
+            # CPU warpPerspective and adds no device-to-host transfer.
+            self._agent_per_world_rays = wp.empty(
+                (self.agentview_height, self.agentview_width, 1, 2),
+                dtype=wp.vec3,
+                device=self.device,
+            )
+            self._eye_per_world_rays = wp.empty(
+                (self.eye_obs_height, self.eye_obs_width, 1, 2),
+                dtype=wp.vec3,
+                device=self.device,
+            )
+            # Compile/warm both ray kernels during camera setup rather than on
+            # the first recorded frame.
+            self._compute_agent_world_rays(0)
+            self._compute_eye_world_rays(0)
         # Stored calibration matrices use OpenCV camera axes (+Z forward,
         # +Y down); SensorCamera rays use OpenGL axes (-Z forward, +Y up).
         cv_to_newton = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
@@ -539,16 +635,76 @@ class BaseSimulation:
             dtype=wp.transform,
             device=self.device,
         )
+        if self._sensor_lighting_is_shared:
+            self.agent_intrinsic_homographies = [
+                self._intrinsic_homography(
+                    self.agent_render_intrinsic,
+                    intrinsic,
+                    self.agentview_width,
+                    self.agentview_height,
+                )
+                for intrinsic in self.agentview_intrinsics
+            ]
+            self.eye_intrinsic_homographies = [
+                self._intrinsic_homography(
+                    self.eye_render_K,
+                    intrinsic,
+                    self.eye_obs_width,
+                    self.eye_obs_height,
+                    calibration_size=(640.0, 480.0),
+                )
+                for intrinsic in self.eye_Ks
+            ]
+        else:
+            # Intrinsics are already represented by the camera rays.
+            self.agent_intrinsic_homographies = [None] * self.world_count
+            self.eye_intrinsic_homographies = [None] * self.world_count
+        self._lighting_luts = [
+            self._build_lighting_lut(randomizer.light_cfg) for randomizer in self.lightingDRs
+        ]
         self.agent_color = self.sensor_camera.allocate_image_color(
             self.world_count, self.agentview_width, self.agentview_height
         )
         self.eye_color = self.sensor_camera.allocate_image_color(
             self.world_count, self.eye_obs_width, self.eye_obs_height
         )
-        self._sensor_world_indices = [
-            wp.array([world_id], dtype=wp.int32, device=self.device)
-            for world_id in range(self.world_count)
-        ]
+        self._sensor_world_indices = wp.array(
+            np.arange(self.world_count, dtype=np.int32),
+            dtype=wp.int32,
+            device=self.device,
+        )
+
+    def _compute_agent_world_rays(self, world_id):
+        intrinsic = self.agentview_intrinsics[int(world_id)]
+        return SensorCamera.compute_camera_rays_pinhole_opencv(
+            self.agentview_width,
+            self.agentview_height,
+            fx=float(intrinsic[0, 0]),
+            fy=float(intrinsic[1, 1]),
+            cx=float(intrinsic[0, 2]),
+            cy=float(intrinsic[1, 2]),
+            out_rays=self._agent_per_world_rays,
+            device=self.device,
+        )
+
+    def _compute_eye_world_rays(self, world_id):
+        intrinsic = self.eye_Ks[int(world_id)]
+        return SensorCamera.compute_camera_rays_fisheye_opencv(
+            self.eye_obs_width,
+            self.eye_obs_height,
+            fx=float(intrinsic[0, 0]),
+            fy=float(intrinsic[1, 1]),
+            cx=float(intrinsic[0, 2]),
+            cy=float(intrinsic[1, 2]),
+            image_width=640.0,
+            image_height=480.0,
+            k1=float(self.eye_D[0]),
+            k2=float(self.eye_D[1]),
+            k3=float(self.eye_D[2]),
+            k4=float(self.eye_D[3]),
+            out_rays=self._eye_per_world_rays,
+            device=self.device,
+        )
 
     def _set_sensor_light(self, light_cfg):
         """Set one world's PyBullet-style light on the shared Newton renderer.
@@ -565,10 +721,33 @@ class BaseSimulation:
             norm = float(np.linalg.norm(direction))
         direction /= norm
         newton_orientation = -direction
+        cast_shadow = bool(light_cfg.get("enable_shadows", light_cfg.get("shadow", 1)))
+        if self._sensor_light_orientation_array is not None:
+            # create_default_light() allocates five new device arrays.  Lighting
+            # changes per world, so update the two mutable values in-place once
+            # the public API has initialized the renderer's light buffers.
+            self._sensor_light_orientation_array.fill_(wp.vec3(*newton_orientation))
+            self._sensor_light_shadow_array.fill_(cast_shadow)
+            return
         self.sensor_camera.create_default_light(
-            enable_shadows=bool(light_cfg.get("enable_shadows", light_cfg.get("shadow", 1))),
+            enable_shadows=cast_shadow,
             direction=wp.vec3(*newton_orientation),
         )
+        render_context = getattr(self.sensor_camera, "_render_context", None)
+        self._sensor_light_orientation_array = getattr(
+            render_context, "_lights_orientation", None
+        )
+        self._sensor_light_shadow_array = getattr(
+            render_context, "_lights_cast_shadow", None
+        )
+        if (
+            self._sensor_light_orientation_array is None
+            or self._sensor_light_shadow_array is None
+        ):
+            # Keep compatibility with future SensorCamera backends that do not
+            # expose their currently initialized arrays.
+            self._sensor_light_orientation_array = None
+            self._sensor_light_shadow_array = None
 
     @staticmethod
     def _light_signature(light_cfg):
@@ -579,7 +758,14 @@ class BaseSimulation:
         shadows = bool(light_cfg.get("enable_shadows", light_cfg.get("shadow", 1)))
         return (*np.round(direction, decimals=7).tolist(), shadows)
 
-    def _render_with_world_lighting(self, camera_transforms, camera_rays, color_image):
+    def _render_with_world_lighting(
+        self,
+        camera_transforms,
+        camera_rays,
+        color_image,
+        *,
+        world_ray_fn=None,
+    ):
         """Render cameras with the light sampled for their corresponding world.
 
         Newton's SensorCamera has a single shared light array.  When every world
@@ -587,9 +773,8 @@ class BaseSimulation:
         is rendered with an explicit world index after switching the shared
         directional light, which preserves per-world direction and shadows.
         """
-        light_cfgs = [randomizer.light_cfg for randomizer in self.lightingDRs]
-        signatures = [self._light_signature(config) for config in light_cfgs]
-        if all(signature == signatures[0] for signature in signatures[1:]):
+        light_cfgs = self._sensor_light_cfgs
+        if self._sensor_lighting_is_shared:
             self._set_sensor_light(light_cfgs[0])
             self.sensor_camera.update(
                 self.state_0,
@@ -601,12 +786,13 @@ class BaseSimulation:
 
         for world_id, light_cfg in enumerate(light_cfgs):
             self._set_sensor_light(light_cfg)
+            world_rays = world_ray_fn(world_id) if world_ray_fn is not None else camera_rays
             self.sensor_camera.update(
                 self.state_0,
                 camera_transforms[world_id : world_id + 1],
-                camera_rays,
+                world_rays,
                 color_image=color_image[world_id : world_id + 1],
-                world_indices=self._sensor_world_indices[world_id],
+                world_indices=self._sensor_world_indices[world_id : world_id + 1],
                 sync_deformables=world_id == 0,
             )
 
@@ -622,9 +808,8 @@ class BaseSimulation:
         ambient = float(light_cfg.get("lightAmbientCoeff", 0.55))
         diffuse = float(light_cfg.get("lightDiffuseCoeff", 0.75))
         # Newton's fixed hemispheric ambient term is substantially dimmer than
-        # PyBullet's default ambient/diffuse pipeline.  A 3x linear exposure
-        # matches the reference scene's default-light histogram; the sampled
-        # PyBullet coefficients and light color then vary around that baseline.
+        # PyBullet's default ambient/diffuse pipeline.  The configured linear
+        # exposure compensates that baseline before sampled coefficients/color.
         gain = self.newton_light_exposure * light_color * ((ambient + diffuse) / 1.30)
         gain = np.clip(gain, 0.05, 6.0)
         if np.allclose(gain, 1.0, atol=1.0e-7):
@@ -632,6 +817,24 @@ class BaseSimulation:
         linear = np.power(np.asarray(image, dtype=np.float32) / 255.0, 2.2)
         adjusted = np.power(np.clip(linear * gain.reshape(1, 1, 3), 0.0, 1.0), 1.0 / 2.2)
         return np.rint(adjusted * 255.0).astype(np.uint8)
+
+    def _build_lighting_lut(self, light_cfg):
+        """Precompute the fixed per-episode RGB response for uint8 frames."""
+        ramp = np.arange(256, dtype=np.uint8)
+        image = np.broadcast_to(ramp[:, None, None], (256, 1, 3))
+        adjusted = self._apply_lighting_response(image, light_cfg)[:, 0, :]
+        if np.array_equal(adjusted, np.repeat(ramp[:, None], 3, axis=1)):
+            return None
+        return adjusted
+
+    @staticmethod
+    def _apply_lighting_lut(image, lookup):
+        if lookup is None:
+            return image
+        output = np.empty_like(image)
+        for channel in range(3):
+            output[..., channel] = lookup[:, channel][image[..., channel]]
+        return output
 
     def _ensure_sensor_camera(self):
         if self.sensor_camera is None:
@@ -650,9 +853,20 @@ class BaseSimulation:
 
     @staticmethod
     def _apply_intrinsic_map(image, source_K, target_K, calibration_size=None):
+        height, width = image.shape[:2]
+        homography = BaseSimulation._intrinsic_homography(
+            source_K,
+            target_K,
+            width,
+            height,
+            calibration_size=calibration_size,
+        )
+        return BaseSimulation._apply_homography(image, homography)
+
+    @staticmethod
+    def _intrinsic_homography(source_K, target_K, width, height, calibration_size=None):
         source = np.asarray(source_K, dtype=np.float64).copy()
         target = np.asarray(target_K, dtype=np.float64).copy()
-        height, width = image.shape[:2]
         if calibration_size is not None:
             calibration_width, calibration_height = map(float, calibration_size)
             scale = np.diag([width / calibration_width, height / calibration_height, 1.0])
@@ -660,7 +874,14 @@ class BaseSimulation:
             target = scale @ target
         homography = target @ np.linalg.inv(source)
         if np.allclose(homography, np.eye(3), atol=1.0e-7):
+            return None
+        return homography
+
+    @staticmethod
+    def _apply_homography(image, homography):
+        if homography is None:
             return image
+        height, width = image.shape[:2]
         return cv2.warpPerspective(
             image,
             homography,
@@ -669,22 +890,27 @@ class BaseSimulation:
             borderMode=cv2.BORDER_REFLECT_101,
         )
 
-    def get_agentview_images(self):
+    def get_agentview_images(self, *, refit_bvh=True):
         """Render every Newton world with its independently sampled light."""
         self._ensure_sensor_camera()
-        self.model.bvh_refit_shapes(self.state_0)
-        self._render_with_world_lighting(self.agent_camera_transforms, self.agent_rays, self.agent_color)
+        if refit_bvh:
+            self.model.bvh_refit_shapes(self.state_0)
+        self._render_with_world_lighting(
+            self.agent_camera_transforms,
+            self.agent_rays,
+            self.agent_color,
+            world_ray_fn=self._compute_agent_world_rays,
+        )
         images = self._unpack_color_batch(self.agent_color)
         return np.stack(
             [
                 self.agentviewImgDRs[world_id].apply_image_noise(
-                    self._apply_lighting_response(
-                        self._apply_intrinsic_map(
+                    self._apply_lighting_lut(
+                        self._apply_homography(
                             image,
-                            self.agent_render_intrinsic,
-                            self.agentview_intrinsics[world_id],
+                            self.agent_intrinsic_homographies[world_id],
                         ),
-                        self.lightingDRs[world_id].light_cfg,
+                        self._lighting_luts[world_id],
                     )
                 )
                 for world_id, image in enumerate(images)
@@ -694,7 +920,7 @@ class BaseSimulation:
     def get_agentview_image(self, world_id=0):
         return self.get_agentview_images()[int(world_id)]
 
-    def get_eye_in_hand_images(self):
+    def get_eye_in_hand_images(self, *, refit_bvh=True):
         """Render every wrist camera with its world's sampled light."""
         self._ensure_sensor_camera()
         wp.launch(
@@ -704,20 +930,24 @@ class BaseSimulation:
             outputs=[self.eye_camera_transforms],
             device=self.device,
         )
-        self.model.bvh_refit_shapes(self.state_0)
-        self._render_with_world_lighting(self.eye_camera_transforms, self.eye_rays, self.eye_color)
+        if refit_bvh:
+            self.model.bvh_refit_shapes(self.state_0)
+        self._render_with_world_lighting(
+            self.eye_camera_transforms,
+            self.eye_rays,
+            self.eye_color,
+            world_ray_fn=self._compute_eye_world_rays,
+        )
         images = self._unpack_color_batch(self.eye_color)
         return np.stack(
             [
                 self.eyeImgDRs[world_id].apply_image_noise(
-                    self._apply_lighting_response(
-                        self._apply_intrinsic_map(
+                    self._apply_lighting_lut(
+                        self._apply_homography(
                             image,
-                            self.eye_render_K,
-                            self.eye_Ks[world_id],
-                            calibration_size=(640.0, 480.0),
+                            self.eye_intrinsic_homographies[world_id],
                         ),
-                        self.lightingDRs[world_id].light_cfg,
+                        self._lighting_luts[world_id],
                     )
                 )
                 for world_id, image in enumerate(images)
@@ -732,21 +962,33 @@ class BaseSimulation:
         del direct
         if use_eye_in_hand is None:
             use_eye_in_hand = self.collect_eye_in_hand_by_default
-        body_q = self.state_0.body_q.numpy()
-        joint_q = self.state_0.joint_q.numpy().reshape((self.world_count, -1))
-        agent_images = self.get_agentview_images() if use_agent_cam else None
-        eye_images = self.get_eye_in_hand_images() if use_eye_in_hand else None
+        wp.launch(
+            pack_observation_state_kernel,
+            dim=self.world_count,
+            inputs=[
+                self.state_0.body_q,
+                self.state_0.joint_q,
+                self.dofs_per_world,
+                self.num_bodies_per_world,
+                self.ee_index,
+                self.ee_offset,
+            ],
+            outputs=[self._observation_state_buffer],
+            device=self.device,
+        )
+        if use_agent_cam or use_eye_in_hand:
+            # Both cameras observe the same rigid state.  Refit once instead of
+            # rebuilding the render BVH independently for each camera.
+            self.model.bvh_refit_shapes(self.state_0)
+        agent_images = self.get_agentview_images(refit_bvh=False) if use_agent_cam else None
+        eye_images = self.get_eye_in_hand_images(refit_bvh=False) if use_eye_in_hand else None
+        lowdim = self._observation_state_buffer.numpy()
         observations = []
         for world_id in range(self.world_count):
-            body_id = world_id * self.num_bodies_per_world + self.ee_index
-            ee_tf = wp.transform(*body_q[body_id]) * self.ee_offset
             observation = {
-                "robot0_eef_pos": np.asarray(wp.transform_get_translation(ee_tf), dtype=np.float32),
-                "robot0_eef_quat": np.asarray(wp.transform_get_rotation(ee_tf), dtype=np.float32),
-                "robot0_gripper_qpos": np.asarray(
-                    [float(np.mean(joint_q[world_id, 7:9]) >= 0.8 * PANDA_OPEN_POSITION)],
-                    dtype=np.float32,
-                ),
+                "robot0_eef_pos": lowdim[world_id, :3].copy(),
+                "robot0_eef_quat": lowdim[world_id, 3:7].copy(),
+                "robot0_gripper_qpos": lowdim[world_id, 7:8].copy(),
             }
             if agent_images is not None:
                 observation["agentview_image"] = agent_images[world_id]
@@ -763,11 +1005,18 @@ class BaseSimulation:
         )[int(world_id)]
 
     def collect_actions(self):
-        positions = self.ee_pos_target_interpolated.numpy()
-        quaternions = self.ee_rot_target_interpolated.numpy()
-        grip_widths = self.gripper_target_interpolated.numpy()[:, 0]
-        grip_states = (grip_widths >= 0.8 * PANDA_OPEN_POSITION).astype(np.float32)
-        return np.concatenate([positions, quaternions, grip_states[:, None]], axis=1).astype(np.float32)
+        wp.launch(
+            pack_action_kernel,
+            dim=self.world_count,
+            inputs=[
+                self.ee_pos_target_interpolated,
+                self.ee_rot_target_interpolated,
+                self.gripper_target_interpolated,
+            ],
+            outputs=[self._action_buffer],
+            device=self.device,
+        )
+        return self._action_buffer.numpy()
 
     def collect_action(self, world_id=0):
         return self.collect_actions()[int(world_id)]

@@ -8,13 +8,15 @@ camera as one image batch, and writes one episode directory per world.
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import shutil
 import time
 from datetime import datetime
 from pathlib import Path
 
-os.environ.setdefault("WARP_CACHE_PATH", "/tmp/fpsa_warp_cache")
+_cache_root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")).expanduser()
+os.environ.setdefault("WARP_CACHE_PATH", str(_cache_root / "fpsa_warp_cache"))
 
 import warp as wp
 
@@ -52,15 +54,16 @@ def collect_cuda_batch(entries, config, batch_index):
     sim_cfg = dict(config.get("sim_init", {}))
     sim_cfg["world_count"] = len(entries)
     batch_seed = int(entries[0]["episode_seed"])
-    sim = PickUpSim(
-        viewer=None,
-        seed=batch_seed,
-        world_seeds=[entry["episode_seed"] for entry in entries],
-        **sim_cfg,
-    )
+    sim = None
     writers = []
     results = []
     try:
+        sim = PickUpSim(
+            viewer=None,
+            seed=batch_seed,
+            world_seeds=[entry["episode_seed"] for entry in entries],
+            **sim_cfg,
+        )
         sim.make_scene(**dict(config["make_scene"]))
         print(
             f"batch={batch_index} worlds={len(entries)} solver=Kamino "
@@ -76,6 +79,8 @@ def collect_cuda_batch(entries, config, batch_index):
                     extra_meta={
                         "meta_seed": entry["episode_seed"],
                         "simulation": config.get("simulation", "Sim_PickUp"),
+                        "randomization_seeds": sim.world_randomization_seeds[world_id],
+                        "fpsa_object_sample": sim.fpsa_object_samples[world_id],
                     },
                 )
             )
@@ -112,13 +117,14 @@ def collect_cuda_batch(entries, config, batch_index):
         done_mask = sim.task_done.numpy().astype(bool)
         for world_id in range(len(entries)):
             finished[world_id] = finished[world_id] or bool(done_mask[world_id])
+        success_mask = sim.is_successes()
         for world_id, (entry, writer) in enumerate(zip(entries, writers, strict=True)):
             # Match the original collector: success is a task outcome (the
             # object was lifted), not whether the state machine happened to
             # report completion before max_steps.  The old conjunction made a
             # genuinely lifted object false whenever the final convergence
             # gate had not yet set task_done.
-            success = bool(sim.is_success(world_id=world_id))
+            success = bool(success_mask[world_id])
             writer.close(success=success)
             results.append({"episode_id": entry["episode_id"], "status": "ok", "success": success})
         return results
@@ -129,6 +135,27 @@ def collect_cuda_batch(entries, config, batch_index):
             except Exception:
                 pass
         raise
+    finally:
+        # Newton models, render contexts, meshes, and captured CUDA graphs can
+        # form unreachable reference cycles.  Refcounting releases the main
+        # PickUpSim object at function exit, but those cycles otherwise remain
+        # alive until Python happens to run its cyclic GC.  A large batch can
+        # therefore retain several GiB and make the next model.finalize() fail
+        # with CUDA OOM even though the previous batch has completed.
+        device = getattr(sim, "device", None)
+        try:
+            if device is not None:
+                wp.synchronize_device(device)
+        finally:
+            # Run collection even if synchronization surfaces an earlier CUDA
+            # failure; otherwise the failed batch would poison a later retry.
+            sim = None
+            gc.collect()
+            # Warp's CUDA mempool release threshold is zero by default.  This
+            # sync completes destructor-queued work and returns newly freed
+            # blocks to the driver before the next batch starts allocating.
+            if device is not None:
+                wp.synchronize_device(device)
 
 
 def main():

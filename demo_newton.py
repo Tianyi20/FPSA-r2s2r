@@ -12,7 +12,8 @@ import os
 import time
 from pathlib import Path
 
-os.environ.setdefault("WARP_CACHE_PATH", "/tmp/fpsa_warp_cache")
+_cache_root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")).expanduser()
+os.environ.setdefault("WARP_CACHE_PATH", str(_cache_root / "fpsa_warp_cache"))
 
 import warp as wp
 

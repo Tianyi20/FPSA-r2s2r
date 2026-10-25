@@ -12,6 +12,8 @@ import numpy as np
 
 class TextureDR:
     PATTERNS = ("checkers", "gradient", "noise", "plain")
+    _pixel_grid_cache = {}
+    _normalized_grid_cache = {}
 
     def __init__(self, seed: int = 42, **_compat):
         self.rng = np.random.default_rng(int(seed))
@@ -35,6 +37,23 @@ class TextureDR:
             color1 = self.rng.uniform(0.05, 0.95, size=3).astype(np.float32)
         return color0, color1
 
+    @classmethod
+    def _pixel_grid(cls, size):
+        grid = cls._pixel_grid_cache.get(size)
+        if grid is None:
+            grid = np.indices((size, size))
+            cls._pixel_grid_cache[size] = grid
+        return grid
+
+    @classmethod
+    def _normalized_grid(cls, size):
+        grid = cls._normalized_grid_cache.get(size)
+        if grid is None:
+            axis = np.linspace(-1.0, 1.0, size, dtype=np.float32)
+            grid = np.meshgrid(axis, axis)
+            cls._normalized_grid_cache[size] = grid
+        return grid
+
     def sample_procedural_texture(self, patterns=None, texture_size=128):
         patterns = self._normalize_patterns(patterns)
         size = int(texture_size)
@@ -42,18 +61,16 @@ class TextureDR:
             raise ValueError("texture_size must be positive")
         pattern = str(self.rng.choice(patterns))
         color0, color1 = self._sample_color_pair()
-        yy, xx = np.indices((size, size))
         extra = {}
         if pattern == "checkers":
+            yy, xx = self._pixel_grid(size)
             num_tiles = int(self.rng.integers(4, 14))
             tile = max(1, size // num_tiles)
             mix = ((xx // tile + yy // tile) % 2).astype(np.float32)
             extra["num_tiles"] = num_tiles
         elif pattern == "gradient":
             angle = float(self.rng.uniform(0.0, 2.0 * np.pi))
-            x = np.linspace(-1.0, 1.0, size, dtype=np.float32)
-            y = np.linspace(-1.0, 1.0, size, dtype=np.float32)
-            grid_x, grid_y = np.meshgrid(x, y)
+            grid_x, grid_y = self._normalized_grid(size)
             mix = grid_x * np.cos(angle) + grid_y * np.sin(angle)
             mix = (mix - mix.min()) / max(float(mix.max() - mix.min()), 1.0e-8)
             extra["angle_rad"] = angle
