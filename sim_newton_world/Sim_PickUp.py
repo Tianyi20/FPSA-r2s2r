@@ -685,7 +685,13 @@ class PickUpSim(BaseSimulation):
         initial_positions = []
         grasp_rotations = []
         grasp_local_positions = []
-        ground_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.6, is_visible=False)
+        ground_cfg = newton.ModelBuilder.ShapeConfig(
+            density=0.0,
+            mu=0.6,
+            mu_torsional=0.005,
+            mu_rolling=0.0001,
+            is_visible=False,
+        )
         for world_id in range(self.world_count):
             world_body_start = scene.body_count
             scene.begin_world() # Newton 会进入一个新的 World 上下文
@@ -752,9 +758,11 @@ class PickUpSim(BaseSimulation):
             grasp_local_positions.append(wp.vec3(*map(float, grasp["t"])))
             object_cfg = newton.ModelBuilder.ShapeConfig(
                 density=400.0,
+                mu=3.0,
+                mu_torsional=0.005,
+                mu_rolling=0.0001,
                 margin=0.0,
                 gap=0.001,
-                mu=2.0,
                 restitution=0.0,
                 is_visible=True,
             )

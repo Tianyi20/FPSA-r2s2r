@@ -310,6 +310,18 @@ class BaseSimulation:
             for index, name in enumerate(body_leaf_names)
             if name in {"hand", "left_finger", "right_finger"}
         )
+        for shape_index, body_index in enumerate(builder.shape_body):
+            if body_index not in self.robot_gripper_body_indices or not (
+                builder.shape_flags[shape_index]
+                & newton.ShapeFlags.COLLIDE_SHAPES
+            ):
+                continue
+            # gripper lateral friction
+            builder.shape_material_mu[shape_index] = 50.0
+            # gripper torsional friction
+            builder.shape_material_mu_torsional[shape_index] = 0.005
+            # gripper rolling friction
+            builder.shape_material_mu_rolling[shape_index] = 0.0001
 
         # The Panda MJCF authors its TCP as the non-colliding ``gripper`` site.
         # Read that transform from the model instead of hard-coding an offset.
