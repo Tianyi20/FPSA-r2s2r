@@ -1,4 +1,4 @@
-"""Collect Newton/Kamino pickup data with batched CUDA worlds.
+"""Collect configured Newton/Kamino task data with batched CUDA worlds.
 
 One Python process owns one CUDA context.  Each batch creates ``batch_size``
 independent Newton worlds, advances their physics/IK together, renders each
@@ -20,9 +20,9 @@ os.environ.setdefault("WARP_CACHE_PATH", str(_cache_root / "fpsa_warp_cache"))
 
 import warp as wp
 
-from sim_newton_world.Sim_PickUp import PickUpSim
 from sim_newton_world.src.config import load_config
 from sim_newton_world.src.episode_writer import EpisodeWriter
+from sim_newton_world.src.task_registry import get_simulation_class
 from tqdm import tqdm
 
 def _prepare_episode_entries(base_dir, num_episodes, base_seed, overwrite):
@@ -54,11 +54,13 @@ def collect_cuda_batch(entries, config, batch_index):
     sim_cfg = dict(config.get("sim_init", {}))
     sim_cfg["world_count"] = len(entries)
     batch_seed = int(entries[0]["episode_seed"])
+    simulation_name = config.get("simulation", "Sim_PickUp")
+    simulation_class = get_simulation_class(simulation_name)
     sim = None
     writers = []
     results = []
     try:
-        sim = PickUpSim(
+        sim = simulation_class(
             viewer=None,
             seed=batch_seed,
             world_seeds=[entry["episode_seed"] for entry in entries],
@@ -66,7 +68,7 @@ def collect_cuda_batch(entries, config, batch_index):
         )
         sim.make_scene(**dict(config["make_scene"]))
         print(
-            f"batch={batch_index} worlds={len(entries)} solver=Kamino "
+            f"batch={batch_index} worlds={len(entries)} simulation={simulation_name} solver=Kamino "
             f"device={sim.model.device} episode_ids={entries[0]['episode_id']}..{entries[-1]['episode_id']}"
         )
         for world_id, entry in enumerate(entries):
@@ -78,7 +80,7 @@ def collect_cuda_batch(entries, config, batch_index):
                     if_eye_in_hand=bool(observation_cfg.get("use_eye_in_hand", True)),
                     extra_meta={
                         "meta_seed": entry["episode_seed"],
-                        "simulation": config.get("simulation", "Sim_PickUp"),
+                        "simulation": simulation_name,
                         "randomization_seeds": sim.world_randomization_seeds[world_id],
                         "fpsa_object_sample": sim.fpsa_object_samples[world_id],
                     },
@@ -119,11 +121,8 @@ def collect_cuda_batch(entries, config, batch_index):
             finished[world_id] = finished[world_id] or bool(done_mask[world_id])
         success_mask = sim.is_successes()
         for world_id, (entry, writer) in enumerate(zip(entries, writers, strict=True)):
-            # Match the original collector: success is a task outcome (the
-            # object was lifted), not whether the state machine happened to
-            # report completion before max_steps.  The old conjunction made a
-            # genuinely lifted object false whenever the final convergence
-            # gate had not yet set task_done.
+            # Success is the task-specific outcome, not merely whether the
+            # state machine reported completion before max_steps.
             success = bool(success_mask[world_id])
             writer.close(success=success)
             results.append({"episode_id": entry["episode_id"], "status": "ok", "success": success})
@@ -138,7 +137,7 @@ def collect_cuda_batch(entries, config, batch_index):
     finally:
         # Newton models, render contexts, meshes, and captured CUDA graphs can
         # form unreachable reference cycles.  Refcounting releases the main
-        # PickUpSim object at function exit, but those cycles otherwise remain
+        # simulation object at function exit, but those cycles otherwise remain
         # alive until Python happens to run its cyclic GC.  A large batch can
         # therefore retain several GiB and make the next model.finalize() fail
         # with CUDA OOM even though the previous batch has completed.
@@ -178,7 +177,7 @@ def main():
     if batch_size < 1:
         raise ValueError("--batch-size must be at least 1")
     if args.base_dir is None:
-        root = Path(cfg.get("output_root", "./newton_pickup_data"))
+        root = Path(cfg.get("output_root", "./newton_data"))
         base_dir = root / datetime.now().strftime("%Y%m%d_%H%M%S") / "episodes"
     else:
         base_dir = args.base_dir

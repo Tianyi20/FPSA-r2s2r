@@ -15,10 +15,10 @@ import newton
 def load_grasp_pose(path: str | Path) -> dict:
     path = Path(path).expanduser().resolve()
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if data.get("T_mesh_hand_tcp") is not None:
-        transform = np.asarray(data["T_mesh_hand_tcp"], dtype=np.float32)
-    elif data.get("T_mesh_hand") is not None:
+    if data.get("T_mesh_hand") is not None:
         transform = np.asarray(data["T_mesh_hand"], dtype=np.float32)
+    elif data.get("T_mesh_hand_tcp") is not None:
+        transform = np.asarray(data["T_mesh_hand_tcp"], dtype=np.float32)
     else:
         position = data["position_m"]
         quaternion = data["quaternion_xyzw"]
@@ -30,7 +30,7 @@ def load_grasp_pose(path: str | Path) -> dict:
     if transform.shape != (4, 4):
         raise ValueError(f"Invalid grasp transform in {path}: {transform.shape}")
     return {
-        "T_mesh_hand_tcp": transform,
+        "T_mesh_hand": transform,
         "t": transform[:3, 3].copy(),
         "quat": Rotation.from_matrix(transform[:3, :3]).as_quat().astype(np.float32),
         "opening": float(data.get("opening_width_m", 0.04)),

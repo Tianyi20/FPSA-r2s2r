@@ -1,8 +1,8 @@
-"""Minimal Newton/Kamino reproduction of ``sim_world/Sim_PickUp.py``.
+"""Minimal Newton/MuJoCo reproduction of ``sim_world/Sim_PickUp.py``.
 
-The task deliberately mirrors ``example_ik_cube_stacking_kamino.py``:
+The task deliberately mirrors ``example_ik_cube_stacking.py``:
 Warp kernels produce interpolated task targets, Newton IK writes joint targets,
-Kamino advances physics, and a convergence-gated kernel advances the state.
+MuJoCo advances physics, and a convergence-gated kernel advances the state.
 """
 
 from __future__ import annotations
@@ -56,6 +56,22 @@ class PickUpTask(enum.IntEnum):
 
 
 TASK_NAMES = tuple(task.name.lower() for task in PickUpTask)
+GRIPPER_CLOSED = 0.0
+GRIPPER_OPEN = 1.0
+
+
+@wp.kernel(enable_backward=False)
+def apply_binary_gripper_state_kernel(
+    gripper_state: wp.array2d[wp.float32],
+    joint_targets: wp.array2d[wp.float32],
+):
+    """Map PyBullet's 0/1 state to the two Panda finger joint targets."""
+    tid = wp.tid()
+    opening = 0.0
+    if gripper_state[tid, 0] >= 0.5:
+        opening = PANDA_OPEN_POSITION
+    joint_targets[tid, PANDA_ARM_DOF_COUNT] = opening
+    joint_targets[tid, PANDA_ARM_DOF_COUNT + 1] = opening
 
 
 @wp.kernel(enable_backward=False)
@@ -75,7 +91,7 @@ def set_pickup_target_pose_kernel(
     home_positions: wp.array[wp.vec3],
     home_rotations: wp.array[wp.vec4],
     ee_index: int,
-    ee_offset: wp.transform,
+    ee_local_transform: wp.transform,
     num_bodies_per_world: int,
     ee_pos_target: wp.array[wp.vec3],
     ee_pos_target_interpolated: wp.array[wp.vec3],
@@ -91,7 +107,7 @@ def set_pickup_target_pose_kernel(
     t = wp.min(1.0, task_time_elapsed[tid] / duration)
 
     ee_body_id = tid * num_bodies_per_world + ee_index
-    ee_prev = task_init_body_q[ee_body_id] * ee_offset
+    ee_prev = task_init_body_q[ee_body_id] * ee_local_transform
     ee_pos_prev = wp.transform_get_translation(ee_prev)
     ee_rot_prev = wp.transform_get_rotation(ee_prev)
 
@@ -105,7 +121,7 @@ def set_pickup_target_pose_kernel(
     home_rot_vec = home_rotations[tid]
     target_pos = home_pos
     target_rot = wp.quaternion(home_rot_vec[:3], home_rot_vec[3])
-    gripper_closed = 0.0
+    gripper_state = GRIPPER_OPEN
 
     if task == PickUpTask.HOME.value:
         target_pos = home_pos
@@ -122,21 +138,20 @@ def set_pickup_target_pose_kernel(
     elif task == PickUpTask.CLOSE_GRIPPER.value:
         target_pos = ee_pos_prev
         target_rot = ee_rot_prev
-        gripper_closed = 1.0
+        gripper_state = GRIPPER_CLOSED
     elif task == PickUpTask.LIFT_OBJECT.value:
         target_pos = ee_pos_prev + wp.vec3(0.0, 0.0, lift_distance)
         target_rot = ee_rot_prev
-        gripper_closed = 1.0
+        gripper_state = GRIPPER_CLOSED
 
     ee_pos_target[tid] = target_pos
     ee_rot_target[tid] = target_rot[:4]
     ee_pos_target_interpolated[tid] = ee_pos_prev * (1.0 - t) + target_pos * t
     ee_rot_target_interpolated[tid] = wp.quat_slerp(ee_rot_prev, target_rot, t)[:4]
-    # Strictly binary gripper command: 0=open, 1=closed.  The closed joint
-    # target is always zero; grasp annotations never control finger width.
-    opening = PANDA_OPEN_POSITION * (1.0 - gripper_closed)
-    gripper_target[tid, 0] = opening
-    gripper_target[tid, 1] = opening
+    # Match PyBullet exactly: state 1 is fully open and state 0 is fully closed.
+    # Joint-space widths are produced separately by apply_binary_gripper_state_kernel.
+    gripper_target[tid, 0] = gripper_state
+    gripper_target[tid, 1] = gripper_state
 
 
 @wp.kernel(enable_backward=False)
@@ -147,7 +162,7 @@ def advance_pickup_task_kernel(
     body_q: wp.array[wp.transform],
     num_bodies_per_world: int,
     ee_index: int,
-    ee_offset: wp.transform,
+    ee_local_transform: wp.transform,
     task_idx: wp.array[wp.int32],
     task_time_elapsed: wp.array[wp.float32],
     task_init_body_q: wp.array[wp.transform],
@@ -156,16 +171,21 @@ def advance_pickup_task_kernel(
     tid = wp.tid()
     idx = task_idx[tid]
     ee_body_id = tid * num_bodies_per_world + ee_index
-    ee_current = body_q[ee_body_id] * ee_offset
-    pos_error = wp.length(ee_pos_target[tid] - wp.transform_get_translation(ee_current))
+    ee_current = body_q[ee_body_id] * ee_local_transform
+    pos_error = wp.length(
+        ee_pos_target[tid] - wp.transform_get_translation(ee_current)
+    )
     target_vec = ee_rot_target[tid]
-    target_rot = wp.quaternion(target_vec[:3], target_vec[3])
-    relative = wp.transform_get_rotation(ee_current) * wp.quat_inverse(target_rot)
-    # q and -q encode the same orientation.  Using abs(w) keeps the reported
-    # angular distance on the shortest [0, 180] degree arc; otherwise an
-    # equivalent negative-sign quaternion can look almost 360 degrees away and
-    # permanently block a task transition.
-    rot_error = wp.degrees(2.0 * wp.atan2(wp.length(relative[:3]), wp.abs(relative[3])))
+    target_rotation = wp.quaternion(target_vec[:3], target_vec[3])
+    relative_rotation = (
+        wp.transform_get_rotation(ee_current) * wp.quat_inverse(target_rotation)
+    )
+    rot_error = wp.degrees(
+        2.0
+        * wp.atan2(
+            wp.length(relative_rotation[:3]), wp.abs(relative_rotation[3])
+        )
+    )
     converged = (
         task_time_elapsed[tid] >= task_time_soft_limits[idx]
         and pos_error < 0.001
@@ -186,6 +206,7 @@ def advance_pickup_task_kernel(
 class PickUpSim(BaseSimulation):
     def __init__(self, viewer=None, **kwargs):
         super().__init__(viewer=viewer, **kwargs)
+        self.collide_substeps = False
         for seeds in self.world_randomization_seeds:
             seeds.update(
                 object_pose=seeds["camera_intrinsic"] + 101,
@@ -352,6 +373,7 @@ class PickUpSim(BaseSimulation):
         sdf_texture_format="uint16",
         sdf_cache_dir="~/.cache/fpsa_newton/sdf",
         object_contact_voxel_resolution=(3, 3, 2),
+        rigid_contact_max_per_world=256,
         randomize_objpose=True,
         obj_x_jit=0.15,
         obj_y_jit=0.20,
@@ -395,7 +417,9 @@ class PickUpSim(BaseSimulation):
         **_unused,
     ):
         init_start = time.perf_counter()
-        self.rigid_contact_max_per_world = 64
+        self.rigid_contact_max_per_world = int(rigid_contact_max_per_world)
+        if self.rigid_contact_max_per_world < 1:
+            raise ValueError("rigid_contact_max_per_world must be positive")
         self.object_contact_voxel_resolution = tuple(map(int, object_contact_voxel_resolution))
         if len(self.object_contact_voxel_resolution) != 3 or min(self.object_contact_voxel_resolution) < 1:
             raise ValueError("object_contact_voxel_resolution must contain three positive integers")
@@ -514,16 +538,15 @@ class PickUpSim(BaseSimulation):
             self.env_mesh_orientations.append(np.asarray(env_quat, dtype=np.float32))
             self.ground_heights.append(ground_z)
 
-        # Parse Panda/MJCF and its meshes once.  Re-parsing it per world was the
+        # Parse the Panda MJCF and its meshes once. Re-parsing it per world was the
         # dominant 1k-world initialization cost (about one second per world).
         robot_builder = self.build_franka(JOINT_POSITIONS, robot_base_pos=self.offset)
         self._robot_visual_geometry_cache = {}
         self._skybox_mesh_templates = {}
-        # Keep the gripper collision distance tight.  The MJCF default is 0.1 m,
-        # which is far too large for a tabletop grasp.  Contact uses the object's
-        # precomputed SDF directly.
+        # Keep the gripper collision distance tight for tabletop grasp contact.
+        # Contact uses the object's precomputed SDF directly.
         for shape_id, body_id in enumerate(robot_builder.shape_body):
-            if body_id not in (8, 9, 10) or not (
+            if body_id not in self.robot_gripper_body_indices or not (
                 robot_builder.shape_flags[shape_id] & newton.ShapeFlags.COLLIDE_SHAPES
             ):
                 continue
@@ -626,7 +649,16 @@ class PickUpSim(BaseSimulation):
 
         distractor_asset_paths = ()
         distractor_mesh_cache = {}
+        distractor_count = 0
         if randomize_distractors and int(distractor_num_range[1]) > 0:
+            distractor_min, distractor_max = map(int, distractor_num_range)
+            if distractor_min < 0 or distractor_max < distractor_min:
+                raise ValueError("distractor_num_range must be a non-negative increasing range")
+            distractor_count = int(
+                np.random.default_rng(self.seed + 1951).integers(
+                    distractor_min, distractor_max + 1
+                )
+            )
             catalog = DistractorDR.discover_gso_meshes(distractor_root)
             if not catalog:
                 raise FileNotFoundError(
@@ -648,7 +680,7 @@ class PickUpSim(BaseSimulation):
             )
 
         scene = newton.ModelBuilder()
-        newton.solvers.SolverKamino.register_custom_attributes(scene)
+        newton.solvers.SolverMuJoCo.register_custom_attributes(scene)
         object_local_indices = []
         initial_positions = []
         grasp_rotations = []
@@ -662,7 +694,7 @@ class PickUpSim(BaseSimulation):
             world_gripper_shape_ids = [
                 robot_shape_start + shape_id
                 for shape_id, body_id in enumerate(robot_builder.shape_body)
-                if body_id in (8, 9, 10)
+                if body_id in self.robot_gripper_body_indices
                 and robot_builder.shape_flags[shape_id] & newton.ShapeFlags.COLLIDE_SHAPES
             ]
             texture_cfg = self.world_robot_texture_cfgs[world_id]
@@ -752,12 +784,12 @@ class PickUpSim(BaseSimulation):
                     object_pos + object_rotation.apply(grasp["t"]),
                     dtype=np.float32,
                 )
-                self.distractorDRs[world_id].sample_and_add_distractors(
+                distractors = self.distractorDRs[world_id].sample_and_add_distractors(
                     scene,
                     distractor_root=distractor_root,
                     asset_paths=distractor_asset_paths,
                     mesh_cache=distractor_mesh_cache,
-                    num_range=distractor_num_range,
+                    num_range=(distractor_count, distractor_count),
                     target_size_range=distractor_target_size_range,
                     workspace=distractor_workspace,
                     target_xy=target_world_center[:2],
@@ -771,6 +803,11 @@ class PickUpSim(BaseSimulation):
                     ground_z=self.ground_heights[world_id],
                     collision=True,
                 )
+                if len(distractors) != distractor_count:
+                    raise RuntimeError(
+                        f"MuJoCo batched worlds require {distractor_count} distractors per world, "
+                        f"but world {world_id} placed only {len(distractors)}"
+                    )
             ground_shape_id = scene.add_ground_plane(
                 height=self.ground_heights[world_id],
                 cfg=ground_cfg,
@@ -800,12 +837,6 @@ class PickUpSim(BaseSimulation):
         # randomized object settle before caching the lift baseline and before
         # the state-machine interpolation snapshots are used.
         for _ in range(30):
-            self.update_gravity_compensation()
-            # Once SolverKamino has been captured, its internal DVI warm-start
-            # storage belongs to the CUDA graph.  Calling solver.step() outside
-            # that graph afterwards corrupts the cached step inputs and can
-            # segfault in Warp's device-to-device copy.  Keep initialization
-            # on exactly the same graph-replay path as regular control frames.
             if self.graph is not None:
                 wp.capture_launch(self.graph)
             else:
@@ -857,9 +888,12 @@ class PickUpSim(BaseSimulation):
         self.ee_pos_target_interpolated = wp.zeros(self.world_count, dtype=wp.vec3, device=self.device)
         self.ee_rot_target = wp.zeros(self.world_count, dtype=wp.vec4, device=self.device)
         self.ee_rot_target_interpolated = wp.zeros(self.world_count, dtype=wp.vec4, device=self.device)
-        self.gripper_target_interpolated = wp.zeros(
+        self.gripper_state_target = wp.zeros(
             (self.world_count, PANDA_GRIPPER_DOF_COUNT), dtype=wp.float32, device=self.device
         )
+        # Keep the shared action-collection interface, but the values are now
+        # strictly binary states rather than interpolated finger widths.
+        self.gripper_target_interpolated = self.gripper_state_target
 
     def set_joint_targets(self):
         wp.launch(
@@ -881,7 +915,7 @@ class PickUpSim(BaseSimulation):
                 self.home_positions,
                 self.home_rotations,
                 self.ee_index,
-                self.ee_offset,
+                self.ee_local_transform,
                 self.num_bodies_per_world,
             ],
             outputs=[
@@ -889,7 +923,7 @@ class PickUpSim(BaseSimulation):
                 self.ee_pos_target_interpolated,
                 self.ee_rot_target,
                 self.ee_rot_target_interpolated,
-                self.gripper_target_interpolated,
+                self.gripper_state_target,
             ],
             device=self.device,
         )
@@ -901,9 +935,12 @@ class PickUpSim(BaseSimulation):
             self.ik_solver.step(self.joint_q_ik, self.joint_q_ik, iterations=self.ik_iters)
         joint_targets = self.control.joint_target_q.reshape((self.world_count, -1))
         wp.copy(joint_targets[:, :PANDA_ARM_DOF_COUNT], self.joint_q_ik[:, :PANDA_ARM_DOF_COUNT])
-        wp.copy(
-            joint_targets[:, PANDA_ARM_DOF_COUNT : PANDA_ARM_DOF_COUNT + PANDA_GRIPPER_DOF_COUNT],
-            self.gripper_target_interpolated,
+        wp.launch(
+            apply_binary_gripper_state_kernel,
+            dim=self.world_count,
+            inputs=[self.gripper_state_target],
+            outputs=[joint_targets],
+            device=self.device,
         )
         wp.launch(
             advance_pickup_task_kernel,
@@ -915,7 +952,7 @@ class PickUpSim(BaseSimulation):
                 self.state_0.body_q,
                 self.num_bodies_per_world,
                 self.ee_index,
-                self.ee_offset,
+                self.ee_local_transform,
             ],
             outputs=[
                 self.task_idx,
