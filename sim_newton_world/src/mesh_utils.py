@@ -15,10 +15,13 @@ import newton
 def load_grasp_pose(path: str | Path) -> dict:
     path = Path(path).expanduser().resolve()
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if data.get("T_mesh_hand") is not None:
-        transform = np.asarray(data["T_mesh_hand"], dtype=np.float32)
-    elif data.get("T_mesh_hand_tcp") is not None:
+    # Task IK controls the authored Panda gripper/TCP site, so consume the TCP
+    # annotation when it is available. This matches utility.load_initial_grasp_pose
+    # used by the original PyBullet tasks. T_mesh_hand is only a legacy fallback.
+    if data.get("T_mesh_hand_tcp") is not None:
         transform = np.asarray(data["T_mesh_hand_tcp"], dtype=np.float32)
+    elif data.get("T_mesh_hand") is not None:
+        transform = np.asarray(data["T_mesh_hand"], dtype=np.float32)
     else:
         position = data["position_m"]
         quaternion = data["quaternion_xyzw"]

@@ -46,9 +46,15 @@ make_scene:
   # The inserted cross-section is square: 0/90/180/270 degrees are equivalent.
   assembly_rotational_symmetry_order: 4
   safe_assembly_approach: 0.12
-  parent_mass: 0.85
+  # The PyBullet version used a fixed grasp constraint, so its 0.85 kg value
+  # was not carried by the finger actuators.  This mass is validated with the
+  # example's native ke=100 gripper drives and physical MuJoCo contacts only.
+  parent_mass: 0.5
   child_mass: 0.2
   parent_lateral_friction: 3.0
+  # Finger-pad sliding friction only.  No torsional friction or synthetic
+  # grasp force is used; actuator gains remain those from the Newton example.
+  gripper_lateral_friction: 50.0
   child_lateral_friction: 0.8
   child_rgba: [0.90, 0.03, 0.03, 1.0]
   sdf_max_resolution: 128
@@ -98,15 +104,6 @@ make_scene:
   distractor_workspace: [[-0.2, 0.8], [-0.72, 0.42]]
   distractor_clearance: 0.06
   distractor_path_clearance: 0.06
-  hold_nominal_gripper_width_after_attach: true
-  gripper_finger_hold_width: 0.0
-  randomize_object_in_hand_pose: true
-  object_in_hand_x_jit: 0.02
-  object_in_hand_y_jit: 0.02
-  object_in_hand_z_jit: 0.02
-  object_in_hand_roll_jit: 0.0174533
-  object_in_hand_pitch_jit: 0.0174533
-  object_in_hand_yaw_jit: 0.0349066
 collect_observation:
   use_agent_cam: true
   use_eye_in_hand: true

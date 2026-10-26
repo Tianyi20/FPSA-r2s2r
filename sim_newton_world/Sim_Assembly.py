@@ -40,7 +40,7 @@ class AssemblyTask(enum.IntEnum):
 
 
 TASK_NAMES = tuple(task.name.lower() for task in AssemblyTask)
-TASK_DURATIONS = (0.01, 8.0, 0.25, 2.0, 0.75, 2.0, 4.0, 3.0, 0.5)
+TASK_DURATIONS = (0.01, 4.0, 0.25, 2.0, 0.75, 2.0, 4.0, 3.0, 0.5)
 
 
 @wp.kernel(enable_backward=False)
@@ -56,8 +56,6 @@ def set_assembly_target_pose_kernel(
     child_body_index: int,
     grasp_local_positions: wp.array[wp.vec3],
     grasp_rotations: wp.array[wp.vec4],
-    grasp_hold_widths: wp.array[wp.float32],
-    ee_to_parent: wp.array[wp.transform],
     child_to_parent_target: wp.transform,
     assembly_axis_local: wp.vec3,
     assembly_symmetry_order: int,
@@ -65,7 +63,6 @@ def set_assembly_target_pose_kernel(
     safe_approach: float,
     lift_distance: float,
     safe_assembly_approach: float,
-    hold_gripper_width_after_attach: int,
     home_positions: wp.array[wp.vec3],
     home_rotations: wp.array[wp.vec4],
     ee_index: int,
@@ -90,6 +87,7 @@ def set_assembly_target_pose_kernel(
     parent_body_id = body_start + parent_body_index
     child_body_id = body_start + child_body_index
     ee_prev = task_init_body_q[ee_body_id] * ee_local_transform
+    ee_current = body_q[ee_body_id] * ee_local_transform
     ee_pos_prev = wp.transform_get_translation(ee_prev)
     ee_rot_prev = wp.transform_get_rotation(ee_prev)
     parent_tf = body_q[parent_body_id]
@@ -130,16 +128,13 @@ def set_assembly_target_pose_kernel(
         target_rot = ee_rot_prev
         interpolated_pos = target_pos
         interpolated_rot = target_rot
-        opening = grasp_hold_widths[tid]
+        opening = 0.0
     elif task == AssemblyTask.LIFT_PARENT.value:
         target_pos = ee_pos_prev + wp.vec3(0.0, 0.0, lift_distance)
         target_rot = ee_rot_prev
         interpolated_pos = ee_pos_prev * (1.0 - t) + target_pos * t
         interpolated_rot = wp.quat_slerp(ee_rot_prev, target_rot, t)
-        if hold_gripper_width_after_attach != 0:
-            opening = grasp_hold_widths[tid]
-        else:
-            opening = 0.0
+        opening = 0.0
     elif (
         task == AssemblyTask.MOVE_PREASSEMBLY.value
         or task == AssemblyTask.ASSEMBLE.value
@@ -193,25 +188,24 @@ def set_assembly_target_pose_kernel(
             parent_prev_pos * (1.0 - t) + final_parent_pos * t,
             wp.quat_slerp(parent_prev_rot, final_parent_rot, t),
         )
-        final_ee = final_parent * wp.transform_inverse(ee_to_parent[tid])
-        desired_ee = desired_parent * wp.transform_inverse(ee_to_parent[tid])
+        # Match the PyBullet expert's closed-loop composition: re-measure the
+        # physical parent->EE transform every frame so ordinary grasp slip is
+        # corrected by the next IK target.  No fixed constraint, teleport, or
+        # randomized object-in-hand transform is involved.
+        live_parent_to_ee = wp.transform_inverse(parent_tf) * ee_current
+        final_ee = final_parent * live_parent_to_ee
+        desired_ee = desired_parent * live_parent_to_ee
         target_pos = wp.transform_get_translation(final_ee)
         target_rot = wp.transform_get_rotation(final_ee)
         interpolated_pos = wp.transform_get_translation(desired_ee)
         interpolated_rot = wp.transform_get_rotation(desired_ee)
-        if hold_gripper_width_after_attach != 0:
-            opening = grasp_hold_widths[tid]
-        else:
-            opening = 0.0
+        opening = 0.0
     elif task == AssemblyTask.HOLD_ASSEMBLED.value:
         target_pos = ee_pos_prev
         target_rot = ee_rot_prev
         interpolated_pos = target_pos
         interpolated_rot = target_rot
-        if hold_gripper_width_after_attach != 0:
-            opening = grasp_hold_widths[tid]
-        else:
-            opening = 0.0
+        opening = 0.0
 
     ee_pos_target[tid] = target_pos
     ee_rot_target[tid] = target_rot[:4]
@@ -259,7 +253,6 @@ class AssemblySim(BaseSimulation):
                 outscene_pose=seeds["camera_intrinsic"] + 401,
                 plane_height=seeds["camera_intrinsic"] + 503,
                 child_pose=seeds["camera_intrinsic"] + 613,
-                object_in_hand=seeds["camera_intrinsic"] + 701,
             )
         self.objposeDRs = [
             PoseDR(seed=seeds["object_pose"])
@@ -283,10 +276,6 @@ class AssemblySim(BaseSimulation):
         ]
         self.secondaryPoseDRs = [
             PoseDR(seed=seeds["child_pose"])
-            for seeds in self.world_randomization_seeds
-        ]
-        self.objectInHandPoseDRs = [
-            PoseDR(seed=seeds["object_in_hand"])
             for seeds in self.world_randomization_seeds
         ]
         self.objposeDR = self.objposeDRs[0]
@@ -451,6 +440,7 @@ class AssemblySim(BaseSimulation):
         parent_mass=0.85,
         child_mass=0.2,
         parent_lateral_friction=0.9,
+        gripper_lateral_friction=1.0,
         child_lateral_friction=0.8,
         child_rgba=(0.90, 0.03, 0.03, 1.0),
         assembly_axis_local=(0.0, 0.0, 1.0),
@@ -458,15 +448,6 @@ class AssemblySim(BaseSimulation):
         child_to_parent_target_euler=(0.0, 0.0, 0.0),
         assembly_rotational_symmetry_order=4,
         safe_assembly_approach=0.10,
-        randomize_object_in_hand_pose=True,
-        object_in_hand_x_jit=0.002,
-        object_in_hand_y_jit=0.002,
-        object_in_hand_z_jit=0.003,
-        object_in_hand_roll_jit=0.0174533,
-        object_in_hand_pitch_jit=0.0174533,
-        object_in_hand_yaw_jit=0.0349066,
-        hold_nominal_gripper_width_after_attach=True,
-        gripper_finger_hold_width=0.0,
         sdf_max_resolution=128,
         sdf_narrow_band_range=(-0.01, 0.01),
         sdf_margin=0.0,
@@ -504,27 +485,6 @@ class AssemblySim(BaseSimulation):
         self.assembly_rotational_symmetry_order = symmetry_order
         self.assembly_symmetry_angle_step = 2.0 * math.pi / symmetry_order
         self.safe_assembly_approach = float(safe_assembly_approach)
-        self.hold_nominal_gripper_width_after_attach = bool(
-            hold_nominal_gripper_width_after_attach
-        )
-        self.randomize_object_in_hand_pose = bool(randomize_object_in_hand_pose)
-        self.object_in_hand_pos_jit = np.asarray(
-            [object_in_hand_x_jit, object_in_hand_y_jit, object_in_hand_z_jit],
-            dtype=np.float32,
-        )
-        self.object_in_hand_eul_jit = np.asarray(
-            [
-                object_in_hand_roll_jit,
-                object_in_hand_pitch_jit,
-                object_in_hand_yaw_jit,
-            ],
-            dtype=np.float32,
-        )
-        if np.any(self.object_in_hand_pos_jit < 0.0) or np.any(
-            self.object_in_hand_eul_jit < 0.0
-        ):
-            raise ValueError("object-in-hand jitter ranges must be non-negative")
-
         build_assembly_scene(
             self,
             env_mesh_path=env_mesh_path,
@@ -550,7 +510,7 @@ class AssemblySim(BaseSimulation):
             secondary_z_eul_jit=childobj_z_eul_jit,
             object_mass=parent_mass,
             object_friction=parent_lateral_friction,
-            gripper_hold_width=gripper_finger_hold_width,
+            gripper_friction=gripper_lateral_friction,
             secondary_mass=child_mass,
             secondary_friction=child_lateral_friction,
             secondary_color=child_rgba,
@@ -737,58 +697,6 @@ class AssemblySim(BaseSimulation):
             dtype=wp.int32,
             device=self.device,
         )
-        grasp_positions = self.grasp_local_positions.numpy()
-        grasp_rotations = self.grasp_rotations.numpy()
-        attachment_transforms = []
-        self.object_in_hand_delta_positions = []
-        self.object_in_hand_delta_eulers = []
-        for world_id in range(self.world_count):
-            parent_world = self._pose_matrix(
-                self.initial_obj_pos[world_id], self.initial_obj_quat[world_id]
-            )
-            grasp_world = np.eye(4, dtype=np.float32)
-            grasp_world[:3, :3] = Rotation.from_quat(
-                grasp_rotations[world_id]
-            ).as_matrix()
-            grasp_world[:3, 3] = (
-                self.initial_obj_pos[world_id]
-                + Rotation.from_quat(self.initial_obj_quat[world_id]).apply(
-                    grasp_positions[world_id]
-                )
-            )
-            nominal = np.linalg.inv(grasp_world) @ parent_world
-            nominal_pos = nominal[:3, 3]
-            nominal_quat = Rotation.from_matrix(nominal[:3, :3]).as_quat()
-            if self.randomize_object_in_hand_pose:
-                randomized_pos, randomized_quat = self.objectInHandPoseDRs[
-                    world_id
-                ].sample_SE3_randomization(
-                    nominal_pos,
-                    nominal_quat,
-                    *self.object_in_hand_pos_jit,
-                    *self.object_in_hand_eul_jit,
-                )
-            else:
-                randomized_pos, randomized_quat = nominal_pos, nominal_quat
-            attachment_transforms.append(
-                wp.transform(
-                    wp.vec3(*map(float, randomized_pos)),
-                    wp.quat(*map(float, randomized_quat)),
-                )
-            )
-            self.object_in_hand_delta_positions.append(
-                np.asarray(randomized_pos) - nominal_pos
-            )
-            self.object_in_hand_delta_eulers.append(
-                (
-                    Rotation.from_quat(nominal_quat).inv()
-                    * Rotation.from_quat(randomized_quat)
-                ).as_euler("xyz")
-            )
-
-        self.ee_to_parent = wp.array(
-            attachment_transforms, dtype=wp.transform, device=self.device
-        )
         self.child_to_parent_target_tf = matrix_to_transform(
             self._pose_matrix(
                 self.child_to_parent_target_pos,
@@ -815,8 +723,6 @@ class AssemblySim(BaseSimulation):
                 self.secondary_body_index,
                 self.grasp_local_positions,
                 self.grasp_rotations,
-                self.grasp_hold_widths,
-                self.ee_to_parent,
                 self.child_to_parent_target_tf,
                 self.assembly_axis_local,
                 self.assembly_rotational_symmetry_order,
@@ -824,7 +730,6 @@ class AssemblySim(BaseSimulation):
                 self.safe_approach,
                 self.safe_grasp_offset + 0.12,
                 self.safe_assembly_approach,
-                int(self.hold_nominal_gripper_width_after_attach),
                 self.home_positions,
                 self.home_rotations,
                 self.ee_index,

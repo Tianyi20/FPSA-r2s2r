@@ -65,10 +65,10 @@ def build_assembly_scene(
     rigid_contact_max_per_world=128,
     object_mass=0.85,
     object_friction=0.9,
+    gripper_friction=1.0,
     secondary_mass=0.2,
     secondary_friction=0.8,
     secondary_color=(0.90, 0.03, 0.03),
-    gripper_hold_width=0.01,
     randomize_objpose=True,
     obj_x_jit=0.15,
     obj_y_jit=0.20,
@@ -142,11 +142,9 @@ def build_assembly_scene(
         raise ValueError(
             "manipulated_obj_path, secondary_obj_path, and initial_grasp_path are required"
         )
-    gripper_hold_width = float(gripper_hold_width)
-    if not 0.0 <= gripper_hold_width <= PANDA_OPEN_POSITION:
-        raise ValueError(
-            f"gripper_hold_width must be in [0, {PANDA_OPEN_POSITION}]"
-        )
+    gripper_friction = float(gripper_friction)
+    if gripper_friction < 0.0:
+        raise ValueError("gripper_friction must be non-negative")
     for world_id in range(self.world_count):
         if randomize_lighting:
             self.lightingDRs[world_id].sample_lighting_randomization()
@@ -283,6 +281,11 @@ def build_assembly_scene(
         ):
             continue
         robot_builder.shape_gap[shape_id] = 0.001
+        # The actuator gains stay identical to example_ik_cube_stacking.py.
+        # Assembly tools are substantially heavier than that example's cubes,
+        # so expose the physical finger-pad material coefficient separately
+        # instead of synthesizing extra grip forces or torsional friction.
+        robot_builder.shape_material_mu[shape_id] = gripper_friction
     self.world_robot_texture_cfgs = []
     robot_visual_link_ids = [
         robot_builder.shape_body[shape_id]
@@ -421,7 +424,6 @@ def build_assembly_scene(
     secondary_initial_orientations = []
     grasp_rotations = []
     grasp_local_positions = []
-    grasp_hold_widths = []
     ground_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.6, is_visible=False)
     for world_id in range(self.world_count):
         world_body_start = scene.body_count
@@ -488,13 +490,8 @@ def build_assembly_scene(
         initial_orientations.append(object_quat)
         grasp_rotations.append(self._fixed_normal_grasp_quaternion(object_quat, grasp["quat"]))
         grasp_local_positions.append(wp.vec3(*map(float, grasp["t"])))
-        grasp_hold_widths.append(gripper_hold_width)
         object_cfg = newton.ModelBuilder.ShapeConfig(
-            density=(
-                500.0
-                if object_mass is None
-                else float(object_mass) / max(float(object_mesh.mass), 1.0e-12)
-            ),
+            density= 500,
             margin=0.0,
             gap=0.001,
             mu=float(object_friction),
@@ -672,9 +669,6 @@ def build_assembly_scene(
     self.grasp_local_positions = wp.array(grasp_local_positions, dtype=wp.vec3, device=self.device)
     self.grasp_local_position = grasp_local_positions[0]
     self.grasp_rotations = wp.array(grasp_rotations, dtype=wp.vec4, device=self.device)
-    self.grasp_hold_widths = wp.array(
-        grasp_hold_widths, dtype=wp.float32, device=self.device
-    )
     if self.verbose:
         print(
             f"[Newton init] scene builder ready in {time.perf_counter() - init_start:.2f}s "
