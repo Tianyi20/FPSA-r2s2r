@@ -23,9 +23,11 @@ class DistractorDR:
     def __init__(self, seed: int = 42, **_compat):
         self.rng = np.random.default_rng(int(seed))
         self.distractor_metadata = []
+        self.last_placement_stats = {}
 
     def clear_distractors(self):
         self.distractor_metadata = []
+        self.last_placement_stats = {}
 
     @classmethod
     def discover_gso_meshes(cls, distractor_root: str | Path) -> tuple[str, ...]:
@@ -142,6 +144,7 @@ class DistractorDR:
         target_half_extents=(0.0, 0.0, 0.0),
         target_yaw=0.0,
         clearance=0.12,
+        protected_obbs=(),
         protected_path_xy=(),
         path_clearance=0.04,
         robot_base_xy=(0.0, 0.0),
@@ -184,12 +187,30 @@ class DistractorDR:
         target_half_extents = np.asarray(target_half_extents, dtype=np.float32)
         robot_base_xy = np.asarray(robot_base_xy, dtype=np.float32)
         protected_path_xy = tuple(np.asarray(point, dtype=np.float32)[:2] for point in protected_path_xy)
+        protected_obbs = tuple(
+            {
+                "xy": np.asarray(obb["xy"], dtype=np.float32)[:2],
+                "half_extents": np.asarray(obb["half_extents"], dtype=np.float32),
+                "yaw": float(obb.get("yaw", 0.0)),
+                "clearance": float(obb.get("clearance", clearance)),
+            }
+            for obb in protected_obbs
+        )
+        reject_counts = {
+            "target": 0,
+            "protected_object": 0,
+            "robot_base": 0,
+            "other_distractor": 0,
+            "protected_path": 0,
+            "invalid_asset": 0,
+        }
         for index in range(count):
             accepted = None
             for _ in range(int(max_attempts_per_distractor)):
                 obj_path = str(self.rng.choice(paths))
                 bbox = self.read_obj_bbox(obj_path)
                 if bbox is None:
+                    reject_counts["invalid_asset"] += 1
                     continue
                 bbox_center, dims = bbox
                 target_size = float(self.rng.uniform(*target_size_range))
@@ -209,8 +230,24 @@ class DistractorDR:
                     target_yaw,
                     clearance,
                 ):
+                    reject_counts["target"] += 1
+                    continue
+                if any(
+                    self._obb_xy_overlaps_with_clearance(
+                        xy,
+                        half_extents,
+                        yaw,
+                        obb["xy"],
+                        obb["half_extents"],
+                        obb["yaw"],
+                        obb["clearance"],
+                    )
+                    for obb in protected_obbs
+                ):
+                    reject_counts["protected_object"] += 1
                     continue
                 if np.linalg.norm(xy - robot_base_xy) < radius_xy + float(robot_base_exclusion):
+                    reject_counts["robot_base"] += 1
                     continue
                 if any(
                     self._obb_xy_overlaps_with_clearance(
@@ -224,6 +261,7 @@ class DistractorDR:
                     )
                     for meta in self.distractor_metadata
                 ):
+                    reject_counts["other_distractor"] += 1
                     continue
                 if protected_path_xy:
                     path_segments = zip(protected_path_xy[:-1], protected_path_xy[1:])
@@ -234,6 +272,7 @@ class DistractorDR:
                         < radius_xy + float(path_clearance)
                         for start, end in path_segments
                     ):
+                        reject_counts["protected_path"] += 1
                         continue
                 accepted = (
                     obj_path,
@@ -307,4 +346,12 @@ class DistractorDR:
                     "visual_shape": int(visual_shape),
                 }
             )
+        self.last_placement_stats = {
+            "requested": count,
+            "accepted": len(self.distractor_metadata),
+            "rejected": reject_counts,
+            "protected_obbs": len(protected_obbs),
+            "protected_path_points": len(protected_path_xy),
+            "path_clearance": float(path_clearance),
+        }
         return list(self.distractor_metadata)

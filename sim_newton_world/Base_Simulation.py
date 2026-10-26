@@ -1,4 +1,4 @@
-"""Shared Newton/Kamino simulation, IK, rendering, and observation support."""
+"""Shared Newton/MuJoCo simulation, IK, rendering, and observation support."""
 
 from __future__ import annotations
 
@@ -25,19 +25,6 @@ PANDA_MJCF_PATH = Path(__file__).resolve().parents[1] / "data/franka_panda_menag
 
 
 @wp.kernel(enable_backward=False)
-def apply_arm_gravity_compensation_kernel(
-    gravity_force: wp.array[wp.float32],
-    dofs_per_world: int,
-    joint_force: wp.array[wp.float32],
-):
-    tid = wp.tid()
-    world_id = tid // PANDA_ARM_DOF_COUNT
-    arm_dof = tid % PANDA_ARM_DOF_COUNT
-    dof_index = world_id * dofs_per_world + arm_dof
-    joint_force[dof_index] = gravity_force[dof_index]
-
-
-@wp.kernel(enable_backward=False)
 def fill_body_camera_transforms_kernel(
     body_q: wp.array[wp.transform],
     body_indices: wp.array[wp.int32],
@@ -55,12 +42,12 @@ def pack_observation_state_kernel(
     dofs_per_world: int,
     num_bodies_per_world: int,
     ee_index: int,
-    ee_offset: wp.transform,
+    ee_local_transform: wp.transform,
     output: wp.array2d[wp.float32],
 ):
     """Pack only the low-dimensional state needed by the dataset writer."""
     tid = wp.tid()
-    ee_tf = body_q[tid * num_bodies_per_world + ee_index] * ee_offset
+    ee_tf = body_q[tid * num_bodies_per_world + ee_index] * ee_local_transform
     position = wp.transform_get_translation(ee_tf)
     rotation = wp.transform_get_rotation(ee_tf)
     output[tid, 0] = position[0]
@@ -102,7 +89,7 @@ def pack_action_kernel(
 
 
 class BaseSimulation:
-    """Base class following the control/simulate/render split of the Kamino example."""
+    """Base class following the control/simulate/render split of the MuJoCo example."""
 
     collect_eye_in_hand_by_default = True
 
@@ -155,7 +142,7 @@ class BaseSimulation:
         if len(set(self.world_seeds)) != len(self.world_seeds):
             raise ValueError("Every Newton world must have a distinct randomization seed")
         self.rng = np.random.default_rng(self.seed)
-        # This migration intentionally targets Newton/Kamino on CUDA only.  Do
+        # This simulation intentionally targets Newton/MuJoCo on CUDA only.  Do
         # not silently fall back to CPU: it hides CUDA setup problems and can
         # produce a simulation with very different performance characteristics.
         requested_device = "cuda:0" if device is None else device
@@ -188,6 +175,7 @@ class BaseSimulation:
         if self.collision_max_triangle_pairs < 1:
             raise ValueError("collision_max_triangle_pairs must be positive")
         self.viewer_world_limit = None if viewer_world_limit is None else max(1, int(viewer_world_limit))
+        self.collide_substeps = True
         self.sim_time = 0.0
         self.episode_steps = 0
         self.done = False
@@ -280,7 +268,7 @@ class BaseSimulation:
 
     def build_franka(self, joint_positions, robot_base_pos=(0.0, 0.0, 0.0)):
         builder = newton.ModelBuilder()
-        newton.solvers.SolverKamino.register_custom_attributes(builder)
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         builder.add_mjcf(
             PANDA_MJCF_PATH,
             xform=wp.transform(wp.vec3(*map(float, robot_base_pos)), wp.quat_identity()),
@@ -294,17 +282,59 @@ class BaseSimulation:
         builder.joint_q[:9] = list(joint_positions)
         builder.joint_target_q[:9] = list(joint_positions)
         builder.joint_target_mode[:9] = [newton.JointTargetMode.POSITION] * 9
-        builder.joint_target_ke[:9] = [4500, 4500, 3500, 3500, 2000, 2000, 2000, 200, 200]
-        builder.joint_target_kd[:9] = [450, 450, 350, 350, 200, 200, 200, 60, 60]
-        builder.joint_effort_limit[:9] = [87, 87, 87, 87, 12, 12, 12, 20, 20]
+        # Gripper drive parameters match example_ik_cube_stacking.py.
+        builder.joint_target_ke[:9] = [4500, 4500, 3500, 3500, 2000, 2000, 2000, 100, 100]
+        builder.joint_target_kd[:9] = [450, 450, 350, 350, 200, 200, 200, 10, 10]
+        builder.joint_effort_limit[:9] = [87, 87, 87, 87, 12, 12, 12, 100, 100]
         builder.joint_armature[:9] = [0.3] * 4 + [0.11] * 3 + [0.15] * 2
-        # for shape_index, body_index in enumerate(builder.shape_body):
-        #     if body_index in (9, 10):
-        #         builder.shape_material_mu[shape_index] = 1.0
+
+        # Use MuJoCo's native gravity compensation. This mirrors
+        # example_ik_cube_stacking.py and does not inject external joint forces.
+        joint_gravcomp = builder.custom_attributes["mujoco:jnt_actgravcomp"]
+        if joint_gravcomp.values is None:
+            joint_gravcomp.values = {}
+        for dof_index in range(PANDA_ARM_DOF_COUNT):
+            joint_gravcomp.values[dof_index] = True
+
+        body_gravcomp = builder.custom_attributes["mujoco:gravcomp"]
+        if body_gravcomp.values is None:
+            body_gravcomp.values = {}
+        # Panda body 0 is the fixed link0. Compensate the moving arm, hand,
+        # and fingers through MuJoCo's native body gravity compensation.
+        for body_index in range(1, builder.body_count):
+            body_gravcomp.values[body_index] = 1.0
+
+        body_leaf_names = [label.rsplit("/", 1)[-1] for label in builder.body_label]
+        self.robot_gripper_body_indices = tuple(
+            index
+            for index, name in enumerate(body_leaf_names)
+            if name in {"hand", "left_finger", "right_finger"}
+        )
+
+        # The Panda MJCF authors its TCP as the non-colliding ``gripper`` site.
+        # Read that transform from the model instead of hard-coding an offset.
+        tcp_shape_indices = [
+            index
+            for index, (label, flags) in enumerate(
+                zip(builder.shape_label, builder.shape_flags)
+            )
+            if label.rsplit("/", 1)[-1] == "gripper"
+            and flags & newton.ShapeFlags.SITE
+        ]
+        if len(tcp_shape_indices) != 1:
+            raise RuntimeError(
+                f"Expected one Panda gripper TCP site, found {len(tcp_shape_indices)}"
+            )
+        tcp_shape_index = tcp_shape_indices[0]
+        self.robot_tcp_body_index = builder.shape_body[tcp_shape_index]
+        self.robot_tcp_local_transform = wp.transform(
+            *builder.shape_transform[tcp_shape_index]
+        )
+
         return builder
 
     def finalize(self, robot_builder, scene_builder):
-        """Create Kamino, collision, IK, viewer, and Warp camera state."""
+        """Create MuJoCo, collision, IK, viewer, and Warp camera state."""
         self.robot_body_count = robot_builder.body_count
         self.model_single = robot_builder.finalize(device=self.device)
         self.model = scene_builder.finalize(device=self.device)
@@ -313,24 +343,27 @@ class BaseSimulation:
         self.configure_collision_model()
 
         # Tasks may provide a measured per-world contact budget.  Set it before
-        # Kamino is constructed so the pipeline and solver always agree.
+        # the collision pipeline and solver are constructed.
         contact_budget = getattr(self, "rigid_contact_max_per_world", None)
         if contact_budget is not None:
             self.model.rigid_contact_max = int(contact_budget) * self.world_count
 
-        solver_config = newton.solvers.SolverKamino.Config.from_model(
+        self.solver = newton.solvers.SolverMuJoCo(
             self.model,
-            dynamics_solver="dvi",
-            sparse_dynamics=True,
-            sparse_jacobian=True,
+            solver="newton",
+            integrator="implicitfast",
+            iterations=20,
+            ls_iterations=100,
+            nconmax=1000,
+            njmax=2000,
+            cone="elliptic",
+            impratio=1000.0,
+            use_mujoco_contacts=False,
         )
-        solver_config.dvi.warmstart_mode = "internal"
-        self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
         wp.copy(self.control.joint_target_q, self.model.joint_q)
-        self.gravity_force = wp.zeros(self.model.joint_dof_count, dtype=wp.float32, device=self.device)
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,
@@ -364,22 +397,20 @@ class BaseSimulation:
             self.capture()
 
     def _setup_ik(self):
-        self.ee_index = next(i for i, label in enumerate(self.model_single.body_label) if label.endswith("/hand"))
-        self.ee_offset_position = wp.vec3(0.0, 0.0, 0.1)
-        self.ee_offset_rotation = wp.quat_identity()
-        self.ee_offset = wp.transform(self.ee_offset_position, self.ee_offset_rotation)
+        self.ee_index = self.robot_tcp_body_index
+        self.ee_local_transform = self.robot_tcp_local_transform
         body_q = self.state_0.body_q.numpy()
-        ee_tf = wp.transform(*body_q[self.ee_index]) * self.ee_offset
+        ee_tf = wp.transform(*body_q[self.ee_index]) * self.ee_local_transform
         self.home_pos = wp.vec3(wp.transform_get_translation(ee_tf))
         self.home_rot = wp.quat(wp.transform_get_rotation(ee_tf))
         self.pos_obj = ik.IKObjectivePosition(
             link_index=self.ee_index,
-            link_offset=self.ee_offset_position,
+            link_offset=wp.transform_get_translation(self.ee_local_transform),
             target_positions=wp.array([self.home_pos] * self.world_count, dtype=wp.vec3, device=self.device),
         )
         self.rot_obj = ik.IKObjectiveRotation(
             link_index=self.ee_index,
-            link_offset_rotation=self.ee_offset_rotation,
+            link_offset_rotation=wp.transform_get_rotation(self.ee_local_transform),
             target_rotations=wp.array([self.home_rot[:4]] * self.world_count, dtype=wp.vec4, device=self.device),
         )
         self.obj_joint_limits = ik.IKObjectiveJointLimit(
@@ -447,7 +478,7 @@ class BaseSimulation:
         reached_rotations = []
         for world_id in range(self.world_count):
             body_id = world_id * self.num_bodies_per_world + self.ee_index
-            transform = wp.transform(*body_q[body_id]) * self.ee_offset
+            transform = wp.transform(*body_q[body_id]) * self.ee_local_transform
             reached_positions.append(np.asarray(wp.transform_get_translation(transform), dtype=np.float32))
             reached_rotations.append(np.asarray(wp.transform_get_rotation(transform), dtype=np.float32))
         self.home_positions = wp.array(reached_positions, dtype=wp.vec3, device=self.device)
@@ -478,27 +509,21 @@ class BaseSimulation:
         self.graph_ik = capture.graph
 
     def simulate(self):
-        self.collision_pipeline.collide(self.state_0, self.contacts)
+        if not self.collide_substeps:
+            self.collision_pipeline.collide(self.state_0, self.contacts)
+
         for _ in range(self.sim_substeps):
+            if self.collide_substeps:
+                self.collision_pipeline.collide(self.state_0, self.contacts)
+
             self.state_0.clear_forces()
             self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
             self.state_0, self.state_1 = self.state_1, self.state_0
-
-    def update_gravity_compensation(self):
-        newton.eval_inverse_dynamics_passive(self.model, self.state_0, gravity_force=self.gravity_force)
-        wp.launch(
-            apply_arm_gravity_compensation_kernel,
-            dim=self.world_count * PANDA_ARM_DOF_COUNT,
-            inputs=[self.gravity_force, self.dofs_per_world],
-            outputs=[self.control.joint_f],
-            device=self.device,
-        )
 
     def step(self):
         if self.episode_steps == 1:
             self.start_time = time.perf_counter()
         self.set_joint_targets()
-        self.update_gravity_compensation()
         if self.graph is not None:
             wp.capture_launch(self.graph)
         else:
@@ -533,7 +558,7 @@ class BaseSimulation:
     def get_ee_pose(self, world_id=0):
         body_q = self.state_0.body_q.numpy()
         body_id = int(world_id) * self.num_bodies_per_world + self.ee_index
-        transform = wp.transform(*body_q[body_id]) * self.ee_offset
+        transform = wp.transform(*body_q[body_id]) * self.ee_local_transform
         return (
             np.asarray(wp.transform_get_translation(transform), dtype=np.float32),
             np.asarray(wp.transform_get_rotation(transform), dtype=np.float32),
@@ -971,7 +996,7 @@ class BaseSimulation:
                 self.dofs_per_world,
                 self.num_bodies_per_world,
                 self.ee_index,
-                self.ee_offset,
+                self.ee_local_transform,
             ],
             outputs=[self._observation_state_buffer],
             device=self.device,

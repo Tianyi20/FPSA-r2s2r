@@ -1,0 +1,113 @@
+simulation: Sim_Assembly
+sim_init:
+  world_count: 4
+  fps: 120
+  sim_substeps: 20
+  offset: [0.0, 0.0, 0.0]
+  randomize_initial_ee_pose: true
+  initial_ee_x_jit: 0.04
+  initial_ee_y_jit: 0.05
+  initial_ee_z_jit: 0.05
+  initial_ee_eul_jit: 0.12
+  newton_light_exposure: 1.0
+  verbose: true
+  viewer_world_limit: 16
+demo:
+  seed: 44
+  max_steps: 2100
+cuda_collect:
+  output_root: /mnt/storage/FPSA_data/task_assembly/
+  num_episodes: 3000
+  batch_size: 128
+  base_seed: 43
+  fps: 10
+  max_steps: 2100
+  record_every_n_frames: 12
+make_scene:
+  env_mesh_path: data/background/repaired_table/tabletop.obj
+  assembly_parent_path: data/objects/assembly/tool/tool.obj
+  assembly_parent_collision_path: null
+  assembly_child_path: data/objects/assembly/child/assembly_child.obj
+  assembly_child_collision_path: null
+  initial_grasp_path: data/objects/assembly/tool/tool_grasp.yaml
+  # FPSA selects the visual mesh and matching grasp annotation atomically.
+  # Newton builds hard SDFs from those original meshes; *_coacd.obj is unused.
+  if_FPSA_tool: true
+  fpsa_tool_aug_root: data/objects/assembly/tool/fpsa_aug_outputs
+  fpsa_tool_include_base: true
+  fpsa_asset_pool_size: 128
+  parentobj_pose_base: [0.45, -0.1, 0.015]
+  parentobj_euler_base: [0.0, 0.0, -1.5707963267948966]
+  childobj_pose_base: [0.7, -0.1, 0.015]
+  childobj_euler_base: [0.0, 0.0, -1.5707963267948966]
+  assembly_axis_local: [0.0, 0.0, 1.0]
+  child_to_parent_target_pos: [0.0, 0.0, 0.0]
+  child_to_parent_target_euler: [0.0, 0.0, 0.0]
+  # The inserted cross-section is square: 0/90/180/270 degrees are equivalent.
+  assembly_rotational_symmetry_order: 4
+  safe_assembly_approach: 0.12
+  parent_mass: 0.85
+  child_mass: 0.2
+  parent_lateral_friction: 3.0
+  child_lateral_friction: 0.8
+  child_rgba: [0.90, 0.03, 0.03, 1.0]
+  sdf_max_resolution: 128
+  sdf_narrow_band_range: [-0.01, 0.01]
+  sdf_margin: 0.01
+  sdf_texture_format: uint16
+  sdf_cache_dir: ~/.cache/fpsa_newton/sdf
+  object_contact_voxel_resolution: [3, 3, 2]
+  child_contact_voxel_resolution: [3, 3, 3]
+  rigid_contact_max_per_world: 128
+  randomize_lighting: true
+  randomize_outlscene: true
+  outlscene_xyz_jit: 0.015
+  outlscene_eul_jit: 0.001
+  randomize_plane_height: true
+  plane_height_jit: 0.003
+  randomize_parent_objpose: true
+  parentobj_x_jit: 0.1
+  parentobj_y_jit: 0.15
+  parentobj_z_jit: 0.0
+  parentobj_z_eul_jit: 1.0471975511965976
+  randomize_child_objpose: true
+  childobj_x_jit: 0.1
+  childobj_y_jit: 0.15
+  childobj_z_jit: 0.0
+  childobj_z_eul_jit: 0.17453292519943295
+  randomize_campose: true
+  cam_xyz_jit: 0.01
+  cam_eul_jit: 0.005
+  randomize_fisheye_cam: true
+  fisheye_eyz_jit: 0.005
+  fisheye_eul_jit: 0.002
+  randomize_camera_intrinsic: true
+  randomize_image_noise: true
+  randomize_object_color: true
+  object_color_mode: bounded
+  object_color_strength: 0.5
+  randomize_robot_texture: true
+  robot_texture_patterns: [checkers, gradient, noise, plain]
+  randomize_skybox: false
+  skybox_texture_patterns: [checkers, gradient, noise, plain]
+  randomize_distractors: true
+  distractor_root: /mnt/storage/GoogleScannedObjects
+  distractor_asset_pool_size: 32
+  distractor_num_range: [0, 5]
+  distractor_target_size_range: [0.1, 0.5]
+  distractor_workspace: [[-0.2, 0.8], [-0.72, 0.42]]
+  distractor_clearance: 0.06
+  distractor_path_clearance: 0.06
+  hold_nominal_gripper_width_after_attach: true
+  gripper_finger_hold_width: 0.0
+  randomize_object_in_hand_pose: true
+  object_in_hand_x_jit: 0.02
+  object_in_hand_y_jit: 0.02
+  object_in_hand_z_jit: 0.02
+  object_in_hand_roll_jit: 0.0174533
+  object_in_hand_pitch_jit: 0.0174533
+  object_in_hand_yaw_jit: 0.0349066
+collect_observation:
+  use_agent_cam: true
+  use_eye_in_hand: true
+  direct: false

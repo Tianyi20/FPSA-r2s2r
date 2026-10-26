@@ -1,32 +1,61 @@
-# Newton/Kamino migration (minimal pickup slice)
+# Newton/MuJoCo migration
 
-This folder is the first Newton replacement for `sim_world`.  The implemented
-slice intentionally contains only the shared simulation layer, visual domain
-randomization, and `Sim_PickUp`; the assembly, gear, wrench, and other task
-simulators remain on PyBullet for now.
+This folder contains the Newton replacements for the shared simulation layer,
+visual domain randomization, `Sim_PickUp`, and `Sim_Assembly`. Gear, wrench,
+and the other task simulators remain on PyBullet for now.
 
 ## Control architecture
 
-`Sim_PickUp.py` follows `example_ik_cube_stacking_kamino.py`:
+`Sim_PickUp.py` follows `example_ik_cube_stacking.py`:
 
 1. `set_pickup_target_pose_kernel` interpolates the state-machine pose and
    gripper targets on the Warp device.
 2. Newton's analytic `IKSolver` maps the pose target to the seven Panda arm
    joint targets.
 3. The two finger targets are copied into the same `Control.joint_target_q`.
-4. Explicit inverse-dynamics gravity compensation feeds the arm joint force.
-5. `CollisionPipeline` and `SolverKamino` advance the configured number of
+4. `CollisionPipeline` and `SolverMuJoCo` advance the configured number of
    physics substeps per control frame.
-6. `advance_pickup_task_kernel` advances only after both the state duration and
+5. `advance_pickup_task_kernel` advances only after both the state duration and
    the 1 mm / 0.5 degree convergence thresholds are satisfied.
 
 The six reproduced states are `home`, `move_pregrasp`, `open_gripper`,
 `move_grasp`, `close_gripper`, and `lift_object`.
 
+`Sim_Assembly.py` adds the original nine-stage assembly schedule: `home`,
+`move_pregrasp`, `open_gripper`, `move_grasp`, `close_gripper`, `lift_parent`,
+`move_preassembly`, `assemble`, and `hold_assembled`. Both the parent and child
+use hard sparse mesh SDFs. `AssemblySim` and `PickUpSim` each inherit
+`BaseSimulation` directly; assembly owns its scene builder and does not import
+or invoke pickup task code. The parent remains dynamic and is connected to the
+gripper only through contact; there is no fixed or kinematic grasp path.
+
+The square insertion target is treated as having four equivalent rotations
+about its assembly axis; the controller locks the equivalent target requiring
+the least post-grasp rotation. The three-second `assemble` state first removes
+the residual pose error using the original expert interpolation. State names,
+targets, and total durations remain identical to the PyBullet task. During
+close and all post-grasp states, each finger retains the configured 0.01 m
+target.
+
+## Physical grasp tuning
+
+The shared Panda is built only by `BaseSimulation`, so pickup and assembly use
+the same robot model. Its finger settings remain at the pre-grasp-tuning values:
+1,500 N/m drive stiffness, 600 N s/m damping, 3,000 N effort limit, 0.15 kg
+armature, and lateral friction coefficient 20. No collision geometry is
+resized, and the object keeps its authored mass and material properties.
+
+The simulation uses only the model's physical contact parameters. It does not
+inject gravity-compensation forces, a synthetic Panda TCP offset, or custom
+torsional/rolling contact torques.
+
 ## Run
 
 ```bash
 conda run -n newton python demo_newton.py
+
+conda run -n newton python demo_newton.py \
+  sim_newton_world/Config_Assembly.yaml
 ```
 
 For a non-visual smoke test:
@@ -42,12 +71,16 @@ Collect 64 episodes in CUDA batches of 16 worlds (one process):
 conda run -n newton python CUDA_collectdata_newton.py \
   sim_newton_world/Config_PickUp.yaml \
   --num-episodes 64 --batch-size 16
+
+conda run -n newton python CUDA_collectdata_newton.py \
+  sim_newton_world/Config_Assembly.yaml \
+  --num-episodes 64 --batch-size 16
 ```
 
 This migration is CUDA-only and defaults explicitly to `cuda:0`; it raises a
 clear error instead of falling back to CPU.  Physics and analytic IK use CUDA
 graph replay.  Episode collection intentionally uses one process so Newton,
-Warp, Kamino, and `SensorCamera` share one CUDA context.  `--batch-size` is the
+Warp, MuJoCo, and `SensorCamera` share one CUDA context.  `--batch-size` is the
 number of simultaneous Newton worlds; if the total is larger, the collector
 runs consecutive CUDA batches. Physics and IK are launched as batches; camera
 views also use a batched launch when their physical light configuration is
@@ -100,6 +133,10 @@ are visual-only; an oriented bounding box at the same scale is the only
 collision geometry. A bounded mesh pool is shared across worlds so a 1k-world
 scene does not upload hundreds of one-off textures. Placement and asset choice
 still use each world's independent randomization seed.
+For assembly scenes, placement additionally protects the child object's OBB
+and the full parent-footprint corridor from the grasp location to the assembly
+target. `DistractorDR.last_placement_stats` records rejection reasons for
+placement diagnostics.
 
 Panda visual links receive actual procedural image textures (checkers,
 gradient, noise, or plain), not solid-color stand-ins.  The original MJCF

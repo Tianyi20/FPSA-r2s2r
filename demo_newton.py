@@ -1,4 +1,4 @@
-"""Run the Newton/Kamino ``Sim_PickUp`` reproduction.
+"""Run a configured Newton/MuJoCo task reproduction.
 
 Examples:
     conda run -n newton python demo_newton.py
@@ -17,8 +17,8 @@ os.environ.setdefault("WARP_CACHE_PATH", str(_cache_root / "fpsa_warp_cache"))
 
 import warp as wp
 
-from sim_newton_world.Sim_PickUp import PickUpSim
 from sim_newton_world.src.config import load_config
+from sim_newton_world.src.task_registry import get_simulation_class
 from sim_newton_world.src.viewer import LimitedWorldViewerGL
 
 
@@ -39,6 +39,8 @@ def main():
 
     wp.config.log_level = wp.LOG_WARNING
     config = load_config(args.config)
+    simulation_name = config.get("simulation", "Sim_PickUp")
+    simulation_class = get_simulation_class(simulation_name)
     demo_cfg = dict(config.get("demo", {}))
     seed = int(args.seed if args.seed is not None else demo_cfg.get("seed", 97))
     max_steps = int(args.max_steps if args.max_steps is not None else demo_cfg.get("max_steps", 1200))
@@ -55,10 +57,10 @@ def main():
         vsync=True,
         visible_world_limit=sim_cfg.get("viewer_world_limit", 16),
     )
-    sim = PickUpSim(viewer=viewer, seed=seed, **sim_cfg)
+    sim = simulation_class(viewer=viewer, seed=seed, **sim_cfg)
     try:
         sim.make_scene(**scene_cfg)
-        print(f"simulation=Sim_PickUp solver=Kamino device={sim.model.device} seed={seed}")
+        print(f"simulation={simulation_name} solver=MuJoCo device={sim.model.device} seed={seed}")
         while not sim.done and sim.episode_steps < max_steps:
             if viewer is not None and not viewer.is_running():
                 break

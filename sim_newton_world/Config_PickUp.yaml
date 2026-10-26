@@ -49,6 +49,7 @@ make_scene:
   # Contact reduction only: the collision surface remains the precomputed SDF.
   # A bounded manifold avoids dozens of redundant constraints on one rigid body.
   object_contact_voxel_resolution: [3, 3, 2]
+  rigid_contact_max_per_world: 256
   randomize_lighting: true
   # Reconstructed background calibration error, followed by an independent
   # invisible collision-plane height perturbation relative to that mesh.
@@ -73,7 +74,7 @@ make_scene:
   robot_texture_per_link: true
   robot_texture_specular_range: [0.02, 0.25]
   robot_original_texture_prob: 0.10
-  randomize_skybox: true
+  randomize_skybox: false
   skybox_texture_patterns: [checkers, gradient, noise, plain]
   skybox_texture_size: 256
   randomize_object_color: true
