@@ -283,9 +283,9 @@ class BaseSimulation:
         builder.joint_target_q[:9] = list(joint_positions)
         builder.joint_target_mode[:9] = [newton.JointTargetMode.POSITION] * 9
         # Gripper drive parameters match example_ik_cube_stacking.py.
-        builder.joint_target_ke[:9] = [4500, 4500, 3500, 3500, 2000, 2000, 2000, 100, 100]
-        builder.joint_target_kd[:9] = [450, 450, 350, 350, 200, 200, 200, 10, 10]
-        builder.joint_effort_limit[:9] = [87, 87, 87, 87, 12, 12, 12, 100, 100]
+        builder.joint_target_ke[:9] = [4500, 4500, 3500, 3500, 2000, 2000, 2000, 2000, 2000]
+        builder.joint_target_kd[:9] = [450, 450, 350, 350, 200, 200, 200, 400, 400]
+        builder.joint_effort_limit[:9] = [87, 87, 87, 87, 12, 12, 12, 1500, 1500]
         builder.joint_armature[:9] = [0.3] * 4 + [0.11] * 3 + [0.15] * 2
 
         # Use MuJoCo's native gravity compensation. This mirrors
