@@ -1,6 +1,6 @@
 simulation: Sim_Assembly
 sim_init:
-  world_count: 128
+  world_count: 16
   fps: 120
   sim_substeps: 10
   offset: [0.0, 0.0, 0.0]
@@ -9,6 +9,13 @@ sim_init:
   initial_ee_y_jit: 0.05
   initial_ee_z_jit: 0.05
   initial_ee_eul_jit: 0.12
+  # Dataset-frame trajectory quality gates shared by every Newton task.
+  trajectory_quality_max_position_step: 0.05
+  trajectory_quality_max_rotation_step_deg: 10.0
+  trajectory_quality_max_following_position_error: 0.05
+  trajectory_quality_max_following_rotation_error_deg: 10.0
+  trajectory_quality_quaternion_norm_tolerance: 0.05
+  trajectory_quality_min_target_pixels: 20
   newton_light_exposure: 1.0
   verbose: true
   viewer_world_limit: 16
@@ -18,7 +25,7 @@ demo:
 cuda_collect:
   output_root: /mnt/storage/FPSA_data/task_assembly/
   num_episodes: 3000
-  batch_size: 128
+  batch_size: 300
   base_seed: 43
   fps: 10
   max_steps: 2100
@@ -38,7 +45,7 @@ make_scene:
   fpsa_asset_pool_size: 128
   parentobj_pose_base: [0.45, -0.1, 0.015]
   parentobj_euler_base: [0.0, 0.0, -1.5707963267948966]
-  childobj_pose_base: [0.65, -0.1, 0.015]
+  childobj_pose_base: [0.7, -0.1, 0.015]
   childobj_euler_base: [0.0, 0.0, -1.5707963267948966]
   assembly_axis_local: [0.0, 0.0, 1.0]
   child_to_parent_target_pos: [0.0, 0.0, 0.0]
@@ -46,6 +53,16 @@ make_scene:
   # The inserted cross-section is square: 0/90/180/270 degrees are equivalent.
   assembly_rotational_symmetry_order: 4
   safe_assembly_approach: 0.12
+  # Data-collection-only post-grasp augmentation. Disable the fixed attachment
+  # when evaluating a real physical grasp.
+  fix_parent_to_gripper: true
+  randomize_object_in_hand_pose: true
+  object_in_hand_x_jit: 0.02
+  object_in_hand_y_jit: 0.02
+  object_in_hand_z_jit: 0.02
+  object_in_hand_roll_jit: 0.0174533
+  object_in_hand_pitch_jit: 0.0174533
+  object_in_hand_yaw_jit: 0.0349066
   child_rgba: [0.90, 0.03, 0.03, 1.0]
   sdf_max_resolution: 128
   sdf_narrow_band_range: [-0.01, 0.01]
@@ -62,12 +79,12 @@ make_scene:
   randomize_plane_height: true
   plane_height_jit: 0.003
   randomize_parent_objpose: true
-  parentobj_x_jit: 0.1
+  parentobj_x_jit: 0.07
   parentobj_y_jit: 0.15
   parentobj_z_jit: 0.0
   parentobj_z_eul_jit: 1.0471975511965976
   randomize_child_objpose: true
-  childobj_x_jit: 0.1
+  childobj_x_jit: 0.07
   childobj_y_jit: 0.15
   childobj_z_jit: 0.0
   childobj_z_eul_jit: 0.17453292519943295
@@ -84,7 +101,7 @@ make_scene:
   object_color_strength: 0.5
   randomize_robot_texture: true
   robot_texture_patterns: [checkers, gradient, noise, plain]
-  randomize_skybox: false
+  randomize_skybox: true
   skybox_texture_patterns: [checkers, gradient, noise, plain]
   randomize_distractors: true
   distractor_root: /mnt/storage/GoogleScannedObjects

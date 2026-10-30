@@ -6,6 +6,7 @@ oriented bounding box, so no convex decomposition is needed.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -146,13 +147,14 @@ class DistractorDR:
         clearance=0.12,
         protected_obbs=(),
         protected_path_xy=(),
+        protected_paths_xy=(),
         path_clearance=0.04,
         robot_base_xy=(0.0, 0.0),
         robot_base_exclusion=0.18,
         ground_z=0.0,
         collision=True,
         spawn_clearance=0.005,
-        max_attempts_per_distractor=100,
+        max_attempts_per_distractor=300,
         **_compat,
     ):
         """Add textured GSO visuals plus box-only static collision shapes."""
@@ -186,7 +188,28 @@ class DistractorDR:
         target_xy = np.asarray(target_xy, dtype=np.float32)
         target_half_extents = np.asarray(target_half_extents, dtype=np.float32)
         robot_base_xy = np.asarray(robot_base_xy, dtype=np.float32)
-        protected_path_xy = tuple(np.asarray(point, dtype=np.float32)[:2] for point in protected_path_xy)
+        protected_path_xy = tuple(
+            np.asarray(point, dtype=np.float32)[:2]
+            for point in protected_path_xy
+        )
+        raw_paths = list(protected_paths_xy)
+        if protected_path_xy:
+            raw_paths.append(protected_path_xy)
+        protected_paths = []
+        for path in raw_paths:
+            if isinstance(path, Mapping):
+                points = path.get("points", ())
+                local_clearance = float(path.get("clearance", path_clearance))
+            else:
+                points = path
+                local_clearance = float(path_clearance)
+            points = tuple(
+                np.asarray(point, dtype=np.float32)[:2] for point in points
+            )
+            if points:
+                protected_paths.append(
+                    {"points": points, "clearance": local_clearance}
+                )
         protected_obbs = tuple(
             {
                 "xy": np.asarray(obb["xy"], dtype=np.float32)[:2],
@@ -263,17 +286,29 @@ class DistractorDR:
                 ):
                     reject_counts["other_distractor"] += 1
                     continue
-                if protected_path_xy:
-                    path_segments = zip(protected_path_xy[:-1], protected_path_xy[1:])
-                    if len(protected_path_xy) == 1:
-                        path_segments = ((protected_path_xy[0], protected_path_xy[0]),)
+                path_is_blocked = False
+                for path in protected_paths:
+                    points = path["points"]
+                    path_segments = zip(points[:-1], points[1:])
+                    if len(points) == 1:
+                        path_segments = ((points[0], points[0]),)
+                    # Match sim_world's coarse path check: the object radius,
+                    # path margin, and general collision clearance all count.
+                    required_distance = (
+                        radius_xy
+                        + path["clearance"]
+                        + max(0.0, float(clearance))
+                    )
                     if any(
                         self._point_segment_distance_xy(xy, start, end)
-                        < radius_xy + float(path_clearance)
+                        < required_distance
                         for start, end in path_segments
                     ):
-                        reject_counts["protected_path"] += 1
-                        continue
+                        path_is_blocked = True
+                        break
+                if path_is_blocked:
+                    reject_counts["protected_path"] += 1
+                    continue
                 accepted = (
                     obj_path,
                     bbox_center,
@@ -351,7 +386,10 @@ class DistractorDR:
             "accepted": len(self.distractor_metadata),
             "rejected": reject_counts,
             "protected_obbs": len(protected_obbs),
-            "protected_path_points": len(protected_path_xy),
+            "protected_paths": len(protected_paths),
+            "protected_path_points": sum(
+                len(path["points"]) for path in protected_paths
+            ),
             "path_clearance": float(path_clearance),
         }
         return list(self.distractor_metadata)

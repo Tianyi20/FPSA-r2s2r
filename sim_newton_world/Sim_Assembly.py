@@ -2,7 +2,8 @@
 
 The parent tool and child fixture collide through Newton sparse mesh SDFs.  The
 scripted expert keeps the original nine states and their original durations.
-The parent remains fully dynamic and is held only by physical contact.
+For data collection, the parent can be randomized in-hand and rigidly tracked
+from the gripper after the nominal physical grasp completes.
 """
 
 from __future__ import annotations
@@ -46,21 +47,111 @@ class AssemblyTask(enum.IntEnum):
 
 
 TASK_NAMES = tuple(task.name.lower() for task in AssemblyTask)
-TASK_DURATIONS = (0.01, 4.0, 0.25, 2.0, 0.75, 2.0, 4.0, 3.0, 0.5)
+TASK_DURATIONS = (0.00, 4.0, 0.25, 2.0, 0.75, 2.0, 4.0, 3.0, 0.5)
 
-ASSEMBLY_JOINT_POSITIONS = [
-    -0.0768761337796847,
-    0.1692503838434554,
-    -0.5782208367480097,
-    -1.4272947420449444,
-    0.055714113760170644,
-    1.5859262946844102,
-    0.0,
+ASSEMBLY_JOINT_POSITIONS = (
+    -0.09762531509002051,
+    -0.11921289903971187,
+    -0.0004173343487966217,
+    -2.1853378428408976,
+    -0.0002942036915626864,
+    2.064449508160775,
+    0.687251996585265,
     PANDA_OPEN_POSITION,
     PANDA_OPEN_POSITION,
-]
+)
 
 ASSEMBLY_BACKGROUND_ALBEDO = (1.0, 1.0, 1.0)
+
+
+@wp.kernel(enable_backward=False)
+def enforce_parent_attachment_kernel(
+    attachment_enabled: wp.array[wp.int32],
+    ee_to_parent: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    joint_q: wp.array[wp.float32],
+    joint_qd: wp.array[wp.float32],
+    parent_joint_q_starts: wp.array[wp.int32],
+    parent_joint_qd_starts: wp.array[wp.int32],
+    parent_body_index: int,
+    ee_index: int,
+    ee_local_transform: wp.transform,
+    num_bodies_per_world: int,
+):
+    """Keep an attached parent at its sampled pose in the EE frame."""
+    tid = wp.tid()
+    if attachment_enabled[tid] == 0:
+        return
+
+    body_start = tid * num_bodies_per_world
+    ee_body_id = body_start + ee_index
+    parent_body_id = body_start + parent_body_index
+    ee_tf = body_q[ee_body_id] * ee_local_transform
+    parent_tf = ee_tf * ee_to_parent[tid]
+    parent_pos = wp.transform_get_translation(parent_tf)
+    parent_rot = wp.transform_get_rotation(parent_tf)
+    body_q[parent_body_id] = parent_tf
+    body_qd[parent_body_id] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    q_start = parent_joint_q_starts[tid]
+    joint_q[q_start + 0] = parent_pos[0]
+    joint_q[q_start + 1] = parent_pos[1]
+    joint_q[q_start + 2] = parent_pos[2]
+    joint_q[q_start + 3] = parent_rot[0]
+    joint_q[q_start + 4] = parent_rot[1]
+    joint_q[q_start + 5] = parent_rot[2]
+    joint_q[q_start + 6] = parent_rot[3]
+    qd_start = parent_joint_qd_starts[tid]
+    for i in range(6):
+        joint_qd[qd_start + i] = 0.0
+
+
+@wp.kernel(enable_backward=False)
+def filter_attached_parent_gripper_contacts_kernel(
+    rigid_contact_count: wp.array[wp.int32],
+    rigid_contact_shape0: wp.array[wp.int32],
+    rigid_contact_shape1: wp.array[wp.int32],
+    shape_body: wp.array[wp.int32],
+    gripper_body_mask: wp.array[wp.int32],
+    attachment_enabled: wp.array[wp.int32],
+    parent_body_index: int,
+    num_bodies_per_world: int,
+):
+    """Suppress only parent/gripper contacts after rigid attachment."""
+    contact_id = wp.tid()
+    if contact_id >= rigid_contact_count[0]:
+        return
+
+    shape0 = rigid_contact_shape0[contact_id]
+    shape1 = rigid_contact_shape1[contact_id]
+    if shape0 < 0 or shape1 < 0:
+        return
+    body0 = shape_body[shape0]
+    body1 = shape_body[shape1]
+    if body0 < 0 or body1 < 0:
+        return
+
+    local0 = body0 % num_bodies_per_world
+    local1 = body1 % num_bodies_per_world
+    world_id = -1
+    gripper_body = -1
+    if local0 == parent_body_index:
+        world_id = body0 / num_bodies_per_world
+        gripper_body = local1
+    elif local1 == parent_body_index:
+        world_id = body1 / num_bodies_per_world
+        gripper_body = local0
+
+    if (
+        world_id >= 0
+        and attachment_enabled[world_id] != 0
+        and gripper_body_mask[gripper_body] != 0
+    ):
+        # Newton/MuJoCo ignores negative shape ids. Collision detection rewrites
+        # the contact buffers on the next substep.
+        rigid_contact_shape0[contact_id] = -shape0 - 2
+        rigid_contact_shape1[contact_id] = -shape1 - 2
 
 
 @wp.kernel(enable_backward=False)
@@ -88,6 +179,8 @@ def set_assembly_target_pose_kernel(
     ee_index: int,
     ee_local_transform: wp.transform,
     num_bodies_per_world: int,
+    attachment_enabled: wp.array[wp.int32],
+    attached_gripper_width: wp.array[wp.float32],
     ee_pos_target: wp.array[wp.vec3],
     ee_pos_target_interpolated: wp.array[wp.vec3],
     ee_rot_target: wp.array[wp.vec4],
@@ -208,10 +301,8 @@ def set_assembly_target_pose_kernel(
             parent_prev_pos * (1.0 - t) + final_parent_pos * t,
             wp.quat_slerp(parent_prev_rot, final_parent_rot, t),
         )
-        # Match the PyBullet expert's closed-loop composition: re-measure the
-        # physical parent->EE transform every frame so ordinary grasp slip is
-        # corrected by the next IK target.  No fixed constraint, teleport, or
-        # randomized object-in-hand transform is involved.
+        # Re-measure parent->EE every frame. Before attachment this compensates
+        # ordinary physical slip; afterwards the enforced transform is exact.
         live_parent_to_ee = wp.transform_inverse(parent_tf) * ee_current
         final_ee = final_parent * live_parent_to_ee
         desired_ee = desired_parent * live_parent_to_ee
@@ -231,6 +322,8 @@ def set_assembly_target_pose_kernel(
     ee_rot_target[tid] = target_rot[:4]
     ee_pos_target_interpolated[tid] = interpolated_pos
     ee_rot_target_interpolated[tid] = interpolated_rot[:4]
+    if attachment_enabled[tid] != 0:
+        opening = attached_gripper_width[tid]
     gripper_target[tid, 0] = opening
     gripper_target[tid, 1] = opening
 
@@ -239,20 +332,74 @@ def set_assembly_target_pose_kernel(
 def advance_assembly_task_kernel(
     task_time_soft_limits: wp.array[wp.float32],
     body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    joint_q: wp.array[wp.float32],
+    joint_qd: wp.array[wp.float32],
+    parent_joint_q_starts: wp.array[wp.int32],
+    parent_joint_qd_starts: wp.array[wp.int32],
+    coords_per_world: int,
     num_bodies_per_world: int,
+    fix_parent_to_gripper: int,
+    parent_body_index: int,
+    ee_index: int,
+    ee_local_transform: wp.transform,
+    object_in_hand_delta_positions: wp.array[wp.vec3],
+    object_in_hand_delta_rotations: wp.array[wp.vec4],
     task_idx: wp.array[wp.int32],
     task_time_elapsed: wp.array[wp.float32],
     task_init_body_q: wp.array[wp.transform],
     task_done: wp.array[wp.int32],
+    attachment_enabled: wp.array[wp.int32],
+    ee_to_parent: wp.array[wp.transform],
+    attached_gripper_width: wp.array[wp.float32],
 ):
     """Advance on elapsed time exactly like the source AssemblySim."""
     tid = wp.tid()
     idx = task_idx[tid]
     if task_time_elapsed[tid] >= task_time_soft_limits[idx]:
         if idx < wp.len(task_time_soft_limits) - 1:
+            body_start = tid * num_bodies_per_world
+            if idx == AssemblyTask.CLOSE_GRIPPER.value and fix_parent_to_gripper != 0:
+                ee_body_id = body_start + ee_index
+                parent_body_id = body_start + parent_body_index
+                ee_tf = body_q[ee_body_id] * ee_local_transform
+                nominal_rel = wp.transform_inverse(ee_tf) * body_q[parent_body_id]
+                nominal_pos = wp.transform_get_translation(nominal_rel)
+                nominal_rot = wp.transform_get_rotation(nominal_rel)
+                delta_rot_vec = object_in_hand_delta_rotations[tid]
+                delta_rot = wp.quaternion(delta_rot_vec[:3], delta_rot_vec[3])
+                randomized_rel = wp.transform(
+                    nominal_pos + object_in_hand_delta_positions[tid],
+                    nominal_rot * delta_rot,
+                )
+                joint_start = tid * coords_per_world
+                attached_gripper_width[tid] = 0.5 * (
+                    joint_q[joint_start + PANDA_ARM_DOF_COUNT]
+                    + joint_q[joint_start + PANDA_ARM_DOF_COUNT + 1]
+                )
+                ee_to_parent[tid] = randomized_rel
+                attachment_enabled[tid] = 1
+                parent_tf = ee_tf * randomized_rel
+                parent_pos = wp.transform_get_translation(parent_tf)
+                parent_rot = wp.transform_get_rotation(parent_tf)
+                body_q[parent_body_id] = parent_tf
+                body_qd[parent_body_id] = wp.spatial_vector(
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+                )
+                q_start = parent_joint_q_starts[tid]
+                joint_q[q_start + 0] = parent_pos[0]
+                joint_q[q_start + 1] = parent_pos[1]
+                joint_q[q_start + 2] = parent_pos[2]
+                joint_q[q_start + 3] = parent_rot[0]
+                joint_q[q_start + 4] = parent_rot[1]
+                joint_q[q_start + 5] = parent_rot[2]
+                joint_q[q_start + 6] = parent_rot[3]
+                qd_start = parent_joint_qd_starts[tid]
+                for i in range(6):
+                    joint_qd[qd_start + i] = 0.0
+
             task_idx[tid] = idx + 1
             task_time_elapsed[tid] = 0.0
-            body_start = tid * num_bodies_per_world
             for i in range(num_bodies_per_world):
                 body_id = body_start + i
                 task_init_body_q[body_id] = body_q[body_id]
@@ -263,8 +410,14 @@ def advance_assembly_task_kernel(
 class AssemblySim(BaseSimulation):
     """Batched CUDA assembly task using MuJoCo and hard mesh-SDF contacts."""
 
-    def __init__(self, viewer=None, **kwargs):
-        super().__init__(viewer=viewer, **kwargs)
+    def __init__(self, viewer=None, joint_positions=None, **kwargs):
+        if joint_positions is None:
+            joint_positions = ASSEMBLY_JOINT_POSITIONS
+        super().__init__(
+            viewer=viewer,
+            joint_positions=joint_positions,
+            **kwargs,
+        )
         for seeds in self.world_randomization_seeds:
             seeds.update(
                 object_pose=seeds["camera_intrinsic"] + 101,
@@ -273,6 +426,7 @@ class AssemblySim(BaseSimulation):
                 outscene_pose=seeds["camera_intrinsic"] + 401,
                 plane_height=seeds["camera_intrinsic"] + 503,
                 child_pose=seeds["camera_intrinsic"] + 613,
+                object_in_hand=seeds["camera_intrinsic"] + 719,
             )
         self.objposeDRs = [
             PoseDR(seed=seeds["object_pose"])
@@ -298,11 +452,16 @@ class AssemblySim(BaseSimulation):
             PoseDR(seed=seeds["child_pose"])
             for seeds in self.world_randomization_seeds
         ]
+        self.objectInHandPoseDRs = [
+            PoseDR(seed=seeds["object_in_hand"])
+            for seeds in self.world_randomization_seeds
+        ]
         self.objposeDR = self.objposeDRs[0]
         self.fpsaObjectDR = self.fpsaObjectDRs[0]
         self.distractorDR = self.distractorDRs[0]
         self.outsceneDR = self.outsceneDRs[0]
         self.collplaneDR = self.collplaneDRs[0]
+        self.objectInHandPoseDR = self.objectInHandPoseDRs[0]
         self.safe_approach = 0.05
         self.safe_grasp_offset = 0.05
         self.states = list(TASK_NAMES)
@@ -659,7 +818,7 @@ class AssemblySim(BaseSimulation):
 
         # Parse the Panda MJCF and its meshes once. Re-parsing it per world was the
         # dominant 1k-world initialization cost (about one second per world).
-        robot_builder = self.build_franka(ASSEMBLY_JOINT_POSITIONS, robot_base_pos=self.offset)
+        robot_builder = self.build_franka(robot_base_pos=self.offset)
         self._robot_visual_geometry_cache = {}
         self._skybox_mesh_templates = {}
         # Keep the gripper collision distance tight for tabletop grasp contact.
@@ -670,6 +829,9 @@ class AssemblySim(BaseSimulation):
             ):
                 continue
             robot_builder.shape_gap[shape_id] = 0.001
+        initial_robot_path_xy, nominal_home_tcp = (
+            self.get_initial_robot_clearance_path(robot_builder)
+        )
         self.world_robot_texture_cfgs = []
         robot_visual_link_ids = [
             robot_builder.shape_body[shape_id]
@@ -995,17 +1157,46 @@ class AssemblySim(BaseSimulation):
                     object_pos + object_rotation.apply(grasp["t"]),
                     dtype=np.float32,
                 )
-                protected_path_xy = (grasp_world_pos[:2],)
+                task_path_xy = [nominal_home_tcp[:2], grasp_world_pos[:2]]
                 effective_path_clearance = float(distractor_path_clearance)
                 if secondary_world_center is not None:
-                    protected_path_xy = (
-                        target_world_center[:2],
-                        secondary_world_center[:2],
-                    )
+                    task_path_xy.append(secondary_world_center[:2])
                     parent_radius_xy = float(
                         np.linalg.norm(0.5 * np.asarray(target_dims[:2]))
                     )
                     effective_path_clearance += parent_radius_xy
+                initial_pose_xy_margin = (
+                    float(np.hypot(self.initial_ee_x_jit, self.initial_ee_y_jit))
+                    if self.randomize_initial_ee_pose
+                    else 0.0
+                )
+                protected_paths_xy = (
+                    {
+                        "points": initial_robot_path_xy,
+                        "clearance": float(distractor_path_clearance)
+                        + initial_pose_xy_margin,
+                    },
+                    {
+                        "points": tuple(task_path_xy),
+                        "clearance": effective_path_clearance
+                        + initial_pose_xy_margin,
+                    },
+                    {
+                        "points": (self.offset[:2], grasp_world_pos[:2]),
+                        "clearance": float(distractor_path_clearance)
+                        + initial_pose_xy_margin,
+                    },
+                    {
+                        # Approximate the swept arm, not just the TCP/carried
+                        # parent path, while the batched model is being built.
+                        "points": (
+                            self.offset[:2],
+                            task_path_xy[-1],
+                        ),
+                        "clearance": float(distractor_path_clearance)
+                        + initial_pose_xy_margin,
+                    },
+                )
                 distractors = self.distractorDRs[world_id].sample_and_add_distractors(
                     scene,
                     distractor_root=distractor_root,
@@ -1019,12 +1210,12 @@ class AssemblySim(BaseSimulation):
                     target_yaw=target_yaw,
                     clearance=distractor_clearance,
                     protected_obbs=protected_obbs,
-                    protected_path_xy=protected_path_xy,
+                    protected_paths_xy=protected_paths_xy,
                     path_clearance=effective_path_clearance,
                     robot_base_exclusion=distractor_robot_base_exclusion,
                     robot_base_xy=self.offset[:2],
                     ground_z=self.ground_heights[world_id],
-                    collision=True,
+                    collision=False,
                 )
                 if len(distractors) != distractor_count:
                     raise RuntimeError(
@@ -1084,6 +1275,26 @@ class AssemblySim(BaseSimulation):
             ],
             dtype=np.float32,
         )
+        self.secondary_initial_pos = np.asarray(
+            [
+                settled_body_q[
+                    world * self.num_bodies_per_world + self.secondary_body_index,
+                    :3,
+                ]
+                for world in range(self.world_count)
+            ],
+            dtype=np.float32,
+        )
+        self.secondary_initial_quat = np.asarray(
+            [
+                settled_body_q[
+                    world * self.num_bodies_per_world + self.secondary_body_index,
+                    3:7,
+                ]
+                for world in range(self.world_count)
+            ],
+            dtype=np.float32,
+        )
         if self.viewer is not None:
             self.viewer.set_camera(wp.vec3(1.0, -1.0, 0.75), -25.0, 135.0)
 
@@ -1118,6 +1329,14 @@ class AssemblySim(BaseSimulation):
         child_to_parent_target_euler=(0.0, 0.0, 0.0),
         assembly_rotational_symmetry_order=4,
         safe_assembly_approach=0.10,
+        fix_parent_to_gripper=True,
+        randomize_object_in_hand_pose=True,
+        object_in_hand_x_jit=0.002,
+        object_in_hand_y_jit=0.002,
+        object_in_hand_z_jit=0.003,
+        object_in_hand_roll_jit=0.0174533,
+        object_in_hand_pitch_jit=0.0174533,
+        object_in_hand_yaw_jit=0.0349066,
         sdf_max_resolution=128,
         sdf_narrow_band_range=(-0.01, 0.01),
         sdf_margin=0.0,
@@ -1155,6 +1374,24 @@ class AssemblySim(BaseSimulation):
         self.assembly_rotational_symmetry_order = symmetry_order
         self.assembly_symmetry_angle_step = 2.0 * math.pi / symmetry_order
         self.safe_assembly_approach = float(safe_assembly_approach)
+        self.fix_parent_to_gripper = bool(fix_parent_to_gripper)
+        self.randomize_object_in_hand_pose = bool(randomize_object_in_hand_pose)
+        self.object_in_hand_pos_jit = np.asarray(
+            [object_in_hand_x_jit, object_in_hand_y_jit, object_in_hand_z_jit],
+            dtype=np.float32,
+        )
+        self.object_in_hand_eul_jit = np.asarray(
+            [
+                object_in_hand_roll_jit,
+                object_in_hand_pitch_jit,
+                object_in_hand_yaw_jit,
+            ],
+            dtype=np.float32,
+        )
+        if np.any(self.object_in_hand_pos_jit < 0.0):
+            raise ValueError("object-in-hand position jitter ranges must be non-negative")
+        if np.any(self.object_in_hand_eul_jit < 0.0):
+            raise ValueError("object-in-hand Euler jitter ranges must be non-negative")
         self._build_scene(
             env_mesh_path=env_mesh_path,
             manipulated_obj_path=assembly_parent_path,
@@ -1361,6 +1598,64 @@ class AssemblySim(BaseSimulation):
             dtype=wp.int32,
             device=self.device,
         )
+        delta_positions = np.zeros((self.world_count, 3), dtype=np.float32)
+        delta_rotations = np.zeros((self.world_count, 4), dtype=np.float32)
+        delta_rotations[:, 3] = 1.0
+        if self.fix_parent_to_gripper and self.randomize_object_in_hand_pose:
+            for world_id, randomizer in enumerate(self.objectInHandPoseDRs):
+                delta_positions[world_id], delta_rotations[world_id] = (
+                    randomizer.sample_SE3_randomization(
+                        pos=np.zeros(3, dtype=np.float32),
+                        orn=np.asarray([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+                        x_jitter_range=self.object_in_hand_pos_jit[0],
+                        y_jitter_range=self.object_in_hand_pos_jit[1],
+                        z_jitter_range=self.object_in_hand_pos_jit[2],
+                        x_euler_jitter_range=self.object_in_hand_eul_jit[0],
+                        y_euler_jitter_range=self.object_in_hand_eul_jit[1],
+                        z_euler_jitter_range=self.object_in_hand_eul_jit[2],
+                    )
+                )
+        self.object_in_hand_delta_positions = wp.array(
+            delta_positions, dtype=wp.vec3, device=self.device
+        )
+        self.object_in_hand_delta_rotations = wp.array(
+            delta_rotations, dtype=wp.vec4, device=self.device
+        )
+        self.parent_attachment_enabled = wp.zeros(
+            self.world_count, dtype=wp.int32, device=self.device
+        )
+        self.attached_gripper_width = wp.zeros(
+            self.world_count, dtype=wp.float32, device=self.device
+        )
+        self.ee_to_parent_attachments = wp.zeros(
+            self.world_count, dtype=wp.transform, device=self.device
+        )
+        joint_children = self.model.joint_child.numpy()
+        joint_q_starts = self.model.joint_q_start.numpy()
+        joint_qd_starts = self.model.joint_qd_start.numpy()
+        parent_joint_ids = []
+        for world_id in range(self.world_count):
+            parent_body_id = (
+                world_id * self.num_bodies_per_world + self.object_body_index
+            )
+            matches = np.flatnonzero(joint_children == parent_body_id)
+            if matches.size != 1:
+                raise RuntimeError(
+                    "Expected exactly one free joint for each assembly parent"
+                )
+            parent_joint_ids.append(int(matches[0]))
+        self.parent_joint_q_starts = wp.array(
+            joint_q_starts[parent_joint_ids], dtype=wp.int32, device=self.device
+        )
+        self.parent_joint_qd_starts = wp.array(
+            joint_qd_starts[parent_joint_ids], dtype=wp.int32, device=self.device
+        )
+        self.coords_per_world = self.model.joint_coord_count // self.world_count
+        gripper_body_mask = np.zeros(self.num_bodies_per_world, dtype=np.int32)
+        gripper_body_mask[list(self.robot_gripper_body_indices)] = 1
+        self.gripper_body_mask = wp.array(
+            gripper_body_mask, dtype=wp.int32, device=self.device
+        )
         self.child_to_parent_target_tf = matrix_to_transform(
             self._pose_matrix(
                 self.child_to_parent_target_pos,
@@ -1399,6 +1694,8 @@ class AssemblySim(BaseSimulation):
                 self.ee_index,
                 self.ee_local_transform,
                 self.num_bodies_per_world,
+                self.parent_attachment_enabled,
+                self.attached_gripper_width,
             ],
             outputs=[
                 self.ee_pos_target,
@@ -1439,16 +1736,79 @@ class AssemblySim(BaseSimulation):
             inputs=[
                 self.task_time_soft_limits,
                 self.state_0.body_q,
+                self.state_0.body_qd,
+                self.state_0.joint_q,
+                self.state_0.joint_qd,
+                self.parent_joint_q_starts,
+                self.parent_joint_qd_starts,
+                self.coords_per_world,
                 self.num_bodies_per_world,
+                int(self.fix_parent_to_gripper),
+                self.object_body_index,
+                self.ee_index,
+                self.ee_local_transform,
+                self.object_in_hand_delta_positions,
+                self.object_in_hand_delta_rotations,
             ],
             outputs=[
                 self.task_idx,
                 self.task_time_elapsed,
                 self.task_init_body_q,
                 self.task_done,
+                self.parent_attachment_enabled,
+                self.ee_to_parent_attachments,
+                self.attached_gripper_width,
             ],
             device=self.device,
         )
+
+    def simulate(self):
+        """Advance physics while enforcing post-grasp parent attachments."""
+        for _ in range(self.sim_substeps):
+            self.collision_pipeline.collide(self.state_0, self.contacts)
+            wp.launch(
+                filter_attached_parent_gripper_contacts_kernel,
+                dim=self.contacts.rigid_contact_shape0.shape[0],
+                inputs=[
+                    self.contacts.rigid_contact_count,
+                    self.contacts.rigid_contact_shape0,
+                    self.contacts.rigid_contact_shape1,
+                    self.model.shape_body,
+                    self.gripper_body_mask,
+                    self.parent_attachment_enabled,
+                    self.object_body_index,
+                    self.num_bodies_per_world,
+                ],
+                device=self.device,
+            )
+            self.state_0.clear_forces()
+            self.solver.step(
+                self.state_0,
+                self.state_1,
+                self.control,
+                self.contacts,
+                self.sim_dt,
+            )
+            self.state_0, self.state_1 = self.state_1, self.state_0
+            wp.launch(
+                enforce_parent_attachment_kernel,
+                dim=self.world_count,
+                inputs=[
+                    self.parent_attachment_enabled,
+                    self.ee_to_parent_attachments,
+                    self.state_0.body_q,
+                    self.state_0.body_qd,
+                    self.state_0.joint_q,
+                    self.state_0.joint_qd,
+                    self.parent_joint_q_starts,
+                    self.parent_joint_qd_starts,
+                    self.object_body_index,
+                    self.ee_index,
+                    self.ee_local_transform,
+                    self.num_bodies_per_world,
+                ],
+                device=self.device,
+            )
 
     def refresh_status(self):
         task_index = int(self.task_idx.numpy()[0])
@@ -1491,16 +1851,28 @@ class AssemblySim(BaseSimulation):
         parent_axis = parent_rot.apply(self.assembly_axis_local_np)
         target_axis = target_rot.apply(self.assembly_axis_local_np)
         axis_error = float(
-            np.arccos(np.clip(abs(np.dot(parent_axis, target_axis)), -1.0, 1.0))
+            np.arccos(np.clip(np.dot(parent_axis, target_axis), -1.0, 1.0))
         )
         orientation_error = float(
             np.linalg.norm((target_rot.inv() * parent_rot).as_rotvec())
+        )
+        initial_child_pos = np.asarray(
+            self.secondary_initial_pos[int(world_id)], dtype=np.float64
+        )
+        initial_child_rot = Rotation.from_quat(
+            self.secondary_initial_quat[int(world_id)]
+        )
+        child_position_drift = float(np.linalg.norm(child_pos - initial_child_pos))
+        child_rotation_drift = float(
+            np.linalg.norm((initial_child_rot.inv() * child_rot).as_rotvec())
         )
         return {
             "radial_error": radial_error,
             "axial_error": axial_error,
             "axis_error_rad": axis_error,
             "orientation_error_rad": orientation_error,
+            "child_position_drift": child_position_drift,
+            "child_rotation_drift_rad": child_rotation_drift,
             "parent_pos": parent_pos,
             "target_pos": target_pos,
             "assembly_symmetry_index": symmetry_index,
@@ -1520,26 +1892,20 @@ class AssemblySim(BaseSimulation):
             >= AssemblyTask.LIFT_PARENT.value
         )
 
-    def has_parent_child_contact(self, max_contact_distance=0.003, world_id=0):
-        metrics = self.get_assembly_alignment_metrics(world_id)
-        return bool(
-            metrics["radial_error"] <= 0.018
-            and abs(metrics["axial_error"]) <= 0.025 + float(max_contact_distance)
-        )
-
     def is_successes(
         self,
-        radial_tol=0.018,
-        axial_tol=0.025,
-        axis_tol_deg=15.0,
+        radial_tol=0.012,
+        axial_tol=0.015,
+        axis_tol_deg=10.0,
+        orientation_tol_deg=10.0,
+        child_position_drift_tol=0.015,
+        child_rotation_drift_tol_deg=8.0,
         require_grasp=True,
-        require_parent_child_contact=False,
-        require_done=False,
     ):
         body_q = self.state_0.body_q.numpy()
         task_indices = self.task_idx.numpy()
         symmetry_indices = self.assembly_symmetry_indices.numpy()
-        done = self.task_done.numpy().astype(bool)
+        attachment_enabled = self.parent_attachment_enabled.numpy().astype(bool)
         successes = np.zeros(self.world_count, dtype=bool)
         for world_id in range(self.world_count):
             metrics = self._alignment_metrics_from_body_q(
@@ -1550,28 +1916,35 @@ class AssemblySim(BaseSimulation):
                 and abs(metrics["axial_error"]) <= float(axial_tol)
                 and metrics["axis_error_rad"]
                 <= math.radians(float(axis_tol_deg))
+                and metrics["orientation_error_rad"]
+                <= math.radians(float(orientation_tol_deg))
+                and metrics["child_position_drift"]
+                <= float(child_position_drift_tol)
+                and metrics["child_rotation_drift_rad"]
+                <= math.radians(float(child_rotation_drift_tol_deg))
             )
-            grasped = task_indices[world_id] >= AssemblyTask.LIFT_PARENT.value
-            contact_like = (
-                metrics["radial_error"] <= float(radial_tol)
-                and abs(metrics["axial_error"]) <= float(axial_tol) + 0.003
+            grasped = (
+                task_indices[world_id] >= AssemblyTask.LIFT_PARENT.value
+                and (
+                    not self.fix_parent_to_gripper
+                    or attachment_enabled[world_id]
+                )
             )
             successes[world_id] = (
                 aligned
                 and (not require_grasp or grasped)
-                and (not require_parent_child_contact or contact_like)
-                and (not require_done or done[world_id])
             )
         return successes
 
     def is_success(
         self,
-        radial_tol=0.018,
-        axial_tol=0.025,
-        axis_tol_deg=15.0,
+        radial_tol=0.012,
+        axial_tol=0.015,
+        axis_tol_deg=10.0,
+        orientation_tol_deg=10.0,
+        child_position_drift_tol=0.015,
+        child_rotation_drift_tol_deg=8.0,
         require_grasp=True,
-        require_parent_child_contact=False,
-        require_done=False,
         return_info=False,
         debug=False,
         world_id=0,
@@ -1582,15 +1955,22 @@ class AssemblySim(BaseSimulation):
                 radial_tol=radial_tol,
                 axial_tol=axial_tol,
                 axis_tol_deg=axis_tol_deg,
+                orientation_tol_deg=orientation_tol_deg,
+                child_position_drift_tol=child_position_drift_tol,
+                child_rotation_drift_tol_deg=child_rotation_drift_tol_deg,
                 require_grasp=require_grasp,
-                require_parent_child_contact=require_parent_child_contact,
-                require_done=require_done,
             )[world_id]
         )
         info = self.get_assembly_alignment_metrics(world_id)
         info.update(
             success=success,
             axis_error_deg=math.degrees(info["axis_error_rad"]),
+            orientation_error_deg=math.degrees(
+                info["orientation_error_rad"]
+            ),
+            child_rotation_drift_deg=math.degrees(
+                info["child_rotation_drift_rad"]
+            ),
         )
         if debug:
             print("Assembly success:", info)

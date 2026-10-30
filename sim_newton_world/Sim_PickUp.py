@@ -27,7 +27,7 @@ from .VisualDR import DistractorDR, FPSAObjectDR, PoseDR
 from .src.mesh_utils import load_grasp_pose, load_newton_mesh, load_newton_mesh_with_sdf
 
 
-JOINT_POSITIONS = [
+PICKUP_JOINT_POSITIONS = (
     -0.0768761337796847,
     0.1692503838434554,
     -0.5782208367480097,
@@ -37,7 +37,7 @@ JOINT_POSITIONS = [
     0.0,
     PANDA_OPEN_POSITION,
     PANDA_OPEN_POSITION,
-]
+)
 
 # Newton resolves ``color=None`` to its per-shape palette.  ViewerGL multiplies
 # textured meshes by that resolved color, so identical background instances in
@@ -204,8 +204,14 @@ def advance_pickup_task_kernel(
 
 
 class PickUpSim(BaseSimulation):
-    def __init__(self, viewer=None, **kwargs):
-        super().__init__(viewer=viewer, **kwargs)
+    def __init__(self, viewer=None, joint_positions=None, **kwargs):
+        if joint_positions is None:
+            joint_positions = PICKUP_JOINT_POSITIONS
+        super().__init__(
+            viewer=viewer,
+            joint_positions=joint_positions,
+            **kwargs,
+        )
         self.collide_substeps = False
         for seeds in self.world_randomization_seeds:
             seeds.update(
@@ -540,7 +546,7 @@ class PickUpSim(BaseSimulation):
 
         # Parse the Panda MJCF and its meshes once. Re-parsing it per world was the
         # dominant 1k-world initialization cost (about one second per world).
-        robot_builder = self.build_franka(JOINT_POSITIONS, robot_base_pos=self.offset)
+        robot_builder = self.build_franka(robot_base_pos=self.offset)
         self._robot_visual_geometry_cache = {}
         self._skybox_mesh_templates = {}
         # Keep the gripper collision distance tight for tabletop grasp contact.
@@ -551,6 +557,9 @@ class PickUpSim(BaseSimulation):
             ):
                 continue
             robot_builder.shape_gap[shape_id] = 0.001
+        initial_robot_path_xy, nominal_home_tcp = (
+            self.get_initial_robot_clearance_path(robot_builder)
+        )
         self.world_robot_texture_cfgs = []
         robot_visual_link_ids = [
             robot_builder.shape_body[shape_id]
@@ -792,6 +801,30 @@ class PickUpSim(BaseSimulation):
                     object_pos + object_rotation.apply(grasp["t"]),
                     dtype=np.float32,
                 )
+                initial_pose_xy_margin = (
+                    float(np.hypot(self.initial_ee_x_jit, self.initial_ee_y_jit))
+                    if self.randomize_initial_ee_pose
+                    else 0.0
+                )
+                protected_paths_xy = (
+                    {
+                        "points": initial_robot_path_xy,
+                        "clearance": float(distractor_path_clearance)
+                        + initial_pose_xy_margin,
+                    },
+                    {
+                        "points": (nominal_home_tcp[:2], grasp_world_pos[:2]),
+                        "clearance": float(distractor_path_clearance)
+                        + initial_pose_xy_margin,
+                    },
+                    {
+                        # A conservative arm-sweep proxy.  Protecting only the
+                        # TCP path still lets elbow links hit tall boxes.
+                        "points": (self.offset[:2], grasp_world_pos[:2]),
+                        "clearance": float(distractor_path_clearance)
+                        + initial_pose_xy_margin,
+                    },
+                )
                 distractors = self.distractorDRs[world_id].sample_and_add_distractors(
                     scene,
                     distractor_root=distractor_root,
@@ -804,7 +837,7 @@ class PickUpSim(BaseSimulation):
                     target_half_extents=0.5 * np.asarray(target_dims, dtype=np.float32),
                     target_yaw=target_yaw,
                     clearance=distractor_clearance,
-                    protected_path_xy=(grasp_world_pos[:2],),
+                    protected_paths_xy=protected_paths_xy,
                     path_clearance=distractor_path_clearance,
                     robot_base_exclusion=distractor_robot_base_exclusion,
                     robot_base_xy=self.offset[:2],
