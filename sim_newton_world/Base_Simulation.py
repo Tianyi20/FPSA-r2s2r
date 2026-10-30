@@ -88,6 +88,20 @@ def pack_action_kernel(
     output[tid, 7] = gripper_open
 
 
+@wp.kernel(enable_backward=False)
+def count_target_shape_pixels_kernel(
+    shape_indices: wp.array3d[wp.uint32],
+    target_shape_mask: wp.array[wp.int32],
+    pixel_counts: wp.array[wp.int32],
+):
+    view_id, row, column = wp.tid()
+    shape_id = shape_indices[view_id, row, column]
+    if shape_id < wp.uint32(wp.len(target_shape_mask)):
+        index = wp.int32(shape_id)
+        if target_shape_mask[index] != 0:
+            wp.atomic_add(pixel_counts, view_id, 1)
+
+
 class BaseSimulation:
     """Base class following the control/simulate/render split of the MuJoCo example."""
 
@@ -97,6 +111,7 @@ class BaseSimulation:
         self,
         viewer=None,
         *,
+        joint_positions,
         world_count=1,
         fps=60,
         sim_substeps=10,
@@ -115,9 +130,26 @@ class BaseSimulation:
         status_check_interval=None,
         collision_max_triangle_pairs=None,
         viewer_world_limit=16,
+        trajectory_quality_max_position_step=0.05,
+        trajectory_quality_max_rotation_step_deg=10.0,
+        trajectory_quality_max_following_position_error=0.05,
+        trajectory_quality_max_following_rotation_error_deg=10.0,
+        trajectory_quality_quaternion_norm_tolerance=0.05,
+        trajectory_quality_min_target_pixels=1,
         **_legacy,
     ):
         self.viewer = viewer
+        initial_joint_positions = np.asarray(joint_positions, dtype=np.float32)
+        if initial_joint_positions.shape != (
+            PANDA_ARM_DOF_COUNT + PANDA_GRIPPER_DOF_COUNT,
+        ):
+            raise ValueError(
+                "joint_positions must contain seven Panda arm joints and two "
+                "finger joints"
+            )
+        if not np.all(np.isfinite(initial_joint_positions)):
+            raise ValueError("joint_positions must contain only finite values")
+        self.initial_joint_positions = initial_joint_positions.copy()
         self.world_count = int(world_count)
         self.fps = int(fps)
         self.sim_substeps = int(sim_substeps)
@@ -175,6 +207,27 @@ class BaseSimulation:
         if self.collision_max_triangle_pairs < 1:
             raise ValueError("collision_max_triangle_pairs must be positive")
         self.viewer_world_limit = None if viewer_world_limit is None else max(1, int(viewer_world_limit))
+        self.trajectory_quality_thresholds = {
+            "max_position_step": float(trajectory_quality_max_position_step),
+            "max_rotation_step_deg": float(
+                trajectory_quality_max_rotation_step_deg
+            ),
+            "max_following_position_error": float(
+                trajectory_quality_max_following_position_error
+            ),
+            "max_following_rotation_error_deg": float(
+                trajectory_quality_max_following_rotation_error_deg
+            ),
+            "quaternion_norm_tolerance": float(
+                trajectory_quality_quaternion_norm_tolerance
+            ),
+            "min_target_pixels": int(trajectory_quality_min_target_pixels),
+        }
+        for name, value in self.trajectory_quality_thresholds.items():
+            if not np.isfinite(value) or value <= 0.0:
+                raise ValueError(
+                    f"trajectory quality threshold {name} must be finite and positive"
+                )
         self.collide_substeps = True
         self.sim_time = 0.0
         self.episode_steps = 0
@@ -266,7 +319,7 @@ class BaseSimulation:
         self.T_eye_parent_cam = self.T_eye_base_parent_cam.copy()
         self.T_eye_parent_cams = [self.T_eye_base_parent_cam.copy() for _ in range(self.world_count)]
 
-    def build_franka(self, joint_positions, robot_base_pos=(0.0, 0.0, 0.0)):
+    def build_franka(self, robot_base_pos=(0.0, 0.0, 0.0)):
         builder = newton.ModelBuilder()
         newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         builder.add_mjcf(
@@ -279,8 +332,8 @@ class BaseSimulation:
             collider_classes=("collision", ".*collision.*"),
             force_show_colliders=False,
         )
-        builder.joint_q[:9] = list(joint_positions)
-        builder.joint_target_q[:9] = list(joint_positions)
+        builder.joint_q[:9] = self.initial_joint_positions.tolist()
+        builder.joint_target_q[:9] = self.initial_joint_positions.tolist()
         builder.joint_target_mode[:9] = [newton.JointTargetMode.POSITION] * 9
         # Gripper drive parameters match example_ik_cube_stacking.py.
         builder.joint_target_ke[:9] = [4500, 4500, 3500, 3500, 2000, 2000, 2000, 2000, 2000]
@@ -345,10 +398,45 @@ class BaseSimulation:
 
         return builder
 
+    def get_initial_robot_clearance_path(self, robot_builder):
+        """Return the initial arm centerline and TCP before scene construction.
+
+        Distractors are authored before the batched scene is finalized, so the
+        collision pipeline cannot be queried while they are sampled.  Forward
+        kinematics on the already-built single Panda gives us a conservative
+        centerline for rejecting boxes that intersect the robot at reset.  The
+        finalized model is retained and reused by :meth:`finalize`.
+        """
+        model_single = getattr(self, "model_single", None)
+        if model_single is None:
+            model_single = robot_builder.finalize(device=self.device)
+            self.model_single = model_single
+
+        state = model_single.state()
+        newton.eval_fk(model_single, model_single.joint_q, model_single.joint_qd, state)
+        body_q = state.body_q.numpy()
+
+        # MJCF bodies 0..hand form the serial arm chain.  Finger bodies branch
+        # after the hand and are covered by the path clearance around the TCP.
+        chain_end = int(self.robot_tcp_body_index) + 1
+        centerline = tuple(
+            np.asarray(position[:2], dtype=np.float32)
+            for position in body_q[:chain_end]
+        )
+        tcp_tf = (
+            wp.transform(*body_q[self.robot_tcp_body_index])
+            * self.robot_tcp_local_transform
+        )
+        tcp_position = np.asarray(
+            wp.transform_get_translation(tcp_tf), dtype=np.float32
+        )
+        return centerline, tcp_position
+
     def finalize(self, robot_builder, scene_builder):
         """Create MuJoCo, collision, IK, viewer, and Warp camera state."""
         self.robot_body_count = robot_builder.body_count
-        self.model_single = robot_builder.finalize(device=self.device)
+        if getattr(self, "model_single", None) is None:
+            self.model_single = robot_builder.finalize(device=self.device)
         self.model = scene_builder.finalize(device=self.device)
         self.num_bodies_per_world = self.model.body_count // self.world_count
         self.dofs_per_world = self.model.joint_dof_count // self.world_count
@@ -392,6 +480,7 @@ class BaseSimulation:
         self._action_buffer = wp.empty(
             (self.world_count, 8), dtype=wp.float32, device=self.device
         )
+        self.reset_trajectory_quality()
         # Viewer/physics-only runs should not pay for two batched camera buffers
         # (roughly 400 MB at 1k x 224 x 224) or SensorCamera acceleration data.
         # Data collection initializes this lazily on the first image request.
@@ -710,6 +799,26 @@ class BaseSimulation:
             dtype=wp.int32,
             device=self.device,
         )
+        target_body_index = getattr(self, "object_body_index", None)
+        if target_body_index is None:
+            raise RuntimeError(
+                "Tasks using camera collection must define object_body_index "
+                "for target-visibility validation"
+            )
+        target_body_ids = np.arange(self.world_count, dtype=np.int32)
+        target_body_ids *= self.num_bodies_per_world
+        target_body_ids += int(target_body_index)
+        shape_body = self.model.shape_body.numpy()
+        target_shape_mask = np.isin(shape_body, target_body_ids).astype(np.int32)
+        if any(not np.any(shape_body == body_id) for body_id in target_body_ids):
+            raise RuntimeError("Every world must contain a target-object shape")
+        self._target_shape_mask = wp.array(
+            target_shape_mask, dtype=wp.int32, device=self.device
+        )
+        self._target_pixel_counts = wp.zeros(
+            self.world_count, dtype=wp.int32, device=self.device
+        )
+        self._visibility_shape_images = {}
 
     def _compute_agent_world_rays(self, world_id):
         intrinsic = self.agentview_intrinsics[int(world_id)]
@@ -802,6 +911,7 @@ class BaseSimulation:
         color_image,
         *,
         world_ray_fn=None,
+        shape_index_image=None,
     ):
         """Render cameras with the light sampled for their corresponding world.
 
@@ -818,6 +928,7 @@ class BaseSimulation:
                 camera_transforms,
                 camera_rays,
                 color_image=color_image,
+                shape_index_image=shape_index_image,
             )
             return
 
@@ -829,9 +940,51 @@ class BaseSimulation:
                 camera_transforms[world_id : world_id + 1],
                 world_rays,
                 color_image=color_image[world_id : world_id + 1],
+                shape_index_image=(
+                    None
+                    if shape_index_image is None
+                    else shape_index_image[world_id : world_id + 1]
+                ),
                 world_indices=self._sensor_world_indices[world_id : world_id + 1],
                 sync_deformables=world_id == 0,
             )
+
+    def _pending_visibility_shape_image(self, camera_name, width, height):
+        if self._trajectory_visibility_checked[camera_name]:
+            return None
+        key = (int(width), int(height))
+        image = self._visibility_shape_images.get(key)
+        if image is None:
+            image = self.sensor_camera.allocate_image_shape_index(
+                self.world_count, key[0], key[1]
+            )
+            self._visibility_shape_images[key] = image
+        return image
+
+    def _record_initial_target_visibility(self, camera_name, shape_index_image):
+        if self._trajectory_visibility_checked[camera_name]:
+            return
+        self._target_pixel_counts.zero_()
+        wp.launch(
+            count_target_shape_pixels_kernel,
+            dim=shape_index_image.shape,
+            inputs=[
+                shape_index_image,
+                self._target_shape_mask,
+                self._target_pixel_counts,
+            ],
+            device=self.device,
+        )
+        counts = self._target_pixel_counts.numpy().astype(np.int64, copy=True)
+        self._trajectory_initial_target_pixels[camera_name] = counts
+        self._trajectory_visibility_checked[camera_name] = True
+        self._fail_trajectory_quality(
+            f"target_not_visible_{camera_name}",
+            counts
+            < self.trajectory_quality_thresholds["min_target_pixels"],
+        )
+        if all(self._trajectory_visibility_checked.values()):
+            self._visibility_shape_images.clear()
 
     def _apply_lighting_response(self, image, light_cfg):
         """Approximate PyBullet's light color/intensity in linear RGB.
@@ -932,12 +1085,20 @@ class BaseSimulation:
         self._ensure_sensor_camera()
         if refit_bvh:
             self.model.bvh_refit_shapes(self.state_0)
+        shape_index_image = self._pending_visibility_shape_image(
+            "agentview", self.agentview_width, self.agentview_height
+        )
         self._render_with_world_lighting(
             self.agent_camera_transforms,
             self.agent_rays,
             self.agent_color,
             world_ray_fn=self._compute_agent_world_rays,
+            shape_index_image=shape_index_image,
         )
+        if shape_index_image is not None:
+            self._record_initial_target_visibility(
+                "agentview", shape_index_image
+            )
         images = self._unpack_color_batch(self.agent_color)
         return np.stack(
             [
@@ -969,12 +1130,20 @@ class BaseSimulation:
         )
         if refit_bvh:
             self.model.bvh_refit_shapes(self.state_0)
+        shape_index_image = self._pending_visibility_shape_image(
+            "eye_in_hand", self.eye_obs_width, self.eye_obs_height
+        )
         self._render_with_world_lighting(
             self.eye_camera_transforms,
             self.eye_rays,
             self.eye_color,
             world_ray_fn=self._compute_eye_world_rays,
+            shape_index_image=shape_index_image,
         )
+        if shape_index_image is not None:
+            self._record_initial_target_visibility(
+                "eye_in_hand", shape_index_image
+            )
         images = self._unpack_color_batch(self.eye_color)
         return np.stack(
             [
@@ -993,6 +1162,251 @@ class BaseSimulation:
 
     def get_eye_in_hand_image(self, world_id=0):
         return self.get_eye_in_hand_images()[int(world_id)]
+
+    @staticmethod
+    def _quaternion_angle_degrees(lhs, rhs):
+        """Return shortest-path quaternion angles and a per-row validity mask."""
+        lhs = np.asarray(lhs, dtype=np.float64)
+        rhs = np.asarray(rhs, dtype=np.float64)
+        lhs_norm = np.linalg.norm(lhs, axis=-1)
+        rhs_norm = np.linalg.norm(rhs, axis=-1)
+        valid = (
+            np.all(np.isfinite(lhs), axis=-1)
+            & np.all(np.isfinite(rhs), axis=-1)
+            & (lhs_norm > 1.0e-8)
+            & (rhs_norm > 1.0e-8)
+        )
+        angles = np.full(lhs_norm.shape, np.inf, dtype=np.float64)
+        if np.any(valid):
+            dots = np.sum(lhs[valid] * rhs[valid], axis=-1) / (
+                lhs_norm[valid] * rhs_norm[valid]
+            )
+            # q and -q encode the same orientation.
+            dots = np.clip(np.abs(dots), 0.0, 1.0)
+            angles[valid] = np.degrees(2.0 * np.arccos(dots))
+        return angles, valid
+
+    def reset_trajectory_quality(self):
+        """Reset collection-time trajectory validation for every world."""
+        self._trajectory_quality_valid = np.ones(self.world_count, dtype=bool)
+        self._trajectory_quality_reasons = {
+            name: np.zeros(self.world_count, dtype=bool)
+            for name in (
+                "non_finite_observation",
+                "non_finite_action",
+                "invalid_observation_quaternion",
+                "invalid_action_quaternion",
+                "action_position_jump",
+                "action_rotation_jump",
+                "action_following_position_error",
+                "action_following_rotation_error",
+                "target_not_visible_agentview",
+                "target_not_visible_eye_in_hand",
+            )
+        }
+        self._trajectory_quality_maxima = {
+            name: np.zeros(self.world_count, dtype=np.float64)
+            for name in (
+                "position_step",
+                "rotation_step_deg",
+                "following_position_error",
+                "following_rotation_error_deg",
+            )
+        }
+        self._trajectory_previous_action = None
+        self._trajectory_latest_observation = None
+        self._trajectory_observation_pending = False
+        self._trajectory_visibility_checked = {
+            "agentview": False,
+            "eye_in_hand": False,
+        }
+        self._trajectory_initial_target_pixels = {
+            "agentview": np.full(self.world_count, -1, dtype=np.int64),
+            "eye_in_hand": np.full(self.world_count, -1, dtype=np.int64),
+        }
+
+    def _fail_trajectory_quality(self, reason, mask):
+        mask = np.asarray(mask, dtype=bool)
+        if mask.shape != (self.world_count,):
+            raise ValueError(
+                f"trajectory quality mask must have shape ({self.world_count},)"
+            )
+        self._trajectory_quality_reasons[reason] |= mask
+        self._trajectory_quality_valid[mask] = False
+
+    def _record_trajectory_observation(self, lowdim):
+        lowdim = np.asarray(lowdim, dtype=np.float64)
+        if lowdim.shape != (self.world_count, 8):
+            raise ValueError(
+                f"trajectory observation must have shape ({self.world_count}, 8)"
+            )
+        finite = np.all(np.isfinite(lowdim), axis=1)
+        quat_norm = np.linalg.norm(lowdim[:, 3:7], axis=1)
+        quat_valid = finite & (
+            np.abs(quat_norm - 1.0)
+            <= self.trajectory_quality_thresholds["quaternion_norm_tolerance"]
+        )
+        self._fail_trajectory_quality("non_finite_observation", ~finite)
+        self._fail_trajectory_quality(
+            "invalid_observation_quaternion", finite & ~quat_valid
+        )
+        self._trajectory_latest_observation = lowdim.copy()
+        self._trajectory_observation_pending = True
+
+    def _record_trajectory_action(self, actions):
+        actions = np.asarray(actions, dtype=np.float64)
+        if actions.shape != (self.world_count, 8):
+            raise ValueError(
+                f"trajectory action must have shape ({self.world_count}, 8)"
+            )
+        finite = np.all(np.isfinite(actions), axis=1)
+        quat_norm = np.linalg.norm(actions[:, 3:7], axis=1)
+        quat_valid = finite & (
+            np.abs(quat_norm - 1.0)
+            <= self.trajectory_quality_thresholds["quaternion_norm_tolerance"]
+        )
+        self._fail_trajectory_quality("non_finite_action", ~finite)
+        self._fail_trajectory_quality("invalid_action_quaternion", finite & ~quat_valid)
+
+        previous = self._trajectory_previous_action
+        if previous is not None:
+            position_step = np.linalg.norm(actions[:, :3] - previous[:, :3], axis=1)
+            rotation_step, rotation_valid = self._quaternion_angle_degrees(
+                actions[:, 3:7], previous[:, 3:7]
+            )
+            finite_step = finite & np.all(np.isfinite(previous), axis=1)
+            self._trajectory_quality_maxima["position_step"] = np.maximum(
+                self._trajectory_quality_maxima["position_step"],
+                np.where(finite_step, position_step, 0.0),
+            )
+            self._trajectory_quality_maxima["rotation_step_deg"] = np.maximum(
+                self._trajectory_quality_maxima["rotation_step_deg"],
+                np.where(rotation_valid, rotation_step, 0.0),
+            )
+            self._fail_trajectory_quality(
+                "action_position_jump",
+                finite_step
+                & (
+                    position_step
+                    > self.trajectory_quality_thresholds["max_position_step"]
+                ),
+            )
+            self._fail_trajectory_quality(
+                "action_rotation_jump",
+                rotation_valid
+                & (
+                    rotation_step
+                    > self.trajectory_quality_thresholds["max_rotation_step_deg"]
+                ),
+            )
+
+            # collect_observations() runs before sim.step(), while this action
+            # is collected after it.  Therefore the current observation is the
+            # state reached from the previously recorded action.
+            if (
+                self._trajectory_observation_pending
+                and self._trajectory_latest_observation is not None
+            ):
+                observation = self._trajectory_latest_observation
+                following_position = np.linalg.norm(
+                    previous[:, :3] - observation[:, :3], axis=1
+                )
+                following_rotation, following_rotation_valid = (
+                    self._quaternion_angle_degrees(
+                        previous[:, 3:7], observation[:, 3:7]
+                    )
+                )
+                following_finite = (
+                    np.all(np.isfinite(previous), axis=1)
+                    & np.all(np.isfinite(observation), axis=1)
+                )
+                self._trajectory_quality_maxima["following_position_error"] = (
+                    np.maximum(
+                        self._trajectory_quality_maxima[
+                            "following_position_error"
+                        ],
+                        np.where(following_finite, following_position, 0.0),
+                    )
+                )
+                self._trajectory_quality_maxima[
+                    "following_rotation_error_deg"
+                ] = np.maximum(
+                    self._trajectory_quality_maxima[
+                        "following_rotation_error_deg"
+                    ],
+                    np.where(
+                        following_rotation_valid, following_rotation, 0.0
+                    ),
+                )
+                self._fail_trajectory_quality(
+                    "action_following_position_error",
+                    following_finite
+                    & (
+                        following_position
+                        > self.trajectory_quality_thresholds[
+                            "max_following_position_error"
+                        ]
+                    ),
+                )
+                self._fail_trajectory_quality(
+                    "action_following_rotation_error",
+                    following_rotation_valid
+                    & (
+                        following_rotation
+                        > self.trajectory_quality_thresholds[
+                            "max_following_rotation_error_deg"
+                        ]
+                    ),
+                )
+
+        self._trajectory_previous_action = actions.copy()
+        self._trajectory_observation_pending = False
+
+    def get_trajectory_quality_mask(self):
+        return self._trajectory_quality_valid.copy()
+
+    def get_trajectory_quality_reports(self):
+        """Return JSON-serializable per-world quality diagnostics."""
+        reports = []
+        for world_id in range(self.world_count):
+            reports.append(
+                {
+                    "valid": bool(self._trajectory_quality_valid[world_id]),
+                    "reasons": [
+                        name
+                        for name, values in self._trajectory_quality_reasons.items()
+                        if values[world_id]
+                    ],
+                    "max_position_step": float(
+                        self._trajectory_quality_maxima["position_step"][world_id]
+                    ),
+                    "max_rotation_step_deg": float(
+                        self._trajectory_quality_maxima["rotation_step_deg"][world_id]
+                    ),
+                    "max_following_position_error": float(
+                        self._trajectory_quality_maxima[
+                            "following_position_error"
+                        ][world_id]
+                    ),
+                    "max_following_rotation_error_deg": float(
+                        self._trajectory_quality_maxima[
+                            "following_rotation_error_deg"
+                        ][world_id]
+                    ),
+                    "initial_target_pixels": {
+                        camera_name: (
+                            None
+                            if values[world_id] < 0
+                            else int(values[world_id])
+                        )
+                        for camera_name, values in (
+                            self._trajectory_initial_target_pixels.items()
+                        )
+                    },
+                    "thresholds": dict(self.trajectory_quality_thresholds),
+                }
+            )
+        return reports
 
     def collect_observations(self, use_agent_cam=True, direct=False, use_eye_in_hand=None):
         """Collect all worlds with one GPU render per enabled camera."""
@@ -1020,6 +1434,7 @@ class BaseSimulation:
         agent_images = self.get_agentview_images(refit_bvh=False) if use_agent_cam else None
         eye_images = self.get_eye_in_hand_images(refit_bvh=False) if use_eye_in_hand else None
         lowdim = self._observation_state_buffer.numpy()
+        self._record_trajectory_observation(lowdim)
         observations = []
         for world_id in range(self.world_count):
             observation = {
@@ -1053,7 +1468,9 @@ class BaseSimulation:
             outputs=[self._action_buffer],
             device=self.device,
         )
-        return self._action_buffer.numpy()
+        actions = self._action_buffer.numpy()
+        self._record_trajectory_action(actions)
+        return actions
 
     def collect_action(self, world_id=0):
         return self.collect_actions()[int(world_id)]
