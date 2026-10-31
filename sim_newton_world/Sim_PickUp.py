@@ -1023,14 +1023,21 @@ class PickUpSim(BaseSimulation):
 
     def is_successes(self, lift_height_threshold=0.08, require_contact=True):
         """Evaluate every world after one device-to-host state transfer."""
-        del require_contact
         body_q = self.state_0.body_q.numpy()
         body_ids = (
             np.arange(self.world_count, dtype=np.int64) * self.num_bodies_per_world
             + self.object_body_index
         )
         heights = body_q[body_ids, 2] - self.initial_obj_pos[:, 2]
-        return heights > float(lift_height_threshold)
+        successes = heights > float(lift_height_threshold)
+        if require_contact:
+            successes &= self.get_robot_object_contact_mask(
+                self.object_body_index
+            )
+        return successes
+
+    def get_policy_successes(self):
+        return self.is_successes(require_contact=True)
 
 
 # Original class name and a concise alias are both supported.

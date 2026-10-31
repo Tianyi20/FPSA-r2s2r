@@ -1,40 +1,21 @@
 # Function-Preserving Data Generation for Zero-Shot Real-to-Sim-to-Real Manipulation
 
-[![Paper](https://img.shields.io/badge/arXiv-2609.18293-b31b1b.svg)](https://arxiv.org/abs/2609.18293)
-[![Project page](https://img.shields.io/badge/Project-Website-2ea44f.svg)](https://fpsa-r2s2r.github.io/)
-[![Python](https://img.shields.io/badge/Python-3.9-blue.svg)](#installation)
-
-Official implementation of **Function-Preserving Data Generation for Zero-Shot Real-to-Sim-to-Real Manipulation**.
-
-FPSA is a Real-to-Sim-to-Real framework for generating geometrically diverse, physically valid demonstrations for contact-rich robot manipulation. It deforms reconstructed object meshes while preserving task-critical interfaces, transfers task poses and collision proxies through the retained mesh correspondence, and combines the resulting assets with visual and calibration domain randomization. Policies are trained entirely on synthetic demonstrations and deployed in the real world without real-world fine-tuning.
-
-The paper evaluates four tasks—object pick-up, wrench-based screw fastening, assembly, and single-gear extraction.
-
-**Links:** [paper](https://arxiv.org/abs/2609.18293) · [project page](https://fpsa-r2s2r.github.io/) · [FPSA module documentation](FPSA/README.md)
+conda 环境: 全部使用 newton conda 环境运行 程序
 
 
-## Highlights
+/home/iadc/WorldSampler/sim_newton_world/source_worlds/ contains the simulation source dataset for our evaluation. We aim to use three datasets for our evaluation.
 
-- Generates synthetic demonstrations directly from reconstructed assets, without teleoperated source trajectories.
-- Combines slippage-preserving reshaping for stretching with as-rigid-as-possible (ARAP) deformation for bending.
-- Preserves annotated functional regions and mesh topology, then transfers grasp/tool poses and convex collision proxies consistently.
-- Runs parallel PyBullet environments with GPU-accelerated OpenGL rendering and extensive visual, geometric, and calibration randomization.
-- Includes task-specific scripted experts, data conversion, Diffusion Policy training, simulation evaluation, and Franka deployment code.
+1. Our new created dataset. (Can evaluate reconstruction quality; Can evaluate uncertainty generalization) Path: sim_newton_world/source_worlds/WorldSampler
+2. physics_constrained_Real2Sim (Can evaluate reconstruction quality)
+3. Tetris3D: 3D Scene Generation with Objects That Fit Together (Can evaluate reconstruction quality)
 
-## Repository layout
+Because the physics_constrained_Real2Sim and Tetris3D only focus on real2sim, they do not have robotics task setting. For our own dataset, we not only create a scene with multiple objects but also design a task evaluation with a franka panda robot. 
 
-```text
-FPSA/                   Function-preserving mesh augmentation and batch randomizers
-sim_world/              PyBullet tasks, scripted experts, and domain randomization
-diffusion_policy/       Policy datasets, models, workspaces, and environment runners
-data/                   Robot, scene, object, and example augmented assets
-franka_standalone/      Franka/Polymetis client-server utilities
-MP_collectdata.py       Parallel synthetic demonstration collection
-MP_replaydata.py        Collected-episode to Zarr conversion
-train.py                Hydra entry point for policy training
-eval.py                 Checkpoint evaluation entry point
-franka_deploy_*.py      Real-robot deployment entry points
-```
+TODO： Build on own scene. 我们之前用 pybullet 仿真器搭建了一个 cup on rack 的场景的 simulation 和 gym 环境下面的 evaluation, 我们用上自己的 egl patchs 重新构建一下 (之前是 cpu 渲染的环境)，然后 输出的格式. 有点类似于在 我们 sim_world 这个文件夹 里面的 任务 变成有复杂 contacts 的multiple objects 任务，然后再 封装 一个 MV_Sim_Collect 作为 multiple camera views 一层。
+
+
+
+
 
 ## Tested configuration
 
@@ -204,9 +185,9 @@ python MP_replaydata.py \
 ```
 
 python MP_replaydata.py \
-  --data_root /mnt/storage/FPSA_data/task_pickup/20261022_165350/episodes \
-  --out_path ./data/DP_data/PickUp/FPSA_Assembly.zarr \
-  --no-use_eye_in_hand \
+  --data_root /mnt/storage/FPSA_data/task_assembly/20261029_133638 \
+  --out_path ./data/DP_data/Assembly/FPSA_Asssembly.zarr \
+  --use_eye_in_hand \
   --num_workers 20
 
 

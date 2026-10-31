@@ -1,0 +1,70 @@
+scene:
+  output_dir: "./dataset"               # 输出目录
+  scene_dir: "./dataset/google20"                # 场景名称
+  out_zarr: "./dataset/google20/scene.zarr"   # 输出到一个 Zarr 容器（目录或zip都行）
+  seed: 42
+  gui: false                               # true 打开 GUI
+
+physics:
+  gravity: -9.81
+  time_step: 0.0041666667                  # 1/240
+  ground_friction: 1.0                     # ✅ 地面摩擦系数
+
+camera:
+  width: 1024
+  height: 720
+  fov_y_deg:  45.0
+  near: 0.01
+  far: 10.0
+  look_at:
+    target: [0.0, 0.0, 0.05]               # 以地面为0，略微抬高以看到物体
+    distance: 1.2
+    elev_deg: 35.0
+    azim_deg: -30.0
+
+objects:  
+
+  list:
+    - obj_dir: "google_scanned_objects/3D_Dollhouse_TablePurple/meshes/model.obj" 
+      mass: 0.5
+      friction_coefficient: 0.5
+      pose_offset: [0.00, 0.00, 0.0]
+      euler: [0, 0, 0]
+      scale: [2.0,2.0,2.0]
+    - obj_dir: "google_scanned_objects/Aroma_Stainless_Steel_Milk_Frother_2_Cup/meshes/model.obj" # 盒子
+      mass: 0.5
+      friction_coefficient: 0.5
+      pose_offset: [0.1, 0.2, 0.0]
+      euler: [0, 0, 0]
+    - obj_dir: "google_scanned_objects/Room_Essentials_Mug_White_Yellow/meshes/model.obj" # 盒子
+      mass: 0.5
+      friction_coefficient: 0.5
+      pose_offset: [0.00, 0, 0.3]
+      euler: [0, 0, 0]
+    - obj_dir: "google_scanned_objects/Cole_Hardware_Mini_Honey_Dipper/meshes/model.obj" # 盒子
+      mass: 0.5
+      friction_coefficient: 0.5
+      pose_offset: [0.00, 0, 0.6]
+      euler: [0, 0, 0]
+      scale: [2.0,2.0,2.0]
+
+  drop:
+    height_offset: 0.10                    # 相对地面 z=0 的掉落高度
+    random_xy: 0.00                        # 初始水平扰动
+  static_check:
+    lin_th: 0.005
+    ang_th: 0.005
+    frames: 100
+
+sampling:
+  completed_points_per_obj: 50000
+  store_partial_world: true
+  store_mesh_bytes: false                  # true 时把网格字节也嵌入 zarr
+  mesh_bytes_limit_mb: 64                  # 嵌入网格的体积上限
+
+zarr:
+  compressor: "blosc"                      # numcodecs.blosc + zstd
+  clevel: 5
+  shuffle: "byte"
+  chunk_xy: [360, 480]                     # 图像类数据分块（H,W）
+  chunk_points: 65536                      # 点云类数据分块行数

@@ -39,7 +39,7 @@ def fill_body_camera_transforms_kernel(
 def pack_observation_state_kernel(
     body_q: wp.array[wp.transform],
     joint_q: wp.array[wp.float32],
-    dofs_per_world: int,
+    coords_per_world: int,
     num_bodies_per_world: int,
     ee_index: int,
     ee_local_transform: wp.transform,
@@ -58,7 +58,7 @@ def pack_observation_state_kernel(
     output[tid, 5] = rotation[2]
     output[tid, 6] = rotation[3]
     gripper_open = 0.0
-    joint_start = tid * dofs_per_world
+    joint_start = tid * coords_per_world
     if 0.5 * (joint_q[joint_start + 7] + joint_q[joint_start + 8]) >= 0.8 * PANDA_OPEN_POSITION:
         gripper_open = 1.0
     output[tid, 7] = gripper_open
@@ -100,6 +100,49 @@ def count_target_shape_pixels_kernel(
         index = wp.int32(shape_id)
         if target_shape_mask[index] != 0:
             wp.atomic_add(pixel_counts, view_id, 1)
+
+
+@wp.kernel(enable_backward=False)
+def count_robot_object_contacts_kernel(
+    rigid_contact_count: wp.array[wp.int32],
+    rigid_contact_shape0: wp.array[wp.int32],
+    rigid_contact_shape1: wp.array[wp.int32],
+    shape_body: wp.array[wp.int32],
+    robot_body_count: int,
+    object_body_index: int,
+    num_bodies_per_world: int,
+    contact_counts: wp.array[wp.int32],
+):
+    contact_id = wp.tid()
+    if contact_id >= rigid_contact_count[0]:
+        return
+
+    shape0 = rigid_contact_shape0[contact_id]
+    shape1 = rigid_contact_shape1[contact_id]
+    if shape0 < 0 or shape1 < 0:
+        return
+    body0 = shape_body[shape0]
+    body1 = shape_body[shape1]
+    if body0 < 0 or body1 < 0:
+        return
+
+    world0 = body0 / num_bodies_per_world
+    world1 = body1 / num_bodies_per_world
+    if world0 != world1:
+        return
+    local0 = body0 % num_bodies_per_world
+    local1 = body1 % num_bodies_per_world
+    object_robot_pair = (
+        local0 == object_body_index
+        and local1 >= 0
+        and local1 < robot_body_count
+    ) or (
+        local1 == object_body_index
+        and local0 >= 0
+        and local0 < robot_body_count
+    )
+    if object_robot_pair:
+        wp.atomic_add(contact_counts, world0, 1)
 
 
 class BaseSimulation:
@@ -440,6 +483,7 @@ class BaseSimulation:
         self.model = scene_builder.finalize(device=self.device)
         self.num_bodies_per_world = self.model.body_count // self.world_count
         self.dofs_per_world = self.model.joint_dof_count // self.world_count
+        self.coords_per_world = self.model.joint_coord_count // self.world_count
         self.configure_collision_model()
 
         # Tasks may provide a measured per-world contact budget.  Set it before
@@ -480,6 +524,25 @@ class BaseSimulation:
         self._action_buffer = wp.empty(
             (self.world_count, 8), dtype=wp.float32, device=self.device
         )
+        self._policy_position_targets = wp.clone(self.home_positions)
+        self._policy_rotation_targets = wp.clone(self.home_rotations)
+        self._policy_gripper_targets = wp.full(
+            (self.world_count, PANDA_GRIPPER_DOF_COUNT),
+            PANDA_OPEN_POSITION,
+            dtype=wp.float32,
+            device=self.device,
+        )
+        self._policy_contact_counts = wp.zeros(
+            self.world_count, dtype=wp.int32, device=self.device
+        )
+        self._policy_actions = np.concatenate(
+            [
+                self.home_positions.numpy(),
+                self.home_rotations.numpy(),
+                np.ones((self.world_count, 1), dtype=np.float32),
+            ],
+            axis=1,
+        ).astype(np.float32, copy=False)
         self.reset_trajectory_quality()
         # Viewer/physics-only runs should not pay for two batched camera buffers
         # (roughly 400 MB at 1k x 224 x 224) or SensorCamera acceleration data.
@@ -647,6 +710,114 @@ class BaseSimulation:
                 end="\r",
                 flush=True,
             )
+
+    def apply_policy_actions(self, actions, active_mask=None):
+        """Apply one batch of absolute TCP pose and gripper commands."""
+        actions = np.asarray(actions, dtype=np.float32)
+        expected_shape = (self.world_count, 8)
+        if actions.shape != expected_shape:
+            raise ValueError(
+                f"actions must have shape {expected_shape}, got {actions.shape}"
+            )
+        if not np.all(np.isfinite(actions)):
+            raise ValueError("actions must contain only finite values")
+
+        if active_mask is None:
+            active_mask = np.ones(self.world_count, dtype=bool)
+        else:
+            active_mask = np.asarray(active_mask, dtype=bool)
+            if active_mask.shape != (self.world_count,):
+                raise ValueError(
+                    f"active_mask must have shape ({self.world_count},), "
+                    f"got {active_mask.shape}"
+                )
+
+        applied = self._policy_actions.copy()
+        applied[active_mask] = actions[active_mask]
+        quaternion_norms = np.linalg.norm(applied[:, 3:7], axis=1)
+        if np.any(quaternion_norms < 1.0e-8):
+            bad_worlds = np.flatnonzero(quaternion_norms < 1.0e-8).tolist()
+            raise ValueError(f"zero-length policy quaternion in worlds {bad_worlds}")
+        applied[:, 3:7] /= quaternion_norms[:, None]
+        self._policy_actions = applied
+
+        self._policy_position_targets.assign(applied[:, :3])
+        self._policy_rotation_targets.assign(applied[:, 3:7])
+        # Preserve the legacy PyBullet behavior: values in [0, 0.04] are
+        # literal finger widths, while larger positive policy outputs saturate
+        # at the fully-open Panda joint limit.
+        widths = np.clip(
+            applied[:, 7], 0.0, PANDA_OPEN_POSITION
+        ).astype(np.float32)
+        self._policy_gripper_targets.assign(
+            np.repeat(widths[:, None], PANDA_GRIPPER_DOF_COUNT, axis=1)
+        )
+
+        self.pos_obj.set_target_positions(self._policy_position_targets)
+        self.rot_obj.set_target_rotations(self._policy_rotation_targets)
+        if self.graph_ik is not None:
+            wp.capture_launch(self.graph_ik)
+        else:
+            self.ik_solver.step(
+                self.joint_q_ik, self.joint_q_ik, iterations=self.ik_iters
+            )
+        joint_targets = self.control.joint_target_q.reshape(
+            (self.world_count, -1)
+        )
+        wp.copy(
+            joint_targets[:, :PANDA_ARM_DOF_COUNT],
+            self.joint_q_ik[:, :PANDA_ARM_DOF_COUNT],
+        )
+        wp.copy(
+            joint_targets[
+                :,
+                PANDA_ARM_DOF_COUNT : PANDA_ARM_DOF_COUNT
+                + PANDA_GRIPPER_DOF_COUNT,
+            ],
+            self._policy_gripper_targets,
+        )
+
+    def advance_policy_physics(self, frame_count=1):
+        """Advance physics without invoking the expert state machine."""
+        frame_count = int(frame_count)
+        if frame_count < 1:
+            raise ValueError("frame_count must be positive")
+        for _ in range(frame_count):
+            if self.graph is not None:
+                wp.capture_launch(self.graph)
+            else:
+                self.simulate()
+        self.sim_time += frame_count * self.frame_dt
+        self.episode_steps += frame_count
+
+    def step_policy(self, actions, frame_count=1, active_mask=None):
+        self.apply_policy_actions(actions, active_mask=active_mask)
+        self.advance_policy_physics(frame_count=frame_count)
+
+    def get_robot_object_contact_mask(self, object_body_index):
+        """Return robot/object contact state for every parallel world."""
+        self.collision_pipeline.collide(self.state_0, self.contacts)
+        self._policy_contact_counts.zero_()
+        wp.launch(
+            count_robot_object_contacts_kernel,
+            dim=self.contacts.rigid_contact_shape0.shape[0],
+            inputs=[
+                self.contacts.rigid_contact_count,
+                self.contacts.rigid_contact_shape0,
+                self.contacts.rigid_contact_shape1,
+                self.model.shape_body,
+                self.robot_body_count,
+                int(object_body_index),
+                self.num_bodies_per_world,
+            ],
+            outputs=[self._policy_contact_counts],
+            device=self.device,
+        )
+        return self._policy_contact_counts.numpy() > 0
+
+    def get_policy_successes(self):
+        """Task hook used by the batched Gym environment."""
+        return np.asarray(self.is_successes(), dtype=bool)
             
     def render(self):
         if self.viewer is None:
@@ -1419,7 +1590,7 @@ class BaseSimulation:
             inputs=[
                 self.state_0.body_q,
                 self.state_0.joint_q,
-                self.dofs_per_world,
+                self.coords_per_world,
                 self.num_bodies_per_world,
                 self.ee_index,
                 self.ee_local_transform,

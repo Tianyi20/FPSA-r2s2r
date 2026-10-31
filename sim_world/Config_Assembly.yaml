@@ -64,12 +64,12 @@ make_scene:
   randomize_plane_height: true
   plane_height_jit: 0.003
   randomize_parent_objpose: true
-  parentobj_x_jit: 0.1
+  parentobj_x_jit: 0.07
   parentobj_y_jit: 0.15
   parentobj_z_jit: 0.0
   parentobj_z_eul_jit: 1.0471975511965976
   randomize_child_objpose: true
-  childobj_x_jit: 0.1
+  childobj_x_jit: 0.07
   childobj_y_jit: 0.15
   childobj_z_jit: 0.0
   childobj_z_eul_jit: 0.17453292519943295

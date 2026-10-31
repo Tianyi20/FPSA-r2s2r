@@ -1,0 +1,77 @@
+scene:
+  output_dir: "./dataset"               # 输出目录
+  scene_dir: "./dataset/ycb22"                # 场景名称
+  out_zarr: "./dataset/ycb22/scene.zarr"   # 输出到一个 Zarr 容器（目录或zip都行）
+  seed: 42
+  gui: false                               # true 打开 GUI
+
+physics:
+  gravity: -9.81
+  time_step: 0.0041666667                  # 1/240
+  ground_friction: 1.0                     # ✅ 地面摩擦系数
+
+camera:
+  width: 1024
+  height: 720
+  fov_y_deg:  45.0
+  near: 0.01
+  far: 3.0
+  look_at:
+    target: [0.0, 0.0, 0.05]               # 以地面为0，略微抬高以看到物体
+    distance: 0.8
+    elev_deg: 35.0
+    azim_deg: -30.0
+
+objects:  
+  list:
+    - config_json: "ycb/configs/002_master_chef_can.object_config.json"
+      mass: 0.5
+      pose_offset: [0.18, -0.150, -0.2]
+      euler: [0, 0, 0]
+      friction_coefficient: 0.5
+    - config_json: "ycb/configs/002_master_chef_can.object_config.json"
+      mass: 0.5
+      pose_offset: [0.18, 0.0, -0.2]
+      euler: [0,  0, 0]
+      friction_coefficient: 0.5
+    - config_json: "ycb/configs/003_cracker_box.object_config.json"
+      mass: 0.4
+      pose_offset: [0.150, -0.18, -0.02]
+      euler: [0, 1.57, 1.57]
+      friction_coefficient: 0.8
+    - config_json: "ycb/configs/005_tomato_soup_can.object_config.json"
+      mass: 0.3
+      pose_offset: [0.18, -0.22, 0.03]
+      euler: [0, 0, 0]
+      friction_coefficient: 0.8
+    - config_json: "ycb/configs/005_tomato_soup_can.object_config.json"
+      mass: 0.3
+      pose_offset: [0.18, -0.11, 0.03]
+      euler: [0,  0, 0]
+      friction_coefficient: 0.8
+    - config_json: "ycb/configs/003_cracker_box.object_config.json"
+      mass: 0.1
+      pose_offset: [0.160, -0.18, 0.1559]
+      euler: [0, 1.57, 1.57]
+      friction_coefficient: 0.8
+
+  drop:
+    height_offset: 0.30                    # 相对地面 z=0 的掉落高度
+    random_xy: 0.00                        # 初始水平扰动
+  static_check:
+    lin_th: 0.005
+    ang_th: 0.005
+    frames: 100
+
+sampling:
+  completed_points_per_obj: 50000
+  store_partial_world: true
+  store_mesh_bytes: false                  # true 时把网格字节也嵌入 zarr
+  mesh_bytes_limit_mb: 64                  # 嵌入网格的体积上限
+
+zarr:
+  compressor: "blosc"                      # numcodecs.blosc + zstd
+  clevel: 5
+  shuffle: "byte"
+  chunk_xy: [360, 480]                     # 图像类数据分块（H,W）
+  chunk_points: 65536                      # 点云类数据分块行数

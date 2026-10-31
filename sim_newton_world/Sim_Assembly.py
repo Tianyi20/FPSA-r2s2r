@@ -1650,7 +1650,6 @@ class AssemblySim(BaseSimulation):
         self.parent_joint_qd_starts = wp.array(
             joint_qd_starts[parent_joint_ids], dtype=wp.int32, device=self.device
         )
-        self.coords_per_world = self.model.joint_coord_count // self.world_count
         gripper_body_mask = np.zeros(self.num_bodies_per_world, dtype=np.int32)
         gripper_body_mask[list(self.robot_gripper_body_indices)] = 1
         self.gripper_body_mask = wp.array(
@@ -1933,6 +1932,30 @@ class AssemblySim(BaseSimulation):
             successes[world_id] = (
                 aligned
                 and (not require_grasp or grasped)
+            )
+        return successes
+
+    def get_policy_successes(self):
+        """Match the legacy Gym success test without state-machine state."""
+        body_q = self.state_0.body_q.numpy()
+        contacts = self.get_robot_object_contact_mask(self.object_body_index)
+        joint_q = self.state_0.joint_q.reshape((self.world_count, -1)).numpy()
+        gripper_widths = np.mean(
+            joint_q[:, PANDA_ARM_DOF_COUNT : PANDA_ARM_DOF_COUNT + 2],
+            axis=1,
+        )
+        successes = np.zeros(self.world_count, dtype=bool)
+        for world_id in range(self.world_count):
+            metrics = self._alignment_metrics_from_body_q(body_q, world_id)
+            aligned = (
+                metrics["radial_error"] <= 0.018
+                and abs(metrics["axial_error"]) <= 0.025
+                and metrics["axis_error_rad"] <= math.radians(15.0)
+            )
+            successes[world_id] = (
+                aligned
+                and contacts[world_id]
+                and gripper_widths[world_id] < 0.03
             )
         return successes
 

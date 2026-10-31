@@ -21,7 +21,7 @@ shape_meta: &shape_meta
 
 task_name: &task_name FPSA_PickUp
 dataset_type: &dataset_type ph
-dataset_path: &dataset_path ./data/DP_data/PickUp/FPSA_Assembly.zarr
+dataset_path: &dataset_path ./data/DP_data/PickUp/FPSA_PickUp.zarr
 abs_action: &abs_action True
 
 env_runner:
@@ -44,10 +44,6 @@ env_runner:
   # past_action: ${past_action_visible}
   # abs_action: *abs_action
   # tqdm_interval_sec: 1.0
-  # Agent-only observations are lighter than the two-camera FPSA tasks, so a
-  # larger rollout chunk remains comparable in host/GPU memory use.
-  n_envs: 10
-  # this needs at least 16 GB of memory
 
 dataset:
   _target_: diffusion_policy.dataset.PhyAgentImageDataset.PhyAgentImageDataset

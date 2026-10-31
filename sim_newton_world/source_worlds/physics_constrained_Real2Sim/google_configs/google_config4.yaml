@@ -1,0 +1,76 @@
+scene:
+  output_dir: "./dataset"               # 输出目录
+  scene_dir: "./dataset/google4"                # 场景名称
+  out_zarr: "./dataset/google4/scene.zarr"   # 输出到一个 Zarr 容器（目录或zip都行）
+  seed: 42
+  gui: false                               # true 打开 GUI
+
+physics:
+  gravity: -9.81
+  time_step: 0.0041666667                  # 1/240
+  ground_friction: 1.0                     # ✅ 地面摩擦系数
+
+camera:
+  width: 1024
+  height: 720
+  fov_y_deg:  45.0
+  near: 0.01
+  far: 10.0
+  look_at:
+    target: [0.0, 0.0, 0.05]               # 以地面为0，略微抬高以看到物体
+    distance: 1.2
+    elev_deg: 35.0
+    azim_deg: -30.0
+
+objects:  
+  list:
+    - obj_dir: "google_scanned_objects/INTERNATIONAL_PAPER_Willamette_4_Brown_Bag_500Count/meshes/model.obj" 
+      mass: 0.5
+      friction_coefficient: 0.5
+      pose_offset: [0.0, 0.0, 0.0]
+      euler: [0, 0, 0]
+    - obj_dir: "google_scanned_objects/Pennington_Electric_Pot_Cabana_4/meshes/model.obj"
+      mass: 1.5
+      friction_coefficient: 0.5
+      pose_offset: [0.0, 0.05, 0.2]
+      euler: [0, 0, 1.57]
+    - obj_dir: "google_scanned_objects/TriStar_Products_PPC_Power_Pressure_Cooker_XL_in_Black/meshes/model.obj"
+      mass: 15.0
+      friction_coefficient: 0.5
+      pose_offset: [0.0, 0.25, 0]
+      euler: [0, 0, 0]
+    - obj_dir: "google_scanned_objects/Down_To_Earth_Orchid_Pot_Ceramic_Lime/meshes/model.obj"
+      mass: 0.5
+      friction_coefficient: 0.5
+      pose_offset: [0.0, 0.06, 0.30]
+      euler: [0, 0, 0]
+    - obj_dir: "google_scanned_objects/Vtech_Stack_Sing_Rings_636_Months/meshes/model.obj"
+      mass: 0.5
+      friction_coefficient: 0.5
+      pose_offset: [0.0, -0.25, 0.1]
+      euler: [0, 0, 0]    
+    - obj_dir: "google_scanned_objects/Toys_R_Us_Treat_Dispenser_Smart_Puzzle_Foobler/meshes/model.obj"
+      mass: 0.5
+      friction_coefficient: 0.5
+      pose_offset: [0.1, -0.15, 0.1]
+      euler: [0, 0, 0]
+  drop:
+    height_offset: 0.10                    # 相对地面 z=0 的掉落高度
+    random_xy: 0.00                        # 初始水平扰动
+  static_check:
+    lin_th: 0.001
+    ang_th: 0.001
+    frames: 100
+
+sampling:
+  completed_points_per_obj: 50000
+  store_partial_world: true
+  store_mesh_bytes: false                  # true 时把网格字节也嵌入 zarr
+  mesh_bytes_limit_mb: 64                  # 嵌入网格的体积上限
+
+zarr:
+  compressor: "blosc"                      # numcodecs.blosc + zstd
+  clevel: 5
+  shuffle: "byte"
+  chunk_xy: [360, 480]                     # 图像类数据分块（H,W）
+  chunk_points: 65536                      # 点云类数据分块行数
