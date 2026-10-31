@@ -1,6 +1,6 @@
 defaults:
   - _self_
-  - task: FPSA_Wrench
+  - task: FPSA_Assembly
 
 name: train_FPSA_Fisheye_image
 _target_: diffusion_policy.workspace.FPSA_workspace.FPSAImageWorkspace

@@ -1,4 +1,4 @@
-"""Collect configured Newton/Kamino task data with batched CUDA worlds.
+"""Collect configured Newton/Mujoco task data with batched CUDA worlds.
 
 One Python process owns one CUDA context.  Each batch creates ``batch_size``
 independent Newton worlds, advances their physics/IK together, renders each
@@ -14,6 +14,8 @@ import shutil
 import time
 from datetime import datetime
 from pathlib import Path
+
+import numpy as np
 
 _cache_root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")).expanduser()
 os.environ.setdefault("WARP_CACHE_PATH", str(_cache_root / "fpsa_warp_cache"))
@@ -68,7 +70,7 @@ def collect_cuda_batch(entries, config, batch_index):
         )
         sim.make_scene(**dict(config["make_scene"]))
         print(
-            f"batch={batch_index} worlds={len(entries)} simulation={simulation_name} solver=Kamino "
+            f"batch={batch_index} worlds={len(entries)} simulation={simulation_name} solver=Mujoco "
             f"device={sim.model.device} episode_ids={entries[0]['episode_id']}..{entries[-1]['episode_id']}"
         )
         for world_id, entry in enumerate(entries):
@@ -119,11 +121,20 @@ def collect_cuda_batch(entries, config, batch_index):
         done_mask = sim.task_done.numpy().astype(bool)
         for world_id in range(len(entries)):
             finished[world_id] = finished[world_id] or bool(done_mask[world_id])
-        success_mask = sim.is_successes()
+        task_success_mask = np.asarray(sim.is_successes(), dtype=bool)
+        trajectory_quality_mask = sim.get_trajectory_quality_mask()
+        trajectory_quality_reports = sim.get_trajectory_quality_reports()
+        success_mask = task_success_mask & trajectory_quality_mask
         for world_id, (entry, writer) in enumerate(zip(entries, writers, strict=True)):
             # Success is the task-specific outcome, not merely whether the
-            # state machine reported completion before max_steps.
+            # state machine reported completion before max_steps.  A task that
+            # ends at the correct pose is still rejected if its demonstration
+            # contains discontinuous actions or severe action-following errors.
             success = bool(success_mask[world_id])
+            writer.extra_meta.update(
+                task_success=bool(task_success_mask[world_id]),
+                trajectory_quality=trajectory_quality_reports[world_id],
+            )
             writer.close(success=success)
             results.append({"episode_id": entry["episode_id"], "status": "ok", "success": success})
         return results
