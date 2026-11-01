@@ -1,619 +1,1238 @@
-import time
-import gym
-import numpy as np
-import math
-from icecream import ic
-from utility import load_initial_grasp_pose
+"""Newton/MuJoCo CupOnRack task.
 
-from pybullet_utility import (
-    load_models,
-    coacd_convex_decomposition,
-    get_com,
-    get_true_PositionAndOrientation,
-    get_COM_PositionAndOrientation,
-    quat_diff_rotvec,
-    quat_slerp,
+This module replaces the original PyBullet scene while reusing the shared
+Newton Panda, calibrated cameras, policy-action API, and domain randomizers.
+The rack and context cup are fixed; the manipulated cup is a dynamic SDF body.
+"""
+
+from __future__ import annotations
+
+import enum
+import math
+import time
+import warnings
+from pathlib import Path
+
+import numpy as np
+import warp as wp
+from scipy.spatial.transform import Rotation
+
+import newton
+
+if __package__ in (None, ""):
+    from Base_Simulation import (
+        PANDA_ARM_DOF_COUNT,
+        PANDA_GRIPPER_DOF_COUNT,
+        PANDA_OPEN_POSITION,
+        BaseSimulation,
+    )
+    from VisualDR import PoseDR
+    from src.mesh_utils import (
+        load_grasp_pose,
+        load_newton_mesh,
+        load_newton_mesh_with_sdf,
+    )
+else:
+    from .Base_Simulation import (
+        PANDA_ARM_DOF_COUNT,
+        PANDA_GRIPPER_DOF_COUNT,
+        PANDA_OPEN_POSITION,
+        BaseSimulation,
+    )
+    from .VisualDR import PoseDR
+    from .src.mesh_utils import (
+        load_grasp_pose,
+        load_newton_mesh,
+        load_newton_mesh_with_sdf,
+    )
+
+
+WORLD_SAMPLER_ROOT = Path(__file__).resolve().parent
+# Nominal ready pose solved against the CupOnRack grasp frame.  The TCP keeps
+# the nominal grasp orientation but starts 20 cm higher than the approach-ray
+# pose, giving the wrist camera a wider initial view of the workspace.
+CUP_ON_RACK_JOINT_POSITIONS = (
+    -1.3137608766555786,
+    0.9311183094978333,
+    1.4152170419692993,
+    -1.3082166910171509,
+    -0.028522048145532608,
+    1.6143107414245605,
+    1.8031103610992432,
+    PANDA_OPEN_POSITION,
+    PANDA_OPEN_POSITION,
 )
 
-useNullSpace = 1
-ikSolver = 0
-pandaEndEffectorIndex = 11
-pandaNumDofs = 7
 
-ll = [-7] * pandaNumDofs
-ul = [7] * pandaNumDofs
-jr = [7] * pandaNumDofs
-
-jointPositions = [
-    -0.0768761337796847,
-    0.1692503838434554,
-    -0.5782208367480097,
-    -1.4272947420449444,
-    0.055714113760170644,
-    1.5859262946844102,
-    -1.0857437887214538,
-    0.02,
-    0.02,
-]
-rp = jointPositions
+class CupOnRackTask(enum.IntEnum):
+    HOME = 0
+    APPROACH_CUP = 1
+    MOVE_PREGRASP = 2
+    OPEN_GRIPPER = 3
+    MOVE_GRASP = 4
+    CLOSE_GRIPPER = 5
+    EXTRACT_CUP = 6
 
 
-class CupOnRackSim(object):
-    def __init__(self, bullet_client, offset, 
-                 cluster_offset = [0.4, 0.0, 0.0], z_axis_rotation = -math.pi/3):
-        self.bullet_client = bullet_client
-        self.bullet_client.setPhysicsEngineParameter(solverResidualThreshold=0)
+TASK_NAMES = tuple(task.name.lower() for task in CupOnRackTask)
+TASK_DURATIONS = (0.01, 2.0, 0.5, 0.25, 1.0, 0.75, 1.0)
 
-        self.offset = np.array(offset)
-        self.control_dt = 1.0 / 240.0
-        self.t = 0.0
-        # Set GUI's Sky to white, only influence GUI
-        self.bullet_client.configureDebugVisualizer(rgbBackground=[1, 1, 1]) 
 
-        self.finger_target = 0.04
-        self.safe_approach = 0.1
-        self.safe_grasp_offset = 0.05
-        self.arm_force = 200.0
-        self.gripper_force = 100.0
+@wp.kernel(enable_backward=False)
+def apply_gripper_target_kernel(
+    gripper_target: wp.array2d[wp.float32],
+    joint_targets: wp.array2d[wp.float32],
+):
+    """Copy state-machine finger targets into the Panda controls."""
+    tid = wp.tid()
+    left = wp.clamp(gripper_target[tid, 0], 0.0, PANDA_OPEN_POSITION)
+    right = wp.clamp(gripper_target[tid, 1], 0.0, PANDA_OPEN_POSITION)
+    joint_targets[tid, PANDA_ARM_DOF_COUNT] = left
+    joint_targets[tid, PANDA_ARM_DOF_COUNT + 1] = right
 
-        flags = self.bullet_client.URDF_ENABLE_CACHED_GRAPHICS_SHAPES
-        base_orn = self.bullet_client.getQuaternionFromEuler([0, 0, 0])
 
-        self.panda = self.bullet_client.loadURDF(
-            "franka_panda/panda.urdf",
-            np.array([0, 0, 0]) + self.offset,
-            base_orn,
-            useFixedBase=True,
-            flags=flags,
+@wp.kernel(enable_backward=False)
+def set_cup_on_rack_target_pose_kernel(
+    task_schedule: wp.array[wp.int32],
+    task_time_soft_limits: wp.array[wp.float32],
+    task_idx: wp.array[wp.int32],
+    task_time_elapsed: wp.array[wp.float32],
+    task_dt: float,
+    task_init_body_q: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    object_body_index: int,
+    grasp_local_positions: wp.array[wp.vec3],
+    grasp_local_rotations: wp.array[wp.vec4],
+    cup_approach_directions: wp.array[wp.vec3],
+    pregrasp_directions: wp.array[wp.vec3],
+    safe_approach: float,
+    safe_grasp_offset: float,
+    extraction_distance: float,
+    pregrasp_finger_position: float,
+    home_positions: wp.array[wp.vec3],
+    home_rotations: wp.array[wp.vec4],
+    ee_index: int,
+    ee_local_transform: wp.transform,
+    num_bodies_per_world: int,
+    ee_pos_target: wp.array[wp.vec3],
+    ee_pos_target_interpolated: wp.array[wp.vec3],
+    ee_rot_target: wp.array[wp.vec4],
+    ee_rot_target_interpolated: wp.array[wp.vec4],
+    gripper_target: wp.array2d[wp.float32],
+):
+    """Generate the seven Cartesian targets for the scripted expert."""
+    tid = wp.tid()
+    idx = task_idx[tid]
+    task = task_schedule[idx]
+    duration = task_time_soft_limits[idx]
+    task_time_elapsed[tid] += task_dt
+    raw_t = wp.min(1.0, task_time_elapsed[tid] / duration)
+    # Smoothstep remains useful for hold/grasp/extraction states.  The two
+    # approach states below use Hermite interpolation with shared velocities.
+    t = raw_t * raw_t * (3.0 - 2.0 * raw_t)
+
+    body_start = tid * num_bodies_per_world
+    ee_prev = task_init_body_q[body_start + ee_index] * ee_local_transform
+    ee_pos_prev = wp.transform_get_translation(ee_prev)
+    ee_rot_prev = wp.transform_get_rotation(ee_prev)
+    object_tf = body_q[body_start + object_body_index]
+    grasp_pos = wp.transform_point(object_tf, grasp_local_positions[tid])
+    grasp_local_rot_vec = grasp_local_rotations[tid]
+    grasp_local_rot = wp.quaternion(
+        grasp_local_rot_vec[:3], grasp_local_rot_vec[3]
+    )
+    grasp_rot = wp.transform_get_rotation(object_tf) * grasp_local_rot
+    extraction_direction = wp.quat_rotate(
+        grasp_rot, wp.vec3(0.0, -1.0, 0.0)
+    )
+
+    home_rot_vec = home_rotations[tid]
+    home_pos = home_positions[tid]
+    approach_pos = grasp_pos + safe_approach * cup_approach_directions[tid]
+    pregrasp_pos = grasp_pos + safe_grasp_offset * pregrasp_directions[tid]
+
+    target_pos = home_pos
+    target_rot = wp.quaternion(home_rot_vec[:3], home_rot_vec[3])
+    interpolation_start_pos = ee_pos_prev
+    gripper_position = pregrasp_finger_position
+    use_hermite = False
+    segment_start_pos = home_pos
+    segment_start_velocity = wp.vec3(0.0, 0.0, 0.0)
+    segment_end_velocity = wp.vec3(0.0, 0.0, 0.0)
+
+    approach_duration = task_time_soft_limits[CupOnRackTask.APPROACH_CUP.value]
+    pregrasp_duration = task_time_soft_limits[CupOnRackTask.MOVE_PREGRASP.value]
+    approach_velocity = (pregrasp_pos - home_pos) / (
+        approach_duration + pregrasp_duration
+    )
+
+    if task == CupOnRackTask.APPROACH_CUP.value:
+        segment_start_pos = home_pos
+        target_pos = approach_pos
+        segment_end_velocity = approach_velocity
+        use_hermite = True
+        # Align the wrist while approaching the cup, then preserve this
+        # orientation through pregrasp and grasp.
+        target_rot = grasp_rot
+    elif task == CupOnRackTask.MOVE_PREGRASP.value:
+        segment_start_pos = approach_pos
+        target_pos = pregrasp_pos
+        segment_start_velocity = approach_velocity
+        use_hermite = True
+        target_rot = grasp_rot
+    elif task == CupOnRackTask.OPEN_GRIPPER.value:
+        target_pos = ee_pos_prev
+        target_rot = ee_rot_prev
+    elif task == CupOnRackTask.MOVE_GRASP.value:
+        target_pos = grasp_pos
+        target_rot = grasp_rot
+    elif task == CupOnRackTask.CLOSE_GRIPPER.value:
+        target_pos = ee_pos_prev
+        target_rot = ee_rot_prev
+        gripper_position = 0.0
+    elif task == CupOnRackTask.EXTRACT_CUP.value:
+        target_pos = ee_pos_prev + extraction_distance * extraction_direction
+        target_rot = ee_rot_prev
+        gripper_position = 0.0
+
+    ee_pos_target[tid] = target_pos
+    ee_rot_target[tid] = target_rot[:4]
+    if use_hermite:
+        t2 = raw_t * raw_t
+        t3 = t2 * raw_t
+        h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+        h10 = t3 - 2.0 * t2 + raw_t
+        h01 = -2.0 * t3 + 3.0 * t2
+        h11 = t3 - t2
+        ee_pos_target_interpolated[tid] = (
+            h00 * segment_start_pos
+            + h10 * duration * segment_start_velocity
+            + h01 * target_pos
+            + h11 * duration * segment_end_velocity
         )
-
-        ## Make scene, TODO: randomization
-        self.make_scene(cluster_offset = cluster_offset, 
-                        z_axis_rotation = z_axis_rotation)
-
-        ## Load initial guess
-        self.initial_grasp_guess = load_initial_grasp_pose("grasp_pose.yaml")
-
-        c = self.bullet_client.createConstraint(
-            self.panda, 9, self.panda, 10,
-            jointType=self.bullet_client.JOINT_GEAR,
-            jointAxis=[1, 0, 0],
-            parentFramePosition=[0, 0, 0],
-            childFramePosition=[0, 0, 0]
+    else:
+        ee_pos_target_interpolated[tid] = (
+            interpolation_start_pos * (1.0 - t) + target_pos * t
         )
-        self.bullet_client.changeConstraint(c, gearRatio=-1, erp=0.1, maxForce=100)
+    ee_rot_target_interpolated[tid] = wp.quat_slerp(ee_rot_prev, target_rot, t)[:4]
+    gripper_target[tid, 0] = gripper_position
+    gripper_target[tid, 1] = gripper_position
 
-        index = 0
-        for j in range(self.bullet_client.getNumJoints(self.panda)):
-            self.bullet_client.changeDynamics(self.panda, j, linearDamping=0, angularDamping=0)
-            info = self.bullet_client.getJointInfo(self.panda, j)
-            jointType = info[2]
 
-            if jointType == self.bullet_client.JOINT_PRISMATIC:
-                self.bullet_client.resetJointState(self.panda, j, jointPositions[index])
-                index += 1
-            if jointType == self.bullet_client.JOINT_REVOLUTE:
-                self.bullet_client.resetJointState(self.panda, j, jointPositions[index])
-                index += 1
-        # Home pose and joints
-        self.home_joint = np.array(rp[:7], dtype=float)
-        self.home_ee_pos, self.home_ee_orn = self.get_ee_pose()
-        self.home_ee_pos = np.array(self.home_ee_pos, dtype=float)
-        self.home_ee_orn = np.array(self.home_ee_orn, dtype=float)
+@wp.kernel(enable_backward=False)
+def advance_cup_on_rack_task_kernel(
+    task_time_soft_limits: wp.array[wp.float32],
+    body_q: wp.array[wp.transform],
+    num_bodies_per_world: int,
+    task_idx: wp.array[wp.int32],
+    task_time_elapsed: wp.array[wp.float32],
+    task_init_body_q: wp.array[wp.transform],
+    task_done: wp.array[wp.int32],
+):
+    """Advance on elapsed time, matching the original PyBullet state machine."""
+    tid = wp.tid()
+    idx = task_idx[tid]
+    if task_time_elapsed[tid] >= task_time_soft_limits[idx]:
+        if idx < wp.len(task_time_soft_limits) - 1:
+            task_idx[tid] = idx + 1
+            task_time_elapsed[tid] = 0.0
+            body_start = tid * num_bodies_per_world
+            for index in range(num_bodies_per_world):
+                body_id = body_start + index
+                task_init_body_q[body_id] = body_q[body_id]
+        else:
+            task_done[tid] = 1
 
-        # ========= 状态机 =========
-        self.states = [
-            "home",
-            "approach_mugtree",
-            "approach_manipulated_cup",
-            "move_pregrasp",
-            "open_gripper",
-            "move_grasp",
-            "close_gripper",
-            "extract_cup",
+
+class CupOnRackSim(BaseSimulation):
+    """Batched Newton simulation for removing a mug from a mug tree."""
+
+    def __init__(self, viewer=None, joint_positions=None, **kwargs):
+        if joint_positions is None:
+            joint_positions = CUP_ON_RACK_JOINT_POSITIONS
+        super().__init__(viewer=viewer, joint_positions=joint_positions, **kwargs)
+        for seeds in self.world_randomization_seeds:
+            seeds["cluster_pose"] = seeds["camera_intrinsic"] + 1201
+            seeds["collision_plane_pose"] = seeds["camera_intrinsic"] + 1301
+        self.clusterPoseDRs = [
+            PoseDR(seed=seeds["cluster_pose"])
+            for seeds in self.world_randomization_seeds
         ]
-        self.state_durations = [0.01, 0.5, 1.0, 0.5, 0.1, 1.0, 0.1, 1.0]
+        self.collplaneDRs = [
+            PoseDR(seed=seeds["collision_plane_pose"])
+            for seeds in self.world_randomization_seeds
+        ]
+        self.clusterPoseDR = self.clusterPoseDRs[0]
+        self.collplaneDR = self.collplaneDRs[0]
+        self.safe_grasp_offset = 0.05
+        self.extraction_distance = 0.20
         self.state_idx = 0
-        self.state = self.states[self.state_idx]
-        self.state_t = 0.0
+        self.state = TASK_NAMES[0]
 
-        # target pose, target gripper
-        self.target_pos = None
-        self.target_orn = None
-        self.target_gripper = None
-        self.done = False
+    @staticmethod
+    def _asset_path(path, default_relative):
+        candidate = Path(default_relative) if path is None else Path(path).expanduser()
+        if not candidate.is_absolute():
+            repo_candidate = Path(__file__).resolve().parents[3] / candidate
+            local_candidate = WORLD_SAMPLER_ROOT / candidate
+            candidate = repo_candidate if repo_candidate.exists() else local_candidate
+        candidate = candidate.resolve()
+        if not candidate.exists():
+            raise FileNotFoundError(candidate)
+        return candidate
 
-        # 当前 state 对应的一段轨迹
-        self.motion_start_pos = None
-        self.motion_start_orn = None
-        self.motion_target_pos = None
-        self.motion_target_orn = None
-
-        # 抓取参考
-        self.last_grasp_pose = None
-        self.last_grasp_orn = None
-
-        self.prepare_state(self.state)
-
-    def make_scene(self, cluster_offset = [0.5, 0.0, 0.0], z_axis_rotation = 0.0):
-        self.manipulated_cup_path = "./objects/google_mug/model.obj"
-        self.static_cup_path = "./objects/YCB_mug/textured.obj"
-        self.mug_tree_path = "./objects/mug_tree/mug_tree.obj"
-
-        self.convex_manipulated_cup = coacd_convex_decomposition(self.manipulated_cup_path)
-        self.convex_static_cup = coacd_convex_decomposition(self.static_cup_path)
-        self.convex_mug_tree = coacd_convex_decomposition(self.mug_tree_path)
-
-        self.com_manipulated_cup = get_com(self.manipulated_cup_path)
-        self.com_static_cup = get_com(self.static_cup_path)
-        self.com_mug_tree = get_com(self.mug_tree_path)
-
-        self.bullet_client.loadURDF("./objects/plane/plane.urdf")
-
-        self.mug_tree = load_models(
-            self.bullet_client,
-            visual_mesh_file=self.mug_tree_path,
-            vhacd_mesh_file=self.convex_mug_tree,
-            desired_mass=0.5,
-            position=np.array(cluster_offset),
-            baseOrientation=self.bullet_client.getQuaternionFromEuler([0, 0, z_axis_rotation]),
-            center_of_mass=np.array(self.com_mug_tree),
-            lateral_friction=0.6,
-        )
-
-        self.static_cup = load_models(
-            self.bullet_client,
-            visual_mesh_file=self.static_cup_path,
-            vhacd_mesh_file=self.convex_static_cup,
-            desired_mass=0.5,
-            position=np.array(cluster_offset),
-            baseOrientation=self.bullet_client.getQuaternionFromEuler([0, 0, z_axis_rotation]),
-            center_of_mass=np.array(self.com_static_cup),
-            lateral_friction=0.6,
-        )
-
-        self.manipulated_cup_id = load_models(
-            self.bullet_client,
-            visual_mesh_file=self.manipulated_cup_path,
-            vhacd_mesh_file=self.convex_manipulated_cup,
-            desired_mass=0.5,
-            position=np.array(cluster_offset),
-            baseOrientation=self.bullet_client.getQuaternionFromEuler([0, 0, z_axis_rotation]),
-            center_of_mass=np.array(self.com_manipulated_cup),
-            lateral_friction=0.6,
-        )
-
-        self.waite_scene_stable()
-
-    def waite_scene_stable(self, waite_steps=1000, vel_threshold=0.005):       
-        steps = 0 
-        while steps < waite_steps:
-            self.bullet_client.stepSimulation()
-            steps += 1
-            vel1, ang_vel1 = self.bullet_client.getBaseVelocity(self.static_cup)
-            vel2, ang_vel2 = self.bullet_client.getBaseVelocity(self.manipulated_cup_id)
-
-            speed1 = np.linalg.norm(vel1) + np.linalg.norm(ang_vel1)
-            speed2 = np.linalg.norm(vel2) + np.linalg.norm(ang_vel2)
-
-            if speed1 < vel_threshold and speed2 < vel_threshold:
-                print("Scene stabilized.")
-                return True
-
-
-        print("Warning: Scene did not stabilize within timeout.")
-        return False
-
-    def get_initial_guess_grasp(self):
-        mesh_world_pos, mesh_world_orn = get_true_PositionAndOrientation(self.bullet_client,
-                                                                         self.manipulated_cup_id)
-        grasp_pose, grasp_orn = self.bullet_client.multiplyTransforms(
-            mesh_world_pos,
-            mesh_world_orn,
-            self.initial_grasp_guess["t"], # initial grasp is defined manually
-            self.initial_grasp_guess["quat"],
-        )
-        return np.array(grasp_pose, dtype=float), np.array(grasp_orn, dtype=float)
-    
-    def get_ee_pose(self):
-        link_state = self.bullet_client.getLinkState(
-            self.panda, pandaEndEffectorIndex, computeForwardKinematics=True
-        )
-        return np.array(link_state[4], dtype=float), np.array(link_state[5], dtype=float)
-    
-
-    def set_gripper(self, opening):
-        self.finger_target = float(opening)
-        for i in [9, 10]:
-            self.bullet_client.setJointMotorControl2(
-                self.panda,
-                i,
-                self.bullet_client.POSITION_CONTROL,
-                targetPosition=self.finger_target,
-                force=self.gripper_force,
-            )
-
-    def solve_ik_and_apply(self, target_pos, target_orn):
-        current_q = self.get_current_arm_joints()
-
-        jointPoses = self.bullet_client.calculateInverseKinematics(
-            self.panda,
-            pandaEndEffectorIndex,
-            target_pos.tolist(),
-            target_orn.tolist(),
-            ll, ul, jr, current_q,
-            maxNumIterations=50,
-        )
-        for i in range(pandaNumDofs):
-            self.bullet_client.setJointMotorControl2(
-                self.panda,
-                i,
-                self.bullet_client.POSITION_CONTROL,
-                targetPosition=jointPoses[i],
-                force=self.arm_force,
-            )
-  
-    def setJoint(self, jointPoses):
-        for i in range(pandaNumDofs):
-          self.bullet_client.setJointMotorControl2(
-              self.panda,
-              i,
-              self.bullet_client.POSITION_CONTROL,
-              targetPosition=jointPoses[i],
-              force=self.arm_force,
-          )
-    def get_current_arm_joints(self):
-        q = []
-        for i in range(pandaNumDofs):
-            js = self.bullet_client.getJointState(self.panda, i)
-            q.append(js[0])
-        return q
-
-
-    def prepare_state(self, state):
-        ee_pos, ee_orn = self.get_ee_pose()
-
-        self.motion_start_pos = ee_pos.copy()
-        self.motion_start_orn = ee_orn.copy()
-        self.motion_target_pos = ee_pos.copy()
-        self.motion_target_orn = ee_orn.copy()
-
-        if state == "home":
-            self.motion_target_pos = self.home_ee_pos.copy()
-            self.motion_target_orn = self.home_ee_orn.copy()
-            self.target_gripper = 0.04
-            self.set_gripper(self.target_gripper)
-        
-        elif state == "approach_mugtree":
-            aabbMin, aabbMax = self.bullet_client.getAABB(self.mug_tree)
-            aabbMin = np.array(aabbMin, dtype=float)
-            aabbMax = np.array(aabbMax, dtype=float)
-
-            grasp_pos, grasp_orn = self.get_initial_guess_grasp()
-            grasp_pos = np.array(grasp_pos, dtype=float)
-
-            # 外侧安全距离：离AABB侧面稍微退开一点
-            side_margin = self.safe_approach
-            # 顶部抬高距离：放到AABB最上方再高一点
-            top_margin = 0.05
-
-            # grasp point 到四个侧面的距离
-            dist_to_xmin = abs(grasp_pos[0] - aabbMin[0])
-            dist_to_xmax = abs(aabbMax[0] - grasp_pos[0])
-            dist_to_ymin = abs(grasp_pos[1] - aabbMin[1])
-            dist_to_ymax = abs(aabbMax[1] - grasp_pos[1])
-
-            side_dists = {
-                "xmin": dist_to_xmin,
-                "xmax": dist_to_xmax,
-                "ymin": dist_to_ymin,
-                "ymax": dist_to_ymax,
-            }
-
-            nearest_face = min(side_dists, key=side_dists.get)
-
-            pregrasp_pos = grasp_pos.copy()
-
-            # 先放到“最近侧面”的外侧
-            if nearest_face == "xmin":
-                pregrasp_pos[0] = aabbMin[0] - side_margin
-            elif nearest_face == "xmax":
-                pregrasp_pos[0] = aabbMax[0] + side_margin
-            elif nearest_face == "ymin":
-                pregrasp_pos[1] = aabbMin[1] - side_margin
-            elif nearest_face == "ymax":
-                pregrasp_pos[1] = aabbMax[1] + side_margin
-
-            # 再放到 AABB 顶面上方
-            pregrasp_pos[2] = aabbMax[2] + top_margin
-
-            self.motion_target_pos = pregrasp_pos
-            self.motion_target_orn = self.motion_start_orn
-        
-        elif state == "approach_manipulated_cup":
-            ## get the mug tree center, future grasp pose.
-            ## “沿抓取方向后退”的 pregrasp pose 
-            tree_center, tree_orn = get_COM_PositionAndOrientation(self.bullet_client, 
-                                                                   self.mug_tree)
-            grasp_pos, grasp_orn = self.get_initial_guess_grasp()
-
-            radial = grasp_pos - tree_center
-            radial = radial / np.linalg.norm(radial)
-
-            up = np.array([0.0, 0.0, 1.0], dtype=float)
-
-            alpha = 0.8
-            beta = 0.2
-            v = alpha * radial + beta * up
-            v = v / np.linalg.norm(v)
-
-            pregrasp_pos = grasp_pos + self.safe_approach * v
-
-            self.motion_target_pos = pregrasp_pos
-            self.motion_target_orn = self.motion_start_orn
-
-        elif state == "move_pregrasp":
-            cup_base, _ = get_true_PositionAndOrientation(self.bullet_client, 
-                                                          self.manipulated_cup_id)
-            grasp_pos, grasp_orn = self.get_initial_guess_grasp()
-
-            v = grasp_pos - cup_base
-            v = v / np.linalg.norm(v)
-            pregrasp_pos = grasp_pos + self.safe_grasp_offset * v
-
-            self.motion_target_pos = pregrasp_pos
-            self.motion_target_orn = grasp_orn
-        
-
-        elif state == "open_gripper":
-            self.target_gripper = 0.04
-
-        elif state == "move_grasp":
-            grasp_pos, grasp_orn = self.get_initial_guess_grasp()
-            self.last_grasp_pose = grasp_pos.copy()
-            self.last_grasp_orn = grasp_orn.copy()
-
-            self.motion_target_pos = grasp_pos.copy()
-            self.motion_target_orn = grasp_orn.copy()
-
-        elif state == "close_gripper":
-            self.target_gripper = 0.0
-
-        elif state == "extract_cup":
-            #TODO： 现在这个是基于 grasp pose的，最好改成基于mug tree的树枝方向的
-            if self.last_grasp_pose is None:
-                base_pos, base_orn = self.get_initial_guess_grasp()
+    def _sample_visual_randomization(
+        self,
+        *,
+        randomize_lighting,
+        randomize_image_noise,
+        randomize_camera_intrinsic,
+        randomize_campose,
+        randomize_fisheye_cam,
+        cam_xyz_jit,
+        cam_eul_jit,
+        fisheye_eyz_jit,
+        fisheye_eul_jit,
+        agentview_focal_scale_range,
+        agentview_principal_jit_px,
+        eye_focal_scale_range,
+        eye_principal_jit_px,
+    ):
+        for world_id in range(self.world_count):
+            if randomize_lighting:
+                self.lightingDRs[world_id].sample_lighting_randomization()
             else:
-                base_pos = self.last_grasp_pose.copy()
-                base_orn = self.last_grasp_orn.copy()
+                self.lightingDRs[world_id].reset_to_default()
+            if randomize_image_noise:
+                self.agentviewImgDRs[world_id].sample_image_noise_randomization(
+                    brightness_range=(-16.0, 16.0),
+                    contrast_range=(0.85, 1.18),
+                    gamma_range=(0.85, 1.20),
+                    saturation_range=(0.75, 1.30),
+                    rgb_gain_range=(0.85, 1.15),
+                    gaussian_std_range=(0.0, 3.0),
+                    salt_pepper_prob_range=(0.0, 0.0015),
+                    blur_prob_range=(0.0, 0.12),
+                )
+                self.eyeImgDRs[world_id].sample_image_noise_randomization(
+                    brightness_range=(-20.0, 20.0),
+                    contrast_range=(0.82, 1.22),
+                    gamma_range=(0.82, 1.25),
+                    saturation_range=(0.70, 1.35),
+                    rgb_gain_range=(0.82, 1.18),
+                    gaussian_std_range=(0.0, 3.5),
+                    salt_pepper_prob_range=(0.0, 0.002),
+                    blur_prob_range=(0.0, 0.16),
+                )
+            else:
+                self.agentviewImgDRs[world_id].reset()
+                self.eyeImgDRs[world_id].reset()
+            if randomize_camera_intrinsic:
+                self.agentview_intrinsics[world_id] = self.camIntrinsicDRs[
+                    world_id
+                ].sample_intrinsic_randomization(
+                    self.agentview_base_intrinsic,
+                    agentview_focal_scale_range,
+                    agentview_principal_jit_px,
+                    self.agentview_width,
+                    self.agentview_height,
+                )
+                self.eye_Ks[world_id] = self.camIntrinsicDRs[
+                    world_id
+                ].sample_intrinsic_randomization(
+                    self.eye_base_K,
+                    eye_focal_scale_range,
+                    eye_principal_jit_px,
+                    640,
+                    480,
+                )
+            if randomize_campose:
+                self.extrinsic_cams[world_id] = self.camposeDRs[
+                    world_id
+                ].sample_SE3_randomization(
+                    self.agentview_base_extrinsic_cam[:3, 3],
+                    Rotation.from_matrix(
+                        self.agentview_base_extrinsic_cam[:3, :3]
+                    ).as_quat(),
+                    cam_xyz_jit,
+                    cam_xyz_jit,
+                    cam_xyz_jit,
+                    cam_eul_jit,
+                    cam_eul_jit,
+                    cam_eul_jit,
+                    get_matrix=True,
+                )
+            if randomize_fisheye_cam:
+                self.T_eye_parent_cams[world_id] = self.fisheyeCamDRs[
+                    world_id
+                ].sample_SE3_randomization(
+                    self.T_eye_base_parent_cam[:3, 3],
+                    Rotation.from_matrix(
+                        self.T_eye_base_parent_cam[:3, :3]
+                    ).as_quat(),
+                    fisheye_eyz_jit,
+                    fisheye_eyz_jit,
+                    fisheye_eyz_jit,
+                    fisheye_eul_jit,
+                    fisheye_eul_jit,
+                    fisheye_eul_jit,
+                    get_matrix=True,
+                )
+        self.agentview_intrinsic = self.agentview_intrinsics[0]
+        self.eye_K = self.eye_Ks[0]
+        self.extrinsic_cam = self.extrinsic_cams[0]
+        self.T_eye_parent_cam = self.T_eye_parent_cams[0]
 
-            move_dir_world = np.array(
-                self.bullet_client.multiplyTransforms(
-                    [0, 0, 0],
-                    base_orn.tolist(),
-                    [0.0, -1.0, 0.0],   # local -x = local y rotated +90deg around local z
-                    [0, 0, 0, 1],
-                )[0],
-                dtype=float,
+    def make_scene(
+        self,
+        env_mesh_path="data/background/repaired_table/tabletop.obj",
+        manipulated_cup_path=None,
+        static_cup_path=None,
+        mug_tree_path=None,
+        initial_grasp_path=None,
+        cluster_offset=(0.4, 0.0, 0.0),
+        z_axis_rotation=0.0,
+        randomize_cluster_pose=True,
+        cluster_x_jit=0.03,
+        cluster_y_jit=0.06,
+        cluster_z_jit=0.0,
+        cluster_z_eul_jit=math.pi / 4.0,
+        safe_approach=0.10,
+        safe_grasp_offset=0.05,
+        cup_radial_blend=0.25,
+        extraction_distance=0.20,
+        settle_steps=600,
+        settle_linear_velocity_threshold=0.005,
+        settle_angular_velocity_threshold=0.05,
+        settle_consecutive_steps=5,
+        randomize_lighting=True,
+        randomize_campose=True,
+        cam_xyz_jit=0.01,
+        cam_eul_jit=0.005,
+        randomize_fisheye_cam=True,
+        fisheye_eyz_jit=0.005,
+        fisheye_eul_jit=0.002,
+        randomize_camera_intrinsic=True,
+        agentview_focal_scale_range=(0.80, 1.25),
+        agentview_principal_jit_px=8.0,
+        eye_focal_scale_range=(0.82, 1.22),
+        eye_principal_jit_px=8.0,
+        randomize_image_noise=True,
+        randomize_object_color=True,
+        object_color_mode="bounded",
+        object_color_strength=0.35,
+        randomize_robot_texture=True,
+        robot_texture_patterns=("checkers", "gradient", "noise", "plain"),
+        robot_texture_size=128,
+        robot_texture_per_link=True,
+        robot_texture_specular_range=(0.02, 0.25),
+        robot_original_texture_prob=0.10,
+        randomize_skybox=True,
+        skybox_texture_patterns=("checkers", "gradient", "noise", "plain"),
+        skybox_texture_size=256,
+        randomize_plane_height=True,
+        plane_height_jit=0.003,
+        sdf_max_resolution=128,
+        sdf_narrow_band_range=(-0.01, 0.01),
+        sdf_margin=0.005,
+        sdf_texture_format="uint16",
+        sdf_cache_dir="~/.cache/fpsa_newton/sdf",
+        object_contact_voxel_resolution=(3, 3, 2),
+        rack_contact_voxel_resolution=(4, 4, 5),
+        rigid_contact_max_per_world=192,
+        **_unused,
+    ):
+        init_start = time.perf_counter()
+        self.safe_approach = float(safe_approach)
+        self.safe_grasp_offset = float(safe_grasp_offset)
+        self.cup_radial_blend = float(cup_radial_blend)
+        self.extraction_distance = float(extraction_distance)
+        self.settle_max_steps = max(0, int(settle_steps))
+        self.settle_linear_velocity_threshold = float(
+            settle_linear_velocity_threshold
+        )
+        self.settle_angular_velocity_threshold = float(
+            settle_angular_velocity_threshold
+        )
+        self.settle_consecutive_steps = int(settle_consecutive_steps)
+        self.object_contact_voxel_resolution = tuple(
+            map(int, object_contact_voxel_resolution)
+        )
+        self.rack_contact_voxel_resolution = tuple(
+            map(int, rack_contact_voxel_resolution)
+        )
+        self.rigid_contact_max_per_world = int(rigid_contact_max_per_world)
+
+        if abs(float(cluster_z_eul_jit)) > math.pi / 4.0 + 1.0e-8:
+            raise ValueError(
+                "cluster yaw randomization must stay within [-45, 45] degrees"
+            )
+        if not self.safe_approach > self.safe_grasp_offset > 0.0:
+            raise ValueError(
+                "approach offsets must satisfy safe_approach > "
+                "safe_grasp_offset > 0"
+            )
+        if not 1.0 >= self.cup_radial_blend >= 0.0:
+            raise ValueError(
+                "cup_radial_blend must stay within [0, 1]"
+            )
+        if (
+            self.settle_linear_velocity_threshold < 0.0
+            or self.settle_angular_velocity_threshold < 0.0
+        ):
+            raise ValueError("settle velocity thresholds must be non-negative")
+        if self.settle_consecutive_steps < 1:
+            raise ValueError("settle_consecutive_steps must be positive")
+        if min(self.object_contact_voxel_resolution) < 1:
+            raise ValueError("object_contact_voxel_resolution must be positive")
+        if min(self.rack_contact_voxel_resolution) < 1:
+            raise ValueError("rack_contact_voxel_resolution must be positive")
+
+        manipulated_cup_path = self._asset_path(
+            manipulated_cup_path, "objects/google_mug/model.obj"
+        )
+        static_cup_path = self._asset_path(
+            static_cup_path, "objects/YCB_mug/textured.obj"
+        )
+        mug_tree_path = self._asset_path(
+            mug_tree_path, "objects/mug_tree/mug_tree.obj"
+        )
+        initial_grasp_path = self._asset_path(
+            initial_grasp_path, "objects/google_mug/grasp_pose.yaml"
+        )
+        env_mesh_path = (
+            None
+            if env_mesh_path is None
+            else self._asset_path(env_mesh_path, env_mesh_path)
+        )
+        self.manipulated_cup_path = str(manipulated_cup_path)
+        self.static_cup_path = str(static_cup_path)
+        self.mug_tree_path = str(mug_tree_path)
+        self.initial_grasp_path = str(initial_grasp_path)
+
+        self._sample_visual_randomization(
+            randomize_lighting=randomize_lighting,
+            randomize_image_noise=randomize_image_noise,
+            randomize_camera_intrinsic=randomize_camera_intrinsic,
+            randomize_campose=randomize_campose,
+            randomize_fisheye_cam=randomize_fisheye_cam,
+            cam_xyz_jit=cam_xyz_jit,
+            cam_eul_jit=cam_eul_jit,
+            fisheye_eyz_jit=fisheye_eyz_jit,
+            fisheye_eul_jit=fisheye_eul_jit,
+            agentview_focal_scale_range=agentview_focal_scale_range,
+            agentview_principal_jit_px=agentview_principal_jit_px,
+            eye_focal_scale_range=eye_focal_scale_range,
+            eye_principal_jit_px=eye_principal_jit_px,
+        )
+
+        mesh_kwargs = dict(
+            device=self.device,
+            max_resolution=sdf_max_resolution,
+            narrow_band_range=sdf_narrow_band_range,
+            margin=sdf_margin,
+            texture_format=sdf_texture_format,
+            cache_dir=sdf_cache_dir,
+            load_texture=True,
+        )
+        manipulated_mesh = load_newton_mesh_with_sdf(
+            manipulated_cup_path, **mesh_kwargs
+        )
+        static_mesh = load_newton_mesh_with_sdf(static_cup_path, **mesh_kwargs)
+        rack_mesh = load_newton_mesh_with_sdf(mug_tree_path, **mesh_kwargs)
+        env_mesh = (
+            load_newton_mesh(
+                env_mesh_path,
+                compute_inertia=False,
+                is_solid=False,
+                color=(1.0, 1.0, 1.0),
+                load_texture=True,
+            )
+            if env_mesh_path is not None
+            else None
+        )
+        grasp = load_grasp_pose(initial_grasp_path)
+        self.pregrasp_finger_position = float(
+            np.clip(0.5 * grasp["pregrasp_opening"], 0.0, PANDA_OPEN_POSITION)
+        )
+
+        robot_builder = self.build_franka(robot_base_pos=self.offset)
+        self._robot_visual_geometry_cache = {}
+        self._skybox_mesh_templates = {}
+        for shape_id, body_id in enumerate(robot_builder.shape_body):
+            if body_id in self.robot_gripper_body_indices and (
+                robot_builder.shape_flags[shape_id]
+                & newton.ShapeFlags.COLLIDE_SHAPES
+            ):
+                robot_builder.shape_gap[shape_id] = 0.001
+
+        robot_visual_link_ids = [
+            robot_builder.shape_body[shape_id]
+            for shape_id in range(robot_builder.shape_count)
+            if robot_builder.shape_flags[shape_id] & newton.ShapeFlags.VISIBLE
+        ]
+        robot_texture_cfgs = []
+        for world_id in range(self.world_count):
+            cfg = None
+            if randomize_robot_texture:
+                cfg = self.robotTextureDRs[world_id].sample_robot_textures(
+                    robot_visual_link_ids,
+                    patterns=robot_texture_patterns,
+                    texture_size=robot_texture_size,
+                    per_link=robot_texture_per_link,
+                    specular_range=robot_texture_specular_range,
+                    original_texture_prob=robot_original_texture_prob,
+                )
+            robot_texture_cfgs.append(cfg)
+
+        base_pos = np.asarray(cluster_offset, dtype=np.float32)
+        base_quat = Rotation.from_euler(
+            "xyz", (0.0, 0.0, z_axis_rotation)
+        ).as_quat().astype(np.float32)
+        cluster_positions = []
+        cluster_quaternions = []
+        ground_heights = []
+        for world_id in range(self.world_count):
+            if randomize_cluster_pose:
+                position, quaternion = self.clusterPoseDRs[
+                    world_id
+                ].sample_SE3_randomization(
+                    base_pos,
+                    base_quat,
+                    cluster_x_jit,
+                    cluster_y_jit,
+                    cluster_z_jit,
+                    None,
+                    None,
+                    cluster_z_eul_jit,
+                )
+            else:
+                position, quaternion = base_pos.copy(), base_quat.copy()
+            cluster_positions.append(np.asarray(position, dtype=np.float32))
+            cluster_quaternions.append(np.asarray(quaternion, dtype=np.float32))
+            if randomize_plane_height:
+                ground_pos = self.collplaneDRs[world_id].sample_pos_randomization(
+                    (0.0, 0.0, 0.0), z_jitter_range=plane_height_jit
+                )
+                ground_heights.append(float(ground_pos[2]))
+            else:
+                ground_heights.append(0.0)
+        self.cluster_positions = np.stack(cluster_positions)
+        self.cluster_quaternions = np.stack(cluster_quaternions)
+        self.ground_heights = np.asarray(ground_heights, dtype=np.float32)
+
+        rack_vertices = np.asarray(rack_mesh.vertices, dtype=np.float32)
+        rack_bounds = np.stack(
+            [rack_vertices.min(axis=0), rack_vertices.max(axis=0)]
+        )
+        rack_center_local = rack_bounds.mean(axis=0)
+
+        scene = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(scene)
+        object_local_indices = []
+        rack_local_indices = []
+        static_local_indices = []
+        initial_cup_positions = []
+        grasp_local_rotations = []
+        grasp_local_positions = []
+        cup_approach_directions = []
+        pregrasp_directions = []
+        self.object_shape_indices = {
+            "mug_tree": [],
+            "static_cup": [],
+            "manipulated_cup": [],
+        }
+        ground_cfg = newton.ModelBuilder.ShapeConfig(
+            density=0.0,
+            mu=0.6,
+            mu_torsional=0.0005,
+            mu_rolling=0.00001,
+            is_visible=False,
+        )
+        fixed_cfg = newton.ModelBuilder.ShapeConfig(
+            density=500.0,
+            mu=0.5,
+            mu_torsional=0.0005,
+            mu_rolling=0.00001,
+            margin=0.0,
+            gap=0.001,
+            restitution=0.0,
+            is_visible=True,
+        )
+        dynamic_cfg = newton.ModelBuilder.ShapeConfig(
+            density=500.0,
+            mu=0.5,
+            mu_torsional=0.0005,
+            mu_rolling=0.00001,
+            margin=0.0,
+            gap=0.001,
+            restitution=0.0,
+            is_visible=True,
+        )
+
+        for world_id in range(self.world_count):
+            scene.begin_world()
+            world_body_start = scene.body_count
+            robot_shape_start = scene.shape_count
+            scene.add_builder(robot_builder)
+            world_gripper_shapes = [
+                robot_shape_start + shape_id
+                for shape_id, body_id in enumerate(robot_builder.shape_body)
+                if body_id in self.robot_gripper_body_indices
+                and robot_builder.shape_flags[shape_id]
+                & newton.ShapeFlags.COLLIDE_SHAPES
+            ]
+            texture_cfg = robot_texture_cfgs[world_id]
+            if texture_cfg is not None and texture_cfg["mode"] == "procedural":
+                self._apply_robot_textures_to_builder(
+                    scene, robot_builder, robot_shape_start, texture_cfg
+                )
+            if randomize_skybox:
+                self._add_randomized_skybox(
+                    scene,
+                    world_id,
+                    skybox_texture_patterns,
+                    skybox_texture_size,
+                )
+            if env_mesh is not None:
+                visual_cfg = newton.ModelBuilder.ShapeConfig(
+                    density=0.0,
+                    has_shape_collision=False,
+                    has_particle_collision=False,
+                    collision_group=0,
+                    is_visible=True,
+                )
+                scene.add_shape_mesh(
+                    -1,
+                    mesh=env_mesh,
+                    xform=wp.transform(
+                        wp.vec3(0.0, 0.0, -0.005), wp.quat_identity()
+                    ),
+                    cfg=visual_cfg,
+                    color=(1.0, 1.0, 1.0),
+                    label="background",
+                )
+
+            position = cluster_positions[world_id]
+            quaternion = cluster_quaternions[world_id]
+            transform = wp.transform(wp.vec3(*position), wp.quat(*quaternion))
+            rotation = Rotation.from_quat(quaternion)
+            rack_color = static_color = manipulated_color = (1.0, 1.0, 1.0)
+            if randomize_object_color:
+                randomizer = self.objectColorDRs[world_id]
+                rack_color = randomizer.sample_color(
+                    (0.55, 0.34, 0.18),
+                    mode=object_color_mode,
+                    strength=object_color_strength,
+                )
+                static_color = randomizer.sample_color(
+                    (0.78, 0.78, 0.78),
+                    mode=object_color_mode,
+                    strength=object_color_strength,
+                )
+                manipulated_color = randomizer.sample_color(
+                    (0.85, 0.85, 0.85),
+                    mode=object_color_mode,
+                    strength=object_color_strength,
+                )
+
+            rack_body = scene.add_link(label="mug_tree")
+            rack_joint = scene.add_joint_fixed(
+                -1,
+                rack_body,
+                parent_xform=transform,
+                label="mug_tree_fixed",
+            )
+            scene.add_articulation([rack_joint])
+            rack_local_indices.append(rack_body - world_body_start)
+            rack_shape = scene.add_shape_mesh(
+                rack_body,
+                mesh=rack_mesh,
+                cfg=fixed_cfg,
+                color=tuple(map(float, rack_color)),
+                label="mug_tree_sdf",
+            )
+            self.object_shape_indices["mug_tree"].append(rack_shape)
+
+            static_body = scene.add_link(label="static_cup")
+            static_joint = scene.add_joint_fixed(
+                -1,
+                static_body,
+                parent_xform=transform,
+                label="static_cup_fixed",
+            )
+            scene.add_articulation([static_joint])
+            static_local_indices.append(static_body - world_body_start)
+            static_shape = scene.add_shape_mesh(
+                static_body,
+                mesh=static_mesh,
+                cfg=fixed_cfg,
+                color=tuple(map(float, static_color)),
+                label="static_cup_sdf",
+            )
+            self.object_shape_indices["static_cup"].append(static_shape)
+
+            object_body = scene.add_body(
+                xform=transform, label="manipulated_cup"
+            )
+            object_local_indices.append(object_body - world_body_start)
+            initial_cup_positions.append(position)
+            object_shape = scene.add_shape_mesh(
+                object_body,
+                mesh=manipulated_mesh,
+                cfg=dynamic_cfg,
+                color=tuple(map(float, manipulated_color)),
+                label="manipulated_cup_sdf",
+            )
+            self.object_shape_indices["manipulated_cup"].append(object_shape)
+
+            grasp_local = np.asarray(grasp["t"], dtype=np.float32)
+            grasp_world = position + rotation.apply(grasp_local)
+            rack_center = position + rotation.apply(rack_center_local)
+            radial = grasp_world - rack_center
+            radial[2] = 0.0
+            if np.linalg.norm(radial) < 1.0e-6:
+                radial = rotation.apply(np.asarray([1.0, 0.0, 0.0]))
+            radial /= np.linalg.norm(radial)
+            pregrasp = grasp_world - position
+            pregrasp /= max(np.linalg.norm(pregrasp), 1.0e-6)
+            cup_approach = (
+                self.cup_radial_blend * radial
+                + (1.0 - self.cup_radial_blend) * pregrasp
+            )
+            cup_approach /= max(np.linalg.norm(cup_approach), 1.0e-6)
+
+            grasp_local_positions.append(wp.vec3(*grasp_local))
+            grasp_local_rotations.append(
+                np.asarray(grasp["quat"], dtype=np.float32)
+            )
+            cup_approach_directions.append(cup_approach)
+            pregrasp_directions.append(pregrasp)
+
+            ground_shape = scene.add_ground_plane(
+                height=ground_heights[world_id],
+                cfg=ground_cfg,
+                color=None,
+                label="ground",
+            )
+            for shape_id in world_gripper_shapes:
+                scene.add_shape_collision_filter_pair(shape_id, ground_shape)
+            scene.end_world()
+
+        self.object_body_index = int(object_local_indices[0])
+        self.rack_body_index = int(rack_local_indices[0])
+        self.static_cup_body_index = int(static_local_indices[0])
+        for indices, name in (
+            (object_local_indices, "manipulated cup"),
+            (rack_local_indices, "mug tree"),
+            (static_local_indices, "static cup"),
+        ):
+            if len(set(indices)) != 1:
+                raise RuntimeError(f"World body layouts differ for {name}")
+        self.grasp_local_positions = wp.array(
+            grasp_local_positions, dtype=wp.vec3, device=self.device
+        )
+        self.grasp_local_position = grasp_local_positions[0]
+        self.grasp_local_rotations = wp.array(
+            grasp_local_rotations, dtype=wp.vec4, device=self.device
+        )
+        self.cup_approach_directions = wp.array(
+            cup_approach_directions, dtype=wp.vec3, device=self.device
+        )
+        self.pregrasp_directions = wp.array(
+            pregrasp_directions, dtype=wp.vec3, device=self.device
+        )
+        self.initial_obj_pos = np.asarray(initial_cup_positions, dtype=np.float32)
+
+        self.finalize(robot_builder, scene)
+        self.scene_settle_result = self.wait_for_scene_stability(
+            max_steps=self.settle_max_steps
+        )
+        wp.copy(self.task_init_body_q, self.state_0.body_q)
+        body_q = self.state_0.body_q.numpy()
+        self.initial_obj_pos = np.asarray(
+            [
+                body_q[
+                    world_id * self.num_bodies_per_world
+                    + self.object_body_index,
+                    :3,
+                ]
+                for world_id in range(self.world_count)
+            ],
+            dtype=np.float32,
+        )
+        self.initial_rack_pos = np.asarray(
+            [
+                body_q[
+                    world_id * self.num_bodies_per_world
+                    + self.rack_body_index,
+                    :3,
+                ]
+                for world_id in range(self.world_count)
+            ],
+            dtype=np.float32,
+        )
+        self.initial_cup_rack_distance = np.linalg.norm(
+            self.initial_obj_pos - self.initial_rack_pos, axis=1
+        )
+        self.mug_tree = self.rack_body_index
+        self.static_cup = self.static_cup_body_index
+        self.manipulated_cup_id = self.object_body_index
+        if self.viewer is not None:
+            self.viewer.set_camera(wp.vec3(1.0, -1.0, 0.75), -25.0, 135.0)
+        if self.verbose:
+            print(
+                f"[Newton init] CupOnRack ready in "
+                f"{time.perf_counter() - init_start:.2f}s "
+                f"(worlds={self.world_count}, "
+                f"settle_steps={self.scene_settle_result['steps_run']})"
             )
 
-            move_dist = 0.2
-            target_pos = base_pos.copy() + move_dist * move_dir_world
+    def get_task_object_velocities(self, world_id=None):
+        """Return linear/angular velocities for every task object."""
+        if world_id is None:
+            world_ids = range(self.world_count)
+        else:
+            world_id = int(world_id)
+            if not 0 <= world_id < self.world_count:
+                raise IndexError(
+                    f"world_id must be in [0, {self.world_count})"
+                )
+            world_ids = (world_id,)
 
-            self.motion_target_pos = target_pos
-            self.motion_target_orn = base_orn.copy()
+        body_qd = self.state_0.body_qd.numpy()
+        body_inv_mass = self.model.body_inv_mass.numpy()
+        objects = (
+            ("mug_tree", self.rack_body_index),
+            ("static_cup", self.static_cup_body_index),
+            ("manipulated_cup", self.object_body_index),
+        )
+        report = []
+        for current_world_id in world_ids:
+            body_start = current_world_id * self.num_bodies_per_world
+            for name, local_body_index in objects:
+                body_id = body_start + local_body_index
+                velocity = np.asarray(body_qd[body_id], dtype=np.float64)
+                linear = velocity[:3]
+                angular = velocity[3:]
+                report.append(
+                    {
+                        "world_id": current_world_id,
+                        "name": name,
+                        "movable": bool(body_inv_mass[body_id] > 0.0),
+                        "linear_velocity": linear.copy(),
+                        "angular_velocity": angular.copy(),
+                        "linear_speed": float(np.linalg.norm(linear)),
+                        "angular_speed": float(np.linalg.norm(angular)),
+                    }
+                )
+        return report
 
-    def switch_to_next_state(self):
-        self.state_idx += 1
-        if self.state_idx >= len(self.states):
-            self.done = True
-            return
+    def wait_for_scene_stability(
+        self,
+        max_steps=None,
+        *,
+        linear_velocity_threshold=None,
+        angular_velocity_threshold=None,
+        consecutive_steps=None,
+        print_velocities=False,
+        raise_on_timeout=True,
+    ):
+        """Advance physics until every movable task object stays below limits.
 
-        self.state = self.states[self.state_idx]
-        self.state_t = 0.0
-        self.prepare_state(self.state)
-        print("state ->", self.state)
-
-    def step(self):
-        self.t += self.control_dt
-        self.state_t += self.control_dt
-
-        duration = self.state_durations[self.state_idx]
-        s = min(self.state_t / duration, 1.0)
-
-        if self.state in ["open_gripper", "close_gripper"]:
-            self.set_gripper(self.target_gripper)
-
-            ee_pos, ee_orn = self.get_ee_pose()
-            self.target_pos = ee_pos.copy()
-            self.target_orn = ee_orn.copy()
-
-        elif self.state in ["home", "approach_mugtree", "approach_manipulated_cup",
-                            "move_pregrasp", "move_grasp", "extract_cup"]:
-            self.target_pos = (1.0 - s) * self.motion_start_pos + s * self.motion_target_pos
-            self.target_orn = quat_slerp(self.motion_start_orn, self.motion_target_orn, s)
-            self.solve_ik_and_apply(self.target_pos, self.target_orn)
-
-        if self.state_t >= duration:
-            self.switch_to_next_state()
-
-        return self.target_pos, self.target_orn
-
-    def collect_observation(self):
+        ``max_steps`` is a hard upper bound, not a fixed settling duration.
+        The method returns as soon as all movable task objects remain below
+        both velocity thresholds for ``consecutive_steps`` frames.
         """
-        TODO: Collect observations for diffusion policy
-        obs = {
-            "agentview_image": (H, W, 3),          # 可选（camera）
-            "robot0_eye_in_hand_image": (H, W, 3),
-            "robot0_eef_pos": (3,),             # 末端位置 xyz
-            "robot0_eef_quat": (4,),            # 末端姿态 quaternion
-            "robot0_gripper_qpos": (2,),        # `手爪开合（两个指）
+        max_steps = (
+            self.settle_max_steps if max_steps is None else int(max_steps)
+        )
+        linear_threshold = (
+            self.settle_linear_velocity_threshold
+            if linear_velocity_threshold is None
+            else float(linear_velocity_threshold)
+        )
+        angular_threshold = (
+            self.settle_angular_velocity_threshold
+            if angular_velocity_threshold is None
+            else float(angular_velocity_threshold)
+        )
+        required_stable_steps = (
+            self.settle_consecutive_steps
+            if consecutive_steps is None
+            else int(consecutive_steps)
+        )
+        if max_steps < 0:
+            raise ValueError("max_steps must be non-negative")
+        if linear_threshold < 0.0 or angular_threshold < 0.0:
+            raise ValueError("velocity thresholds must be non-negative")
+        if required_stable_steps < 1:
+            raise ValueError("consecutive_steps must be positive")
+        if max_steps < required_stable_steps:
+            raise ValueError(
+                "max_steps must be at least consecutive_steps so stability "
+                "can be established"
+            )
+
+        stable_steps = 0
+        report = self.get_task_object_velocities()
+        steps_run = 0
+        for steps_run in range(1, max_steps + 1):
+            if self.graph is not None:
+                wp.capture_launch(self.graph)
+            else:
+                self.simulate()
+            wp.synchronize_device(self.device)
+            report = self.get_task_object_velocities()
+            movable = [item for item in report if item["movable"]]
+            below_limits = all(
+                item["linear_speed"] <= linear_threshold
+                and item["angular_speed"] <= angular_threshold
+                for item in movable
+            )
+            stable_steps = stable_steps + 1 if below_limits else 0
+            if stable_steps >= required_stable_steps:
+                break
+
+        stable = stable_steps >= required_stable_steps
+        if print_velocities:
+            for item in report:
+                linear = np.array2string(
+                    item["linear_velocity"], precision=6, suppress_small=True
+                )
+                angular = np.array2string(
+                    item["angular_velocity"], precision=6, suppress_small=True
+                )
+                print(
+                    f"[scene velocity] world={item['world_id']} "
+                    f"object={item['name']} linear={linear} m/s "
+                    f"|v|={item['linear_speed']:.6e} angular={angular} rad/s "
+                    f"|w|={item['angular_speed']:.6e}"
+                )
+
+        if not stable:
+            fast_objects = [
+                f"world={item['world_id']}:{item['name']}"
+                f"(|v|={item['linear_speed']:.3e}, "
+                f"|w|={item['angular_speed']:.3e})"
+                for item in report
+                if item["movable"]
+                and (
+                    item["linear_speed"] > linear_threshold
+                    or item["angular_speed"] > angular_threshold
+                )
+            ]
+            message = (
+                f"Scene did not stabilize within {max_steps} steps; "
+                + (", ".join(fast_objects) or "stability window was not met")
+            )
+            warnings.warn(message, RuntimeWarning, stacklevel=2)
+            if raise_on_timeout:
+                raise TimeoutError(message)
+
+        return {
+            "stable": stable,
+            "steps_run": steps_run,
+            "stable_steps": stable_steps,
+            "velocities": report,
         }
-        """
-        eef_pos, eef_quat = self.get_ee_pose()
 
-        gripper_qpos = np.array([
-            self.bullet_client.getJointState(self.panda, 9)[0],
-            self.bullet_client.getJointState(self.panda, 10)[0],
-        ], dtype=np.float32)
-
-        agentview = self.get_agentview_image()
-        eye_in_hand = self.get_eye_in_hand_image()
-
-        obs = {
-            "agentview_image": agentview.astype(np.uint8),                  # (H,W,3)
-            "robot0_eye_in_hand_image": eye_in_hand.astype(np.uint8),      # (H,W,3)
-            "robot0_eef_pos": np.asarray(eef_pos, dtype=np.float32),       # (3,)
-            "robot0_eef_quat": np.asarray(eef_quat, dtype=np.float32),     # (4,)
-            "robot0_gripper_qpos": gripper_qpos,                           # (2,)
+    def configure_collision_model(self):
+        resolutions = self.model._shape_voxel_resolution.numpy()
+        label_to_resolution = {
+            "manipulated_cup_sdf": self.object_contact_voxel_resolution,
+            "static_cup_sdf": self.object_contact_voxel_resolution,
+            "mug_tree_sdf": self.rack_contact_voxel_resolution,
         }
-        return obs
-    
-  
-    def collect_action(self):      
-        # 1维 gripper command，开=0.04，关=0.0
-        gripper = np.array([self.target_gripper], dtype=np.float32)
-
-        action = np.concatenate([self.target_pos, self.target_orn, gripper], axis=0).astype(np.float32)
-        return action
-
-
-    def render_camera(self, width, height, view_matrix, proj_matrix):
-        _, _, rgba, _, _ = self.bullet_client.getCameraImage(
-            width=width,
-            height=height,
-            viewMatrix=view_matrix,
-            projectionMatrix=proj_matrix,
-            renderer=self.bullet_client.ER_BULLET_HARDWARE_OPENGL,
-            # lightDirection=[0, -1, 0.8],               
-            # lightColor=[1, 1, 1],                   
-            # lightDistance=3.0,                      
-            # shadow=1,
-        )
-        rgb = np.asarray(rgba, dtype=np.uint8)[..., :3]
-        return rgb
-
-    def get_agentview_image(self, width=224, height=224):
-        target = [0.4, 0.00, 0.2]
-        dist = 1.5
-        yaw = 90 
-        pitch = -45  
-        roll = 0
-        up_axis = 2
-
-        view = self.bullet_client.computeViewMatrixFromYawPitchRoll(
-            cameraTargetPosition=target,
-            distance=dist,
-            yaw=yaw,
-            pitch=pitch,
-            roll=roll,
-            upAxisIndex=up_axis
-        )
-        proj = self.bullet_client.computeProjectionMatrixFOV(
-            fov=60.0,
-            aspect=float(width) / float(height),
-            nearVal=0.01,
-            farVal=3.0
-        )
-        return self.render_camera(width, height, view, proj)
-  
-    def get_eye_in_hand_image(self, width=224, height=224):
-        camera_link = 8  # panda_hand
-
-        link_state = self.bullet_client.getLinkState(
-            self.panda,
-            camera_link,
-            computeForwardKinematics=True
+        for label, resolution in label_to_resolution.items():
+            shape_ids = [
+                index
+                for index, shape_label in enumerate(self.model.shape_label)
+                if shape_label == label
+            ]
+            if len(shape_ids) != self.world_count:
+                raise RuntimeError(
+                    f"Expected one {label} shape per world, got {len(shape_ids)}"
+                )
+            resolutions[shape_ids] = resolution
+        self.model._shape_voxel_resolution = wp.array(
+            resolutions, dtype=wp.vec3i, device=self.device
         )
 
-        link_pos = np.array(link_state[4], dtype=np.float32)
-        link_quat = np.array(link_state[5], dtype=np.float32)
+    def setup_tasks(self):
+        self.task_schedule = wp.array(
+            list(CupOnRackTask), dtype=wp.int32, device=self.device
+        )
+        self.task_time_soft_limits = wp.array(
+            TASK_DURATIONS, dtype=wp.float32, device=self.device
+        )
+        self.task_idx = wp.zeros(
+            self.world_count, dtype=wp.int32, device=self.device
+        )
+        self.task_time_elapsed = wp.zeros(
+            self.world_count, dtype=wp.float32, device=self.device
+        )
+        self.task_done = wp.zeros(
+            self.world_count, dtype=wp.int32, device=self.device
+        )
+        self.task_init_body_q = wp.clone(self.state_0.body_q)
+        self.ee_pos_target = wp.zeros(
+            self.world_count, dtype=wp.vec3, device=self.device
+        )
+        self.ee_pos_target_interpolated = wp.zeros(
+            self.world_count, dtype=wp.vec3, device=self.device
+        )
+        self.ee_rot_target = wp.zeros(
+            self.world_count, dtype=wp.vec4, device=self.device
+        )
+        self.ee_rot_target_interpolated = wp.zeros(
+            self.world_count, dtype=wp.vec4, device=self.device
+        )
+        self.gripper_state_target = wp.zeros(
+            (self.world_count, PANDA_GRIPPER_DOF_COUNT),
+            dtype=wp.float32,
+            device=self.device,
+        )
+        self.gripper_target_interpolated = self.gripper_state_target
 
-        rot = np.array(
-            self.bullet_client.getMatrixFromQuaternion(link_quat),
-            dtype=np.float32
-        ).reshape(3, 3)
-
-        # camera mounting
-        local_offset = np.array([
-            0.05,     # 相机在 wrist 上方5cm
-            0.0,     
-            0.05     # 相机在wrist前方1cm
-        ], dtype=np.float32)
-
-        cam_pos = link_pos + rot @ local_offset
-        # self.visualize_camera(cam_pos)
-        # 相机lookat方向
-        cam_forward = rot @ np.array([0, 0, 1], dtype=np.float32)
-        cam_up = rot @ np.array([0, -1, 0], dtype=np.float32)
-
-        target = cam_pos + 0.2 * cam_forward
-
-        view = self.bullet_client.computeViewMatrix(
-            cameraEyePosition=cam_pos.tolist(),
-            cameraTargetPosition=target.tolist(),
-            cameraUpVector=cam_up.tolist()
+    def set_joint_targets(self):
+        wp.launch(
+            set_cup_on_rack_target_pose_kernel,
+            dim=self.world_count,
+            inputs=[
+                self.task_schedule,
+                self.task_time_soft_limits,
+                self.task_idx,
+                self.task_time_elapsed,
+                self.frame_dt,
+                self.task_init_body_q,
+                self.state_0.body_q,
+                self.object_body_index,
+                self.grasp_local_positions,
+                self.grasp_local_rotations,
+                self.cup_approach_directions,
+                self.pregrasp_directions,
+                self.safe_approach,
+                self.safe_grasp_offset,
+                self.extraction_distance,
+                self.pregrasp_finger_position,
+                self.home_positions,
+                self.home_rotations,
+                self.ee_index,
+                self.ee_local_transform,
+                self.num_bodies_per_world,
+            ],
+            outputs=[
+                self.ee_pos_target,
+                self.ee_pos_target_interpolated,
+                self.ee_rot_target,
+                self.ee_rot_target_interpolated,
+                self.gripper_state_target,
+            ],
+            device=self.device,
+        )
+        self.pos_obj.set_target_positions(self.ee_pos_target_interpolated)
+        self.rot_obj.set_target_rotations(self.ee_rot_target_interpolated)
+        if self.graph_ik is not None:
+            wp.capture_launch(self.graph_ik)
+        else:
+            self.ik_solver.step(
+                self.joint_q_ik, self.joint_q_ik, iterations=self.ik_iters
+            )
+        joint_targets = self.control.joint_target_q.reshape(
+            (self.world_count, -1)
+        )
+        wp.copy(
+            joint_targets[:, :PANDA_ARM_DOF_COUNT],
+            self.joint_q_ik[:, :PANDA_ARM_DOF_COUNT],
+        )
+        wp.launch(
+            apply_gripper_target_kernel,
+            dim=self.world_count,
+            inputs=[self.gripper_state_target],
+            outputs=[joint_targets],
+            device=self.device,
+        )
+        wp.launch(
+            advance_cup_on_rack_task_kernel,
+            dim=self.world_count,
+            inputs=[
+                self.task_time_soft_limits,
+                self.state_0.body_q,
+                self.num_bodies_per_world,
+            ],
+            outputs=[
+                self.task_idx,
+                self.task_time_elapsed,
+                self.task_init_body_q,
+                self.task_done,
+            ],
+            device=self.device,
         )
 
-        proj = self.bullet_client.computeProjectionMatrixFOV(
-            fov= 160.0,
-            aspect=float(width) / float(height),
-            nearVal=0.001,
-            farVal=2.0
-        )
+    def refresh_status(self):
+        task_index = int(self.task_idx.numpy()[0])
+        self.state_idx = task_index
+        new_state = TASK_NAMES[task_index]
+        if new_state != self.state:
+            self.state = new_state
+            if self.verbose:
+                print(f"state -> {self.state}")
+        self.done = bool(np.all(self.task_done.numpy()))
 
-        return self.render_camera(width, height, view, proj)
-    
-    def visualize_camera(self, pos_to_visualize):
+    def get_object_poses(self, world_id=0):
+        body_q = self.state_0.body_q.numpy()
+        start = int(world_id) * self.num_bodies_per_world
+
+        def pose(local_index):
+            transform = body_q[start + local_index]
+            return transform[:3].copy(), transform[3:7].copy()
+
+        return {
+            "mug_tree": pose(self.rack_body_index),
+            "static_cup": pose(self.static_cup_body_index),
+            "manipulated_cup": pose(self.object_body_index),
+        }
+
+    def is_successes(
+        self,
+        height_threshold=0.1,
+        dist_threshold=0.1,
+    ):
+        """Return success per world for the remove-cup-from-tree task.
+
+        Success matches the original PyBullet definition: the cup is above the
+        absolute height threshold, is far enough from the mug-tree origin, and
+        is currently in contact with the Panda.
         """
-        use a red sphere to visualize given pose
-        """
-        radius = 0.01  # 1cm 小球
+        body_q = self.state_0.body_q.numpy()
+        starts = np.arange(self.world_count, dtype=np.int64)
+        starts *= self.num_bodies_per_world
+        cup_positions = body_q[starts + self.object_body_index, :3]
+        rack_positions = body_q[starts + self.rack_body_index, :3]
+        lifted = cup_positions[:, 2] > float(height_threshold)
+        far_enough = (
+            np.linalg.norm(cup_positions - rack_positions, axis=1)
+            > float(dist_threshold)
+        )
+        grasped = self.get_robot_object_contact_mask(self.object_body_index)
+        return lifted & far_enough & grasped
 
-        visual_shape = self.bullet_client.createVisualShape(
-            shapeType=self.bullet_client.GEOM_SPHERE,
-            radius=radius,
-            rgbaColor=[1, 0, 0, 1]  # 红色
+    def is_success(
+        self,
+        height_threshold=0.1,
+        dist_threshold=0.1,
+        world_id=0,
+    ):
+        return bool(
+            self.is_successes(
+                height_threshold=height_threshold,
+                dist_threshold=dist_threshold,
+            )[int(world_id)]
         )
 
-        # 创建一个纯视觉 object（无碰撞）
-        self.camera_marker = self.bullet_client.createMultiBody(
-            baseMass=0,
-            baseVisualShapeIndex=visual_shape,
-            basePosition=pos_to_visualize.tolist()
-        )
+    def get_policy_successes(self):
+        return self.is_successes()
 
-    def is_success(self, height_threshold=0.1, dist_threshold=0.1):
-        """
-        判断任务是否成功：
-        1. 杯子被抬起（高度变化）
-        2. 杯子远离 mug tree
-        """
 
-        # 当前杯子位置
-        cup_pos, _ = get_true_PositionAndOrientation(
-            self.bullet_client, self.manipulated_cup_id
-        )
-
-        # mug tree 中心
-        tree_pos, _ = get_COM_PositionAndOrientation(
-            self.bullet_client, self.mug_tree
-        )
-
-        contacts = self.bullet_client.getContactPoints(
-            bodyA=self.panda,
-            bodyB=self.manipulated_cup_id
-        )
-
-        grasped = len(contacts) > 0
-
-        cup_pos = np.array(cup_pos)
-        tree_pos = np.array(tree_pos)
-
-        # 条件1：高度变高（被拿起）
-        lifted = cup_pos[2] > height_threshold
-
-        # 条件2：远离 rack
-        far_enough = np.linalg.norm(cup_pos - tree_pos) > dist_threshold
-
-        return lifted and far_enough and grasped
+CupOnRackSimulation = CupOnRackSim
