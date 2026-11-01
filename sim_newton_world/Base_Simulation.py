@@ -413,7 +413,7 @@ class BaseSimulation:
             ):
                 continue
             # gripper lateral friction
-            builder.shape_material_mu[shape_index] = 50.0
+            builder.shape_material_mu[shape_index] = 3.0
             # gripper torsional friction
             builder.shape_material_mu_torsional[shape_index] = 0.005
             # gripper rolling friction

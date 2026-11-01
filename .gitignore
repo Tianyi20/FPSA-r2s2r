@@ -5,7 +5,7 @@ data/background/recon_background_raw.ply
 data/background/recon_background_simplied.ply
 fpsa_aug_outputs
 franka_standalone/collected_data/
-sim_newton_world/source_worlds/WorldSampler/dataset/CupOnRack
+sim_newton_world/source_worlds/WorldSampler/dataset
 # Checkpoints / large model artifacts
 *.ckpt
 *.pth

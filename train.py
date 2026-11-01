@@ -3,6 +3,10 @@ Usage:
 Training:
 python train.py --config-name=FPSA_AgentOnly_workspace
 python train.py --config-name=FPSA_FishEye_workspace
+
+if wandb server is down, run with logging.mode=offline to avoid errors:
+python train.py --config-name=FPSA_FishEye_workspace   logging.mode=offline
+
 """
 
 import sys

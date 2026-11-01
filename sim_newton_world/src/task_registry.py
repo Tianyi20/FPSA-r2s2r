@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ..Sim_Assembly import AssemblySim
 from ..Sim_PickUp import PickUpSim
+from ..source_worlds.WorldSampler.CupOnRackSim import CupOnRackSim
 
 
 _SIMULATIONS = {
@@ -11,6 +12,8 @@ _SIMULATIONS = {
     "PickUpSim": PickUpSim,
     "Sim_Assembly": AssemblySim,
     "AssemblySim": AssemblySim,
+    "CupOnRackSim": CupOnRackSim,
+    "Sim_CupOnRack": CupOnRackSim,
 }
 
 
@@ -22,4 +25,3 @@ def get_simulation_class(name):
         raise ValueError(
             f"Unsupported Newton simulation {name!r}; choose one of: {supported}"
         ) from exc
-

@@ -15,6 +15,37 @@ TODO： Build on own scene. 我们之前用 pybullet 仿真器搭建了一个 cu
 
 
 
+\section{Problem Definition}
+
+We consider physically consistent world reconstruction from sparse multi-view observations for Real2Sim2Real manipulation. We assume a static tabletop scene composed of multiple rigid objects, where objects exhibit inter-object relations such as support, leaning, containment, and contact. The robot is equipped with few eye-on-base RGB-D cameras and a wrist
+fisheye RGB camera with known camera intrinsics and extrinsics. Given $K$ RGB-D images and corresponding instance masks, $ \mathcal{O}=\{(I_k,S_k)\}_{k=1}^{K},
+$ a multi-view reconstruction model provides initial object meshes and poses
+$\widehat{\mathcal W} = \{(\widehat{M}_i,\widehat{T}_i)\}_{i=1}^{N},$    
+together with a scene graph $\mathcal{G}$ describing inter-object relations. 
+
+Because observations are sparse and reconstruction errors are present, $\widehat{\mathcal W}$ represents only one hypothesis of the underlying physical scene. Our goal is therefore not to recover a single digital twin, but to construct a finite set of world hypotheses $\mathbb{W} = \{\mathcal{W}^{m}\}_{m=1}^{M} $, where
+$
+\mathcal{W}^{m}
+=
+\{(M_i^{m},T_i^{m},c_i^{m},f_i^{m})\}_{i=1}^{N},
+$
+covering uncertainty in object geometry $M_i$, pose $T_i$, center of mass $c_i$, and friction $f_i$.
+% From a Bayesian perspective, $\mathbb{W}$ is a finite Monte Carlo approximation to the physically feasible support of $p(\mathcal{W}\mid\mathcal{O},\mathcal{G})$. 
+To make problem tractable, we use the scene graph $\mathcal{G}$ to organize objects into physically coupled groups and factorize Monte Carlo sampling as
+$
+p(\mathcal{W}\mid\mathcal{O},\mathcal{G})
+=
+\prod_{l=1}^{L}
+p\!\left(
+    \mathcal{W}_{\mathcal{C}_l}
+    \mid
+    \mathcal{O},
+    \mathcal{G},
+    \mathcal{W}_{\mathcal{C}_{<l}}
+\right),
+$
+where $\mathcal{C}_l$ denotes an object or a physically coupled object group. Each hypothesis samples geometry through shape reshaping, together with pose and physical parameters, and is evaluated by physical stability. Under a finite sampling budget, we employ quality-diversity optimization to retain hypotheses that jointly maximize stability and coverage of reconstruction uncertainty. Visual domain randomization is further applied for policy learning, enabling zero-shot transfer to the real scene without real-world fine-tuning.
+
 
 
 ## Tested configuration
