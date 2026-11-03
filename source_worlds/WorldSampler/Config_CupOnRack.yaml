@@ -31,10 +31,10 @@ cuda_collect:
   record_every_n_frames: 12
 make_scene:
   env_mesh_path: data/background/repaired_table/tabletop.obj
-  manipulated_cup_path: sim_newton_world/source_worlds/WorldSampler/objects/google_mug/model.obj
-  static_cup_path: sim_newton_world/source_worlds/WorldSampler/objects/YCB_mug/textured.obj
-  mug_tree_path: sim_newton_world/source_worlds/WorldSampler/objects/mug_tree/mug_tree.obj
-  initial_grasp_path: sim_newton_world/source_worlds/WorldSampler/objects/google_mug/grasp_pose.yaml
+  manipulated_cup_path: objects/google_mug/model.obj
+  static_cup_path: objects/YCB_mug/textured.obj
+  mug_tree_path: objects/mug_tree/mug_tree.obj
+  initial_grasp_path: objects/google_mug/grasp_pose.yaml
   cluster_offset: [0.4, 0.0, 0.0]
   z_axis_rotation: -1.57
   safe_approach: 0.10
