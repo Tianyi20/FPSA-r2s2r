@@ -14,7 +14,7 @@ class LightingDR:
     def default_light_cfg():
         return {
             "num_lights": 1,
-            "lightDirection": [0.0, -1.0, 0.8],
+            "lightDirection": [0.5, 0.3, 1.0],
             "lightColor": [1.0, 1.0, 1.0],
             "lightDistance": 0.8,
             "lightAmbientCoeff": 0.55,

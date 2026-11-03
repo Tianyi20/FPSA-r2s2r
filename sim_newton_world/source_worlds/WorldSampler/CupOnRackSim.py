@@ -2,7 +2,7 @@
 
 This module replaces the original PyBullet scene while reusing the shared
 Newton Panda, calibrated cameras, policy-action API, and domain randomizers.
-The rack and context cup are fixed; the manipulated cup is a dynamic SDF body.
+The rack and both cups are dynamic SDF bodies affected by gravity and contacts.
 """
 
 from __future__ import annotations
@@ -649,16 +649,6 @@ class CupOnRackSim(BaseSimulation):
             mu_rolling=0.00001,
             is_visible=False,
         )
-        fixed_cfg = newton.ModelBuilder.ShapeConfig(
-            density=500.0,
-            mu=0.5,
-            mu_torsional=0.0005,
-            mu_rolling=0.00001,
-            margin=0.0,
-            gap=0.001,
-            restitution=0.0,
-            is_visible=True,
-        )
         dynamic_cfg = newton.ModelBuilder.ShapeConfig(
             density=500.0,
             mu=0.5,
@@ -736,37 +726,29 @@ class CupOnRackSim(BaseSimulation):
                     strength=object_color_strength,
                 )
 
-            rack_body = scene.add_link(label="mug_tree")
-            rack_joint = scene.add_joint_fixed(
-                -1,
-                rack_body,
-                parent_xform=transform,
-                label="mug_tree_fixed",
+            rack_body = scene.add_body(
+                xform=transform,
+                label="mug_tree",
             )
-            scene.add_articulation([rack_joint])
             rack_local_indices.append(rack_body - world_body_start)
             rack_shape = scene.add_shape_mesh(
                 rack_body,
                 mesh=rack_mesh,
-                cfg=fixed_cfg,
+                cfg=dynamic_cfg,
                 color=tuple(map(float, rack_color)),
                 label="mug_tree_sdf",
             )
             self.object_shape_indices["mug_tree"].append(rack_shape)
 
-            static_body = scene.add_link(label="static_cup")
-            static_joint = scene.add_joint_fixed(
-                -1,
-                static_body,
-                parent_xform=transform,
-                label="static_cup_fixed",
+            static_body = scene.add_body(
+                xform=transform,
+                label="static_cup",
             )
-            scene.add_articulation([static_joint])
             static_local_indices.append(static_body - world_body_start)
             static_shape = scene.add_shape_mesh(
                 static_body,
                 mesh=static_mesh,
-                cfg=fixed_cfg,
+                cfg=dynamic_cfg,
                 color=tuple(map(float, static_color)),
                 label="static_cup_sdf",
             )
