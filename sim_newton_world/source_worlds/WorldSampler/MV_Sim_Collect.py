@@ -335,6 +335,8 @@ class MV_Sim(CupOnRackSim):
             pointmaps=pointmaps,
             pointmaps_sam3d=pointmaps_sam3d,
             extrinsics=extrinsics_array,
+            extrinsics_convention=np.asarray("camera_to_world"),
+            scene_coordinate_system=np.asarray("newton_world"),
             intrinsics=intrinsics_array,
             image_files=np.asarray([str(path) for path in image_files]),
             mask_files=np.asarray([json.dumps(paths) for paths in mask_files]),
@@ -347,6 +349,8 @@ class MV_Sim(CupOnRackSim):
             "pointmaps": pointmaps,
             "pointmaps_sam3d": pointmaps_sam3d,
             "extrinsics": extrinsics_array,
+            "extrinsics_convention": "camera_to_world",
+            "scene_coordinate_system": "newton_world",
             "intrinsics": intrinsics_array,
             "image_files": [str(path) for path in image_files],
             "mask_files": mask_files,
@@ -362,8 +366,8 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--output_dir", default="./dataset/ExtractCupOnRack")
     parser.add_argument("--num_views", type=int, default=4)
-    parser.add_argument("--width", type=int, default=640)
-    parser.add_argument("--height", type=int, default=480)
+    parser.add_argument("--width", type=int, default=1280)
+    parser.add_argument("--height", type=int, default=960)
     parser.add_argument("--fov_y", type=float, default=60.0)
     parser.add_argument("--near", type=float, default=0.01)
     parser.add_argument("--far", type=float, default=1.2)
