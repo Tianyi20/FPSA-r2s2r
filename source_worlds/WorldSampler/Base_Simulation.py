@@ -51,7 +51,7 @@ PANDA_DEFAULT_JOINT_POSITIONS = (
     PANDA_OPEN_POSITION,
 )
 PANDA_MJCF_PATH = (
-    Path(__file__).resolve().parents[3]
+    Path(__file__).resolve().parents[2]
     / "data/franka_panda_menagerie/mjx_panda.xml"
 )
 

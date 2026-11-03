@@ -19,32 +19,18 @@ from scipy.spatial.transform import Rotation
 
 import newton
 
-if __package__ in (None, ""):
-    from Base_Simulation import (
-        PANDA_ARM_DOF_COUNT,
-        PANDA_GRIPPER_DOF_COUNT,
-        PANDA_OPEN_POSITION,
-        BaseSimulation,
-    )
-    from VisualDR import PoseDR
-    from src.mesh_utils import (
-        load_grasp_pose,
-        load_newton_mesh,
-        load_newton_mesh_with_sdf,
-    )
-else:
-    from .Base_Simulation import (
-        PANDA_ARM_DOF_COUNT,
-        PANDA_GRIPPER_DOF_COUNT,
-        PANDA_OPEN_POSITION,
-        BaseSimulation,
-    )
-    from .VisualDR import PoseDR
-    from .src.mesh_utils import (
-        load_grasp_pose,
-        load_newton_mesh,
-        load_newton_mesh_with_sdf,
-    )
+from Base_Simulation import (
+    PANDA_ARM_DOF_COUNT,
+    PANDA_GRIPPER_DOF_COUNT,
+    PANDA_OPEN_POSITION,
+    BaseSimulation,
+)
+from VisualDR import PoseDR
+from src.mesh_utils import (
+    load_grasp_pose,
+    load_newton_mesh,
+    load_newton_mesh_with_sdf,
+)
 
 
 WORLD_SAMPLER_ROOT = Path(__file__).resolve().parent
@@ -273,7 +259,7 @@ class CupOnRackSim(BaseSimulation):
     def _asset_path(path, default_relative):
         candidate = Path(default_relative) if path is None else Path(path).expanduser()
         if not candidate.is_absolute():
-            repo_candidate = Path(__file__).resolve().parents[3] / candidate
+            repo_candidate = Path(__file__).resolve().parents[2] / candidate
             local_candidate = WORLD_SAMPLER_ROOT / candidate
             candidate = repo_candidate if repo_candidate.exists() else local_candidate
         candidate = candidate.resolve()

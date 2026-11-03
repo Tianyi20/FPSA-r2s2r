@@ -19,21 +19,10 @@ from PIL import Image
 
 from newton.sensors import SensorCamera
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-    from sim_newton_world.source_worlds.WorldSampler.CupOnRackSim import (
-        CupOnRackSim,
-    )
-    from sim_newton_world.source_worlds.WorldSampler.Base_Simulation import (
-        PANDA_DEFAULT_JOINT_POSITIONS,
-    )
-    from sim_newton_world.src.config import load_config
-    from sim_newton_world.src.mesh_utils import matrix_to_transform
-else:
-    from .CupOnRackSim import CupOnRackSim
-    from .Base_Simulation import PANDA_DEFAULT_JOINT_POSITIONS
-    from .src.config import load_config
-    from .src.mesh_utils import matrix_to_transform
+from CupOnRackSim import CupOnRackSim
+from Base_Simulation import PANDA_DEFAULT_JOINT_POSITIONS
+from src.config import load_config
+from src.mesh_utils import matrix_to_transform
 from utility import (
     build_scene_level_points,
     convert_save_glb,
