@@ -1,0 +1,98 @@
+device: cuda:0
+
+meshes:
+  source: reconstructed  # Switch to pose_optimized when needed.
+  reconstruction_dir: source_worlds/WorldSampler/dataset/ExtractCupOnRack/ExtractCupOnRack_manipulated_cup_mug_tree_static_cup_multiobj_s1a30_s2e30_20261102_213253
+  collision_representation: coacd  # coacd | sdf
+  coacd_threshold: 0.03
+  coacd_preprocess_resolution: 100
+  coacd_max_hull_vertices: 64
+  render_collision_proxies: false
+  sdf_max_resolution: 512
+  sdf_narrow_band_range: [-0.01, 0.01]
+  sdf_margin: 0.005
+  sdf_texture_format: uint16
+  sdf_cache_dir: ~/.cache/fpsa_newton/sdf
+
+scene_graph:
+  graph_path: source_worlds/WorldSampler/dataset/ExtractCupOnRack/scene_graph_artifacts/scene_graph_vlm.json
+  optimization_plan_path: source_worlds/WorldSampler/dataset/ExtractCupOnRack/scene_graph_artifacts/optimization_plan.json
+
+search:
+  default:
+    translation: [0.02, 0.02, 0.02]
+    rotation_deg: [10.0, 10.0, 10.0]
+    com_fraction: [0.12, 0.12, 0.12]
+    friction: [0.2, 1.5]
+  mug_tree:
+    translation: [0.02, 0.02, 0.03]
+    rotation_deg: [6.0, 6.0, 10.0]
+  manipulated_cup:
+    translation: [0.025, 0.025, 0.025]
+    rotation_deg: [15.0, 15.0, 15.0]
+  static_cup:
+    translation: [0.025, 0.025, 0.025]
+    rotation_deg: [15.0, 15.0, 15.0]
+
+shape:
+  density: 500.0
+  restitution: 0.0
+  margin: 0.0
+  gap: 0.001
+  mu_torsional: 0.0005
+  mu_rolling: 0.00001
+  ground_friction: 0.6
+  contact_voxel_resolution: [4, 4, 4]
+
+simulation:
+  fps: 60
+  sim_substeps: 10
+  duration: 2.0
+  gravity: [0.0, 0.0, -9.81]
+  iterations: 40
+  line_search_iterations: 100
+  nconmax: 1000
+  njmax: 2000
+  impratio: 1000.0
+  rigid_contact_max_per_world: 1024
+  collision_max_triangle_pairs_per_world: 8192
+
+objective:
+  linear_scale_default: 0.05
+  angular_scale_default: 0.5
+  rotation_weight: 1.0
+  object_weights:
+    mug_tree: 1.0
+    manipulated_cup: 1.0
+    static_cup: 1.0
+
+diversity:
+  relative_poses:
+    - object: manipulated_cup
+      reference: mug_tree
+
+qd:
+  seed: 42
+  iterations: 30
+  emitters: 4
+  batch_size: 512
+  centroids: 256
+  centroid_samples: 20000
+  sigma0: 0.15
+  seed_spread: 0.2
+  parent_elites: 8
+
+validation:
+  enabled: true
+  duration: 1.0
+  tail_duration: 0.25
+  sample_stride: 10
+  batch_size: 16
+  max_penetration: 0.005
+  max_linear_speed: 0.01
+  max_angular_speed: 0.1
+  max_position_drift: 0.005
+  max_rotation_drift_deg: 2.0
+  min_contact_persistence: 0.8
+  contact_distance: 0.002
+  required_relation_types: [stack, hanging]
