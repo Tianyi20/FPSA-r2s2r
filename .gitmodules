@@ -4,3 +4,6 @@
 [submodule "FPSA/slippage-preserving-reshaping"]
 	path = FPSA/slippage-preserving-reshaping
 	url = https://github.com/Tianyi20/slippage-preserving-reshaping.git
+[submodule "MV-SAM3D"]
+	path = MV-SAM3D
+	url = https://github.com/Tianyi20/MV_SAM3D.git
