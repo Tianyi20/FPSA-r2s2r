@@ -35,6 +35,7 @@ from sim_newton_world.PhysicsDR.core import (  # noqa: E402
     MeshConfig,
     ShapeConfig,
     SolverConfig,
+    sam3d_local_vertices,
     wp_transform,
 )
 from sim_newton_world.src.config import load_config  # noqa: E402
@@ -263,15 +264,13 @@ def load_or_build_coacd(
 def newton_sdf_mesh(
     mesh: trimesh.Trimesh,
     *,
-    pivot: np.ndarray,
     name: str,
     mesh_config: MeshConfig,
     device: wp.context.Device,
     cache_dir: Path,
 ) -> newton.Mesh:
-    local_vertices = np.asarray(mesh.vertices, dtype=np.float32) - pivot
     proxy = newton.Mesh(
-        vertices=local_vertices,
+        vertices=np.asarray(mesh.vertices, dtype=np.float32),
         indices=np.asarray(mesh.faces, dtype=np.int32).reshape(-1),
         normals=np.asarray(mesh.vertex_normals, dtype=np.float32),
         compute_inertia=False,
@@ -290,14 +289,13 @@ def newton_sdf_mesh(
 
 
 def newton_convex_parts(
-    parts: Sequence[trimesh.Trimesh], *, pivot: np.ndarray, name: str
+    parts: Sequence[trimesh.Trimesh], *, name: str
 ) -> tuple[newton.Mesh, ...]:
     output = []
     for part in parts:
-        local_vertices = np.asarray(part.vertices, dtype=np.float32) - pivot
         output.append(
             newton.Mesh(
-                vertices=local_vertices,
+                vertices=np.asarray(part.vertices, dtype=np.float32),
                 indices=np.asarray(part.faces, dtype=np.int32).reshape(-1),
                 compute_inertia=False,
                 is_solid=True,
@@ -375,7 +373,7 @@ def build_batch(
                 xform=wp_transform(hypothesis[name]),
                 label=f"world_{world_id}/{name}",
             )
-            cfg = collision_cfg(shape, friction=0.6)
+            cfg = collision_cfg(shape, friction=shape.friction)
             convex_parts = proxies.convex_proxies.get(name, ())
             if convex_parts:
                 for part_id, part in enumerate(convex_parts):
@@ -403,7 +401,7 @@ def build_batch(
 
         ground_id = builder.add_ground_plane(
             height=0.0,
-            cfg=collision_cfg(shape, friction=shape.ground_friction),
+            cfg=collision_cfg(shape, friction=shape.friction),
             label=f"world_{world_id}/ground",
         )
         shape_lookup[ground_id] = (world_id, PLANE)
@@ -734,11 +732,15 @@ def main() -> None:
 
     source_meshes = {}
     for name in CUP_NAMES:
-        source_meshes[name] = trimesh.load(
+        source = trimesh.load(
             baseline_assets[name].source_path,
             force="mesh",
             process=False,
         )
+        source.vertices = sam3d_local_vertices(
+            source.vertices, baseline_assets[name].scale
+        )
+        source_meshes[name] = source
 
     proxy_stats: dict[str, Any] = {
         "reconstructed": {
@@ -797,7 +799,6 @@ def main() -> None:
     for name, mesh in watertight_meshes.items():
         watertight_newton[name] = newton_sdf_mesh(
             mesh,
-            pivot=baseline_assets[name].nominal_pose[:3, 3],
             name=name,
             mesh_config=mesh_config,
             device=device,
@@ -823,7 +824,6 @@ def main() -> None:
         convex_proxies={
             name: newton_convex_parts(
                 parts,
-                pivot=baseline_assets[name].nominal_pose[:3, 3],
                 name=name,
             )
             for name, parts in coacd_parts.items()

@@ -34,7 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--collision-representation", choices=("coacd", "sdf"))
     parser.add_argument("--render", action="store_true")
     parser.add_argument("--render-collision-proxies", action="store_true")
-    parser.add_argument("--visible-worlds", type=int, default=16)
+    parser.add_argument("--visible-worlds", type=int, default=32)
     parser.add_argument("--no-validation", action="store_true")
     return parser.parse_args()
 
@@ -75,8 +75,8 @@ def main() -> None:
         if viewer is not None:
             viewer.close()
 
-    raw_count = len(sampler.return_hypotheses(validated=False))
-    print(f"Raw final elites: {raw_count}")
+    composite_count = len(sampler.return_hypotheses(validated=False))
+    print(f"Composed hypotheses: {composite_count}")
     print(f"Validated initial hypotheses: {len(validated)}")
     print(f"Archive written to: {output}")
 

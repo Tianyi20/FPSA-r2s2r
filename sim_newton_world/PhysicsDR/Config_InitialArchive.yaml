@@ -3,6 +3,8 @@ device: cuda:0
 meshes:
   source: reconstructed  # Switch to pose_optimized when needed.
   reconstruction_dir: source_worlds/WorldSampler/dataset/ExtractCupOnRack/ExtractCupOnRack_manipulated_cup_mug_tree_static_cup_multiobj_s1a30_s2e30_20261102_213253
+  camera_metadata_path: source_worlds/WorldSampler/dataset/ExtractCupOnRack/da3_output.npz
+  camera_index: 0
   collision_representation: coacd  # coacd | sdf
   coacd_threshold: 0.03
   coacd_preprocess_resolution: 100
@@ -20,10 +22,10 @@ scene_graph:
 
 search:
   default:
+    # Translation and rotation bounds are expressed in each object's SAM3D frame.
     translation: [0.02, 0.02, 0.02]
     rotation_deg: [10.0, 10.0, 10.0]
     com_fraction: [0.12, 0.12, 0.12]
-    friction: [0.2, 1.5]
   mug_tree:
     translation: [0.02, 0.02, 0.03]
     rotation_deg: [6.0, 6.0, 10.0]
@@ -41,15 +43,15 @@ shape:
   gap: 0.001
   mu_torsional: 0.0005
   mu_rolling: 0.00001
-  ground_friction: 0.6
+  friction: 1.2  # Fixed lateral friction for objects and ground.
   contact_voxel_resolution: [4, 4, 4]
 
 simulation:
-  fps: 60
+  fps: 120
   sim_substeps: 10
-  duration: 2.0
+  duration: 0.5
   gravity: [0.0, 0.0, -9.81]
-  iterations: 40
+  iterations: 60
   line_search_iterations: 100
   nconmax: 1000
   njmax: 2000
@@ -73,21 +75,21 @@ diversity:
 
 qd:
   seed: 42
-  iterations: 30
+  iterations: 15
   emitters: 4
-  batch_size: 512
+  batch_size: 256
   centroids: 256
   centroid_samples: 20000
   sigma0: 0.15
   seed_spread: 0.2
-  parent_elites: 8
 
 validation:
   enabled: true
   duration: 1.0
   tail_duration: 0.25
   sample_stride: 10
-  batch_size: 16
+  batch_size: 512
+  top_k_per_stage: 64
   max_penetration: 0.005
   max_linear_speed: 0.01
   max_angular_speed: 0.1

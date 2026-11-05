@@ -6,7 +6,7 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 import numpy as np
 import warp as wp
@@ -16,6 +16,7 @@ from ribs.schedulers import Scheduler
 
 from .core import (
     OBJECT_NAMES,
+    PLANE,
     DescriptorEntry,
     GeometryProvider,
     HypothesisCodec,
@@ -32,6 +33,7 @@ from .core import (
     StagePlan,
     ValidationConfig,
     WorldHypothesis,
+    compose_child_pose,
 )
 from .simulation import NewtonBatchEvaluator, ValidationResult
 
@@ -40,7 +42,6 @@ from .simulation import NewtonBatchEvaluator, ValidationResult
 class EvaluationRecord:
     record_id: int
     stage_name: str
-    parent_record_id: int
     solution: np.ndarray
     quality: float
     measures: np.ndarray
@@ -55,14 +56,12 @@ class EvaluationRecord:
         hypothesis.poses.update(
             {name: pose.copy() for name, pose in self.settled_poses.items()}
         )
-        hypothesis.parent_record_id = self.record_id
         return hypothesis
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "record_id": self.record_id,
             "stage": self.stage_name,
-            "parent_record_id": self.parent_record_id,
             "solution": self.solution.tolist(),
             "quality": self.quality,
             "measures": self.measures.tolist(),
@@ -83,8 +82,24 @@ class StageResult:
     record_ids: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class CompositeRecord:
+    composite_id: int
+    stage_1_record_id: int
+    stage_2_record_id: int
+    hypothesis: WorldHypothesis
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "composite_id": self.composite_id,
+            "stage_1_record_id": self.stage_1_record_id,
+            "stage_2_record_id": self.stage_2_record_id,
+            "hypothesis": _hypothesis_to_dict(self.hypothesis),
+        }
+
+
 class QD_Sampling:
-    """Build a raw QD archive, then independently validate its final elites."""
+    """Build independent stage archives, compose elites, then validate."""
 
     def __init__(
         self,
@@ -169,46 +184,40 @@ class QD_Sampling:
         )
         self.records: dict[int, EvaluationRecord] = {}
         self.stage_results: list[StageResult] = []
+        self.composites: dict[int, CompositeRecord] = {}
         self.validation_results: dict[int, ValidationResult] = {}
-        self.validated_record_ids: list[int] = []
+        self.validated_composite_ids: list[int] = []
         self._next_record_id = 0
 
     def sample(self) -> list[WorldHypothesis]:
-        """Run graph stages, then return independently validated hypotheses."""
-        parent_records: list[EvaluationRecord] = []
+        """Run independent graph stages, compose elites, then validate."""
         self.records.clear()
         self.stage_results.clear()
+        self.composites.clear()
         self.validation_results.clear()
-        self.validated_record_ids.clear()
+        self.validated_composite_ids.clear()
         self._next_record_id = 0
 
         for plan in self.scene_graph.stages:
-            result = self._sample_stage(plan, parent_records)
+            result = self._sample_stage(plan)
             self.stage_results.append(result)
-            parent_records = self._elite_records(result.archive)
-            if not parent_records:
+            if not self._elite_records(result.archive):
                 raise RuntimeError(f"{plan.name} produced no archive elites")
 
-        final_records = self._elite_records(self.stage_results[-1].archive)
+        self._compose_stage_elites()
         if self.validation_config.enabled:
-            self._validate(final_records)
+            self._validate_composites()
         else:
-            self.validated_record_ids = [record.record_id for record in final_records]
+            self.validated_composite_ids = list(self.composites)
         return self.return_hypotheses(validated=True)
 
     def return_hypotheses(self, *, validated: bool = True) -> list[WorldHypothesis]:
         if not self.stage_results:
             return []
-        if validated:
-            record_ids = self.validated_record_ids
-        else:
-            record_ids = [
-                record.record_id
-                for record in self._elite_records(self.stage_results[-1].archive)
-            ]
-        return [
-            self.records[record_id].settled_hypothesis() for record_id in record_ids
-        ]
+        composite_ids = (
+            self.validated_composite_ids if validated else list(self.composites)
+        )
+        return [self.composites[value].hypothesis.copy() for value in composite_ids]
 
     def save(self, output_dir: str | Path) -> Path:
         """Persist raw stage archives, full candidate ledger, and validation output."""
@@ -228,14 +237,24 @@ class QD_Sampling:
             for record_id in sorted(self.records):
                 stream.write(json.dumps(self.records[record_id].to_dict()) + "\n")
 
-        final_archive = self.stage_results[-1].archive
+        with (output / "composite_ledger.jsonl").open(
+            "w", encoding="utf-8"
+        ) as stream:
+            for composite_id in sorted(self.composites):
+                stream.write(
+                    json.dumps(self.composites[composite_id].to_dict()) + "\n"
+                )
+
         validation_payload = {
             "enabled": self.validation_config.enabled,
-            "raw_elite_count": len(self._elite_records(final_archive)),
-            "validated_count": len(self.validated_record_ids),
+            "stage_elite_counts": [
+                len(self._elite_records(stage.archive)) for stage in self.stage_results
+            ],
+            "composite_count": len(self.composites),
+            "validated_count": len(self.validated_composite_ids),
             "records": {
-                str(record_id): result.to_dict()
-                for record_id, result in self.validation_results.items()
+                str(composite_id): result.to_dict()
+                for composite_id, result in self.validation_results.items()
             },
         }
         (output / "physics_validation.json").write_text(
@@ -243,12 +262,12 @@ class QD_Sampling:
         )
         validated_payload = [
             {
-                "record_id": record_id,
-                "hypothesis": _hypothesis_to_dict(
-                    self.records[record_id].settled_hypothesis()
-                ),
+                **self.composites[composite_id].to_dict(),
+                "validation": self.validation_results[composite_id].to_dict()
+                if composite_id in self.validation_results
+                else None,
             }
-            for record_id in self.validated_record_ids
+            for composite_id in self.validated_composite_ids
         ]
         (output / "validated_initial_archive.json").write_text(
             json.dumps(validated_payload, indent=2), encoding="utf-8"
@@ -259,10 +278,18 @@ class QD_Sampling:
             "objects": {
                 name: {
                     "source_path": asset.source_path,
+                    "parameter_path": asset.parameter_path,
                     "collision_source_path": asset.collision_source_path,
                     "collision_representation": asset.collision_representation,
                     "collision_shape_count": len(asset.collision_meshes),
                     "nominal_pose": asset.nominal_pose.tolist(),
+                    "sam3d_scale": asset.scale.tolist(),
+                    "sam3d_translation": asset.sam3d_translation.tolist(),
+                    "sam3d_rotation_wxyz": asset.sam3d_rotation_wxyz.tolist(),
+                    "camera_to_world": asset.camera_to_world.tolist(),
+                    "camera_index": self.mesh_config.camera_index,
+                    "frame_convention": asset.frame_convention,
+                    "world_reconstruction_error": asset.world_reconstruction_error,
                     "extents": asset.extents.tolist(),
                 }
                 for name, asset in self.assets.items()
@@ -276,11 +303,7 @@ class QD_Sampling:
         )
         return output
 
-    def _sample_stage(
-        self,
-        plan: StagePlan,
-        parent_records: Sequence[EvaluationRecord],
-    ) -> StageResult:
+    def _sample_stage(self, plan: StagePlan) -> StageResult:
         codec = HypothesisCodec(plan, self.assets, self.bounds)
         descriptor = PoseDescriptor(
             self._descriptor_for_stage(plan), self.assets, self.bounds
@@ -293,9 +316,8 @@ class QD_Sampling:
             seed=self.qd_config.seed + 101 * plan.index,
             extra_fields={"record_id": ((), np.int64)},
         )
-        emitter_parents = self._emitter_parents(parent_records)
         emitters = []
-        for emitter_id, _ in enumerate(emitter_parents):
+        for emitter_id in range(self.qd_config.emitters):
             x0 = np.zeros(codec.solution_dim, dtype=np.float64)
             if emitter_id:
                 x0 = self.rng.uniform(
@@ -317,6 +339,8 @@ class QD_Sampling:
         scheduler = Scheduler(archive, emitters)
         stage_record_ids = []
         simulated_objects = self._simulated_objects(plan)
+        objective_objects = tuple(plan.unit)
+        kinematic_objects = self._kinematic_objects(plan)
         print(
             f"[{plan.name}] solution_dim={codec.solution_dim}, "
             f"measure_dim={descriptor.dimension}, worlds_per_iteration="
@@ -329,40 +353,26 @@ class QD_Sampling:
             solutions = np.asarray(scheduler.ask())
             hypotheses = []
             measures = []
-            parents = []
-            for solution_id, solution in enumerate(solutions):
-                emitter_id = solution_id // self.qd_config.batch_size
-                parent_record = emitter_parents[emitter_id]
-                parent = (
-                    None
-                    if parent_record is None
-                    else parent_record.settled_hypothesis()
-                )
-                hypothesis = codec.decode(solution, parent)
-                hypothesis.parent_record_id = (
-                    -1 if parent_record is None else parent_record.record_id
-                )
+            for solution in solutions:
+                hypothesis = codec.decode(solution, None)
                 hypotheses.append(hypothesis)
                 measures.append(descriptor.measure(hypothesis))
-                parents.append(parent_record)
 
             measures_array = np.asarray(measures, dtype=np.float64)
             evaluation = self.evaluator.evaluate(
                 hypotheses,
                 simulated_objects=simulated_objects,
-                objective_objects=simulated_objects,
+                objective_objects=objective_objects,
+                kinematic_objects=kinematic_objects,
             )
             record_ids = np.empty(len(solutions), dtype=np.int64)
-            for index, (solution, hypothesis, parent) in enumerate(
-                zip(solutions, hypotheses, parents)
-            ):
+            for index, (solution, hypothesis) in enumerate(zip(solutions, hypotheses)):
                 record_id = self._next_record_id
                 self._next_record_id += 1
                 record_ids[index] = record_id
                 record = EvaluationRecord(
                     record_id=record_id,
                     stage_name=plan.name,
-                    parent_record_id=-1 if parent is None else parent.record_id,
                     solution=np.asarray(solution, dtype=np.float64).copy(),
                     quality=float(evaluation.qualities[index]),
                     measures=measures_array[index].copy(),
@@ -370,13 +380,13 @@ class QD_Sampling:
                     linear_terms={
                         name: float(value)
                         for name, value in zip(
-                            simulated_objects, evaluation.linear_terms[index]
+                            objective_objects, evaluation.linear_terms[index]
                         )
                     },
                     angular_terms={
                         name: float(value)
                         for name, value in zip(
-                            simulated_objects, evaluation.angular_terms[index]
+                            objective_objects, evaluation.angular_terms[index]
                         )
                     },
                     sampled_hypothesis=hypothesis,
@@ -399,26 +409,77 @@ class QD_Sampling:
 
         return StageResult(plan, archive, tuple(stage_record_ids))
 
-    def _validate(self, records: Sequence[EvaluationRecord]) -> None:
+    def _compose_stage_elites(self) -> None:
+        if len(self.stage_results) != 2:
+            raise ValueError(
+                "Initial archive composition currently requires exactly two stages"
+            )
+        first_stage, second_stage = self.stage_results
+        limit = self.validation_config.top_k_per_stage
+        first_elites = self._elite_records(first_stage.archive)[:limit]
+        second_elites = self._elite_records(second_stage.archive)[:limit]
+        composite_id = 0
+        for first_record in first_elites:
+            first_hypothesis = first_record.settled_hypothesis()
+            for second_record in second_elites:
+                second_hypothesis = second_record.settled_hypothesis()
+                hypothesis = WorldHypothesis(
+                    poses={
+                        name: asset.nominal_pose.copy()
+                        for name, asset in self.assets.items()
+                    },
+                    com_offsets={name: np.zeros(3) for name in self.assets},
+                )
+                for name in first_stage.plan.unit:
+                    hypothesis.poses[name] = first_hypothesis.poses[name].copy()
+                    hypothesis.com_offsets[name] = (
+                        first_hypothesis.com_offsets[name].copy()
+                    )
+                for name in second_stage.plan.unit:
+                    reference = second_stage.plan.references[name]
+                    if reference == PLANE:
+                        reference_nominal = np.eye(4)
+                        reference_composed = np.eye(4)
+                    else:
+                        reference_nominal = self.assets[reference].nominal_pose
+                        reference_composed = hypothesis.poses[reference]
+                    hypothesis.poses[name] = compose_child_pose(
+                        reference_composed,
+                        reference_nominal,
+                        second_hypothesis.poses[name],
+                    )
+                    hypothesis.com_offsets[name] = (
+                        second_hypothesis.com_offsets[name].copy()
+                    )
+                self.composites[composite_id] = CompositeRecord(
+                    composite_id=composite_id,
+                    stage_1_record_id=first_record.record_id,
+                    stage_2_record_id=second_record.record_id,
+                    hypothesis=hypothesis,
+                )
+                composite_id += 1
+
+    def _validate_composites(self) -> None:
         required_edges = self.scene_graph.required_edges(
             self.validation_config.required_relation_types
         )
+        records = list(self.composites.values())
         batch_size = self.validation_config.batch_size
         for start in range(0, len(records), batch_size):
             batch_records = records[start : start + batch_size]
             results, _ = self.evaluator.validate(
-                [record.settled_hypothesis() for record in batch_records],
+                [record.hypothesis for record in batch_records],
                 simulated_objects=OBJECT_NAMES,
                 required_edges=required_edges,
                 config=self.validation_config,
             )
             for record, result in zip(batch_records, results):
-                self.validation_results[record.record_id] = result
+                self.validation_results[record.composite_id] = result
                 if result.passed:
-                    self.validated_record_ids.append(record.record_id)
+                    self.validated_composite_ids.append(record.composite_id)
             print(
                 f"[physics_validation] {min(start + batch_size, len(records))}/"
-                f"{len(records)} checked, passed={len(self.validated_record_ids)}",
+                f"{len(records)} checked, passed={len(self.validated_composite_ids)}",
                 flush=True,
             )
 
@@ -433,21 +494,15 @@ class QD_Sampling:
         )
         return [self.records[int(record_id)] for record_id, _ in pairs]
 
-    def _emitter_parents(
-        self, parent_records: Sequence[EvaluationRecord]
-    ) -> list[EvaluationRecord | None]:
-        if not parent_records:
-            return [None] * self.qd_config.emitters
-        pool = list(parent_records[: self.qd_config.parent_elites])
-        return [pool[index % len(pool)] for index in range(self.qd_config.emitters)]
-
     def _simulated_objects(self, plan: StagePlan) -> tuple[str, ...]:
         active = set(plan.unit) | {
             name for name in plan.conditioned_on if name in OBJECT_NAMES
         }
-        for previous in self.scene_graph.stages[: plan.index]:
-            active.update(previous.unit)
         return tuple(name for name in OBJECT_NAMES if name in active)
+
+    @staticmethod
+    def _kinematic_objects(plan: StagePlan) -> tuple[str, ...]:
+        return tuple(name for name in plan.conditioned_on if name in OBJECT_NAMES)
 
     def _descriptor_for_stage(self, plan: StagePlan) -> tuple[DescriptorEntry, ...]:
         if plan.index == len(self.scene_graph.stages) - 1:
@@ -476,8 +531,6 @@ def _hypothesis_to_dict(hypothesis: WorldHypothesis) -> dict[str, Any]:
         "com_offsets": {
             name: offset.tolist() for name, offset in hypothesis.com_offsets.items()
         },
-        "frictions": hypothesis.frictions,
-        "parent_record_id": hypothesis.parent_record_id,
     }
 
 

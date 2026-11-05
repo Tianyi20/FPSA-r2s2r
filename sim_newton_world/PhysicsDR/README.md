@@ -35,17 +35,65 @@ Each hypothesis samples geometry through shape reshaping, together with pose and
 
 \subsection{Physics World Sampling}
 
-Before we randomize each object's geometry with our graph-guided Monte Carlo sampling, we have to find an initial guess that removes all interpenetration and floating artifacts. Because we have to ensure the contact is stable enough to find the support point, support normal, local curvature for further graph-guided transition with geomtries reshaping. For the initial hypotheses sampling, we do not involve objects' geometries randomization. We only consider poses, center of mass, and friction. For such hypotheses sampling, we also use scene-graph to guide and prevent numerical explosion. To save sampling budegt, we also apply Quality and Diversity Optimization.
+Before we randomize each object's geometry with our graph-guided Monte Carlo sampling, we have to find an initial guess that removes all interpenetration and floating artifacts. Because we have to ensure the contact is stable enough to find the support point, support normal, local curvature for further graph-guided transition with geomtries reshaping. For the initial hypotheses sampling, geometry and friction stay fixed while poses and center of mass are sampled. We also use the scene graph for guidance and Quality-Diversity optimization to allocate the finite sampling budget.
 
 
 
 ## Initial archive design
 
-The initial archive is constructed before geometry reshaping. Geometry is fixed
-to the reconstructed mesh, while each active object samples pose, center of
-mass, and friction. A no-op `IdentityGeometryProvider` implements the current
-geometry interface so shape reshaping can be added later without changing the
-QD loop or archive format.
+The initial archive is constructed before geometry reshaping. Geometry and
+friction are fixed; each active object samples an object-local pose perturbation
+and local center-of-mass offset. `IdentityGeometryProvider` is the extension
+point for the later reshaping stage.
+
+### SAM3D object-local assets
+
+Physics loads each canonical `result.obj`, not the pose-baked
+`mesh_World_frame/object_world.obj`. The selected pose parameters come from
+`params.npz` for `meshes.source: reconstructed`, or
+`pose_optimization/optimized_params.npz` for `pose_optimized`. The first
+camera-to-world matrix is loaded from `da3_output.npz` by default.
+
+For raw SAM3D scale $s_i$, translation $t_i$, and a `wxyz` quaternion $q_i$,
+the local physics vertices and nominal Newton-world pose are
+
+$$
+V_i^{\mathrm{local}}=
+R_x(90^\circ)\operatorname{diag}(s_i)V_i^{\mathrm{result}},
+$$
+
+$$
+R_i^0=R_{c2w}F R(q_i)^\top,
+\qquad
+t_i^0=R_{c2w}F t_i+t_{c2w},
+\qquad
+F=\operatorname{diag}(-1,-1,1).
+$$
+
+This reconstruction matches the provided world-frame OBJ vertices to numerical
+precision. Scale and the fixed axis correction are baked into local geometry;
+nominal rotation and translation remain in the rigid-body transform.
+
+Each QD pose variable is a local rigid transform
+
+$$
+\Delta T_i=
+\begin{bmatrix}
+\exp([\delta\theta_i]_\times)&\delta t_i\\
+0&1
+\end{bmatrix},
+\qquad
+T_i^{\mathrm{sample}}=T_i^0\Delta T_i.
+$$
+
+Right multiplication makes both translation and rotation follow the SAM3D
+object-local axes. For a scene-graph child, the equivalent expression is
+
+$$
+T_{child}^{\mathrm{sample}}=
+T_{parent}^{\mathrm{sample}}
+T_{parent\rightarrow child}^{0}\Delta T_{child}.
+$$
 
 ### Scene-graph factorization
 
@@ -56,42 +104,35 @@ ExtractCupOnRack the graph produces two ordered optimization units:
 2. Jointly optimize `manipulated_cup` and `static_cup` conditioned on
    `mug_tree`.
 
-For a unit containing $n$ objects, its pose block is $6n$-dimensional and
-its complete solution block is $10n$-dimensional:
+The stages maintain independent CMA-ME archives. Stage 1 simulates a dynamic
+mug tree against the plane. Stage 2 simulates both dynamic cups while the mug
+tree remains at its SAM3D nominal pose as a kinematic collision body. It does
+not inherit a Stage 1 elite.
+
+For a unit containing $n$ objects, the complete solution is $9n$-dimensional:
 
 $$
-x_i=(\Delta t_i,\Delta r_i,\Delta c_i,\log\mu_i),
+x_i=(\delta t_i,\delta\theta_i,\Delta c_i),
 $$
 
-
-where translation, SO(3) rotation-vector, local COM offset, and friction have
-dimensions 3, 3, 3, and 1. Parent hypotheses are inherited from the previous
-graph stage instead of optimizing the Cartesian product of all objects.
-
-The world-frame reconstructed meshes first have to be centered around an
-object pivot. Their vertices already contain the reconstructed world pose, so
-applying body rotations directly to the original vertices would incorrectly
-rotate them around the world origin.
+where every component is expressed in the object's local frame. Stage 1 is 9D
+and Stage 2 is 18D. Lateral, rolling, and torsional friction are fixed for both
+objects and ground at `1.2`, `1e-5`, and `5e-4` respectively.
 
 ### Collision geometry representation
 
-Mesh source and collision representation are configured independently. The
-source can be the reconstructed world-frame OBJ or the pose-optimized mesh;
-the collision representation can be `coacd` or `sdf`. The default initial
-archive uses CoACD.
+The collision representation can be `coacd` or `sdf`; CoACD is the default.
+Both representations use the scaled and axis-corrected canonical local frame.
 
 In CoACD mode, `coacd_convex_decomposition` produces a cached
-`*_coacd.obj`. Every convex component is loaded as a separate Newton convex
-shape, but all components remain attached to the same rigid body. Convex
-parts therefore do not add pose variables or change the scene-graph/QD
-factorization. The original reconstructed mesh remains the visual geometry;
-collision proxies are hidden unless `render_collision_proxies` is enabled.
+`result_coacd.obj` from `result.obj`. Every component is transformed into the
+same local frame and attached to one rigid body. Since the proxy is canonical,
+changing nominal pose parameters does not rerun CoACD. Collision proxies are
+hidden unless `render_collision_proxies` is enabled.
 
-In SDF mode, the original mesh is used as one SDF collision shape and the
-existing Newton SDF cache settings apply. Both modes use the same canonical
-mass, inertia, and COM computed from the reconstructed mesh. Collision shapes
-have zero density so changing the number of convex parts cannot change body
-mass; sampled COM offsets are applied once at the rigid-body level.
+In SDF mode, the transformed canonical mesh is one SDF collision shape. Both
+modes use mass, inertia, and COM from that same local mesh. Collision shapes
+have zero density, so the number of convex parts cannot change body mass.
 
 The two modes share the Newton collision pipeline and SolverMuJoCo. Only the
 collision geometry changes. Contact records from all CoACD parts are mapped
@@ -126,10 +167,16 @@ $$
 
 ### Diversity descriptor
 
-Diversity is computed exclusively from pre-simulation sampled poses. COM,
-friction, and settled poses are not measures. The descriptor is configurable
-as a list of relative-pose entries, with six dimensions per entry: normalized
-translation followed by a normalized SO(3) rotation vector.
+Diversity is computed exclusively from pre-simulation sampled poses. COM and
+settled poses are not measures. For each configured relative-pose entry,
+
+$$
+\Delta T_{descriptor}=
+(T_{parent\rightarrow child}^{0})^{-1}
+T_{parent\rightarrow child}^{\mathrm{sample}}
+$$
+
+provides normalized local translation and an SO(3) rotation vector.
 
 The initial ExtractCupOnRack implementation uses only
 
@@ -149,26 +196,37 @@ Physics validation is a separate post-hoc pass. It never changes QD quality,
 measures, emitter ranking, archive insertion, restart behavior, or candidate
 generation. The raw QD archive is preserved exactly as produced by CMA-ME.
 
-After QD completes, archive elites are replayed from their settled poses and
-checked for penetration, tail velocity, pose drift, and required scene-graph
-contact persistence. Only hypotheses that pass this independent validation are
-written to the validated initial archive used by later geometry reshaping.
+After QD completes, the top 64 elites from each independent stage are composed.
+For a settled Stage 2 cup,
+
+$$
+T_{tree\rightarrow cup}^{(2)}=(T_{tree}^{0})^{-1}
+T_{cup,\mathrm{settled}}^{(2)},
+\qquad
+T_{cup}^{val}=T_{tree,\mathrm{settled}}^{(1)}
+T_{tree\rightarrow cup}^{(2)}.
+$$
+
+The resulting Cartesian product contains at most 4096 hypotheses. Validation
+replays all three objects as dynamic bodies and checks penetration, tail
+velocity, pose drift, finite state, and required scene-graph contact
+persistence. It never feeds results back into CMA-ME. Every passing composite
+is retained for later geometry reshaping.
 
 ### Outputs
 
-Each run writes the raw QD archive and candidate ledger for every graph stage,
-the independent validation report, and the validated final hypotheses. Every
-hypothesis records sampled and settled poses, COM offsets, friction,
-per-object normalized linear/angular velocity integrals, total motion cost,
-quality, diversity measures, and its parent hypothesis ID.
+Each run writes both raw QD archives, the candidate ledger, a composite ledger,
+the independent validation report, and all validated composite hypotheses.
+The mesh manifest records raw SAM3D parameters, scale, camera pose/index,
+nominal world transform, frame convention, and the world-OBJ reconstruction
+error when that oracle is available.
 
 ### Running
 
-The default configuration uses the unoptimized reconstructed
-`mesh_World_frame/object_world.obj` files. All mesh, search-bound, shape,
-solver, objective, QD, and validation parameters are exposed in
-`Config_InitialArchive.yaml`; rendering is controlled by the command-line
-runner.
+The default configuration uses canonical `result.obj` geometry and unoptimized
+`params.npz` poses. All mesh, search-bound, shape, solver, objective, QD, and
+validation parameters are exposed in `Config_InitialArchive.yaml`; rendering
+is controlled by the command-line runner.
 
 Run in the Newton Conda environment:
 

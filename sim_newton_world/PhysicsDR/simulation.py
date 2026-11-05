@@ -117,12 +117,14 @@ class NewtonBatchEvaluator:
         self.device = device
         self.viewer = viewer
         self.sim_time = 0.0
+        self._viewer_camera_initialized = False
 
     def evaluate(
         self,
         hypotheses: Sequence[WorldHypothesis],
         simulated_objects: Sequence[str],
         objective_objects: Sequence[str] | None = None,
+        kinematic_objects: Sequence[str] = (),
     ) -> BatchEvaluation:
         """Run one QD batch and compute only the motion-based objective."""
         if not hypotheses:
@@ -133,7 +135,9 @@ class NewtonBatchEvaluator:
         if missing:
             raise ValueError(f"Objective objects are not simulated: {sorted(missing)}")
 
-        batch = self._build_batch(hypotheses, names)
+        batch = self._build_batch(
+            hypotheses, names, kinematic_objects=kinematic_objects
+        )
         objective_indices = np.asarray([names.index(name) for name in objective_names])
         objective_body_ids = batch.body_ids[:, objective_indices]
         world_count, object_count = objective_body_ids.shape
@@ -386,7 +390,15 @@ class NewtonBatchEvaluator:
         self,
         hypotheses: Sequence[WorldHypothesis],
         names: tuple[str, ...],
+        *,
+        kinematic_objects: Sequence[str] = (),
     ) -> _SimulationBatch:
+        kinematic = set(kinematic_objects)
+        unknown_kinematic = kinematic - set(names)
+        if unknown_kinematic:
+            raise ValueError(
+                f"Kinematic objects are not simulated: {sorted(unknown_kinematic)}"
+            )
         builder = newton.ModelBuilder()
         newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         builder.gravity = wp.vec3(*self.solver_config.gravity)
@@ -409,10 +421,10 @@ class NewtonBatchEvaluator:
                     com=wp.vec3(*sampled_com),
                     inertia=wp.mat33(canonical_inertia),
                     lock_inertia=True,
+                    is_kinematic=name in kinematic,
                     label=f"world_{world_id}/{name}",
                 )
                 collision_cfg = self._shape_config(
-                    hypothesis.frictions[name],
                     is_visible=(
                         asset.collision_representation == "sdf"
                         or asset.render_collision_proxy
@@ -423,7 +435,6 @@ class NewtonBatchEvaluator:
                         body_id,
                         mesh=asset.mesh,
                         cfg=self._shape_config(
-                            hypothesis.frictions[name],
                             has_shape_collision=False,
                             is_visible=not asset.render_collision_proxy,
                         ),
@@ -453,7 +464,7 @@ class NewtonBatchEvaluator:
                 height=0.0,
                 cfg=newton.ModelBuilder.ShapeConfig(
                     density=0.0,
-                    mu=self.shape_config.ground_friction,
+                    mu=self.shape_config.friction,
                     restitution=self.shape_config.restitution,
                     margin=self.shape_config.margin,
                     gap=self.shape_config.gap,
@@ -495,7 +506,8 @@ class NewtonBatchEvaluator:
             njmax=self.solver_config.njmax,
             cone="elliptic",
             impratio=self.solver_config.impratio,
-            use_mujoco_contacts=False,
+            # use mujoco's contact; newton collision pipeline is not needed
+            use_mujoco_contacts=True,
         )
         pipeline = newton.CollisionPipeline(
             model,
@@ -511,8 +523,13 @@ class NewtonBatchEvaluator:
         control = model.control()
         if self.viewer is not None:
             self.viewer.set_model(model)
-            if hasattr(self.viewer, "set_camera"):
+            if hasattr(self.viewer, "renderer"):
+                self.viewer.set_world_offsets(wp.vec3(0.5, 0.5, 0.0))
+            if not self._viewer_camera_initialized and hasattr(
+                self.viewer, "set_camera"
+            ):
                 self.viewer.set_camera(wp.vec3(0.65, -0.65, 0.45), -20.0, 135.0)
+                self._viewer_camera_initialized = True
         return _SimulationBatch(
             model=model,
             solver=solver,
@@ -527,14 +544,13 @@ class NewtonBatchEvaluator:
 
     def _shape_config(
         self,
-        friction: float,
         *,
         has_shape_collision: bool = True,
         is_visible: bool = True,
     ) -> newton.ModelBuilder.ShapeConfig:
         return newton.ModelBuilder.ShapeConfig(
             density=0.0,
-            mu=friction,
+            mu=self.shape_config.friction,
             restitution=self.shape_config.restitution,
             margin=self.shape_config.margin,
             gap=self.shape_config.gap,
@@ -547,7 +563,7 @@ class NewtonBatchEvaluator:
         )
 
     def _step(self, batch: _SimulationBatch) -> None:
-        batch.pipeline.collide(batch.state_in, batch.contacts)
+        # batch.pipeline.collide(batch.state_in, batch.contacts)
         batch.state_in.clear_forces()
         batch.solver.step(
             batch.state_in,

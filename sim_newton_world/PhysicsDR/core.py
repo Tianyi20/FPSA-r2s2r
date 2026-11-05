@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -22,6 +21,9 @@ OBJECT_COLORS = {
     "manipulated_cup": (0.85, 0.15, 0.12),
     "static_cup": (0.82, 0.82, 0.82),
 }
+SAM3D_CAMERA_CONVENTION = np.diag((-1.0, -1.0, 1.0))
+SAM3D_LOCAL_AXIS_ROTATION = Rotation.from_euler("x", 90.0, degrees=True).as_matrix()
+SAM3D_FRAME_CONVENTION = "sam3d_object_local_rx90_scaled"
 
 
 def vec3(value: Any, *, name: str) -> np.ndarray:
@@ -43,20 +45,70 @@ def wp_transform(matrix: np.ndarray) -> wp.transform:
     return wp.transform(wp.vec3(*matrix[:3, 3]), wp.quat(*quaternion))
 
 
+def sam3d_local_vertices(vertices: np.ndarray, scale: Sequence[float]) -> np.ndarray:
+    """Convert result.obj vertices to the SAM3D object-local physics frame."""
+    vertices = np.asarray(vertices, dtype=np.float64)
+    scale = vec3(scale, name="SAM3D scale")
+    if vertices.ndim != 2 or vertices.shape[1] != 3:
+        raise ValueError(f"vertices must have shape (N, 3), got {vertices.shape}")
+    if np.any(scale <= 0.0):
+        raise ValueError("SAM3D scale must be positive")
+    return (vertices * scale) @ SAM3D_LOCAL_AXIS_ROTATION.T
+
+
+def sam3d_nominal_pose(
+    translation: Sequence[float],
+    rotation_wxyz: Sequence[float],
+    camera_to_world: np.ndarray,
+) -> np.ndarray:
+    """Recover the Newton-world nominal pose from raw SAM3D parameters."""
+    translation = vec3(translation, name="SAM3D translation")
+    quaternion = np.asarray(rotation_wxyz, dtype=np.float64)
+    camera_to_world = np.asarray(camera_to_world, dtype=np.float64)
+    if quaternion.shape != (4,) or not np.all(np.isfinite(quaternion)):
+        raise ValueError("SAM3D rotation must be a finite wxyz quaternion")
+    if np.linalg.norm(quaternion) <= 0.0:
+        raise ValueError("SAM3D rotation quaternion must be nonzero")
+    if camera_to_world.shape != (4, 4) or not np.all(np.isfinite(camera_to_world)):
+        raise ValueError("camera_to_world must be a finite 4x4 matrix")
+
+    rotation = Rotation.from_quat(
+        [quaternion[1], quaternion[2], quaternion[3], quaternion[0]]
+    ).as_matrix()
+    pose = np.eye(4, dtype=np.float64)
+    pose[:3, :3] = (
+        camera_to_world[:3, :3] @ SAM3D_CAMERA_CONVENTION @ rotation.T
+    )
+    pose[:3, 3] = (
+        camera_to_world[:3, :3]
+        @ SAM3D_CAMERA_CONVENTION
+        @ translation
+        + camera_to_world[:3, 3]
+    )
+    return pose
+
+
+def compose_child_pose(
+    parent_pose: np.ndarray,
+    parent_nominal_pose: np.ndarray,
+    child_pose: np.ndarray,
+) -> np.ndarray:
+    """Transport a settled child pose from the nominal to a sampled parent."""
+    return (
+        np.asarray(parent_pose, dtype=np.float64)
+        @ np.linalg.inv(np.asarray(parent_nominal_pose, dtype=np.float64))
+        @ np.asarray(child_pose, dtype=np.float64)
+    )
+
+
 @dataclass(frozen=True)
 class SearchBounds:
     translation: np.ndarray
     rotation: np.ndarray
     com_fraction: np.ndarray
-    friction: tuple[float, float]
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], *, name: str) -> "SearchBounds":
-        friction = tuple(map(float, data.get("friction", (0.2, 1.2))))
-        if len(friction) != 2 or friction[0] <= 0.0 or friction[0] >= friction[1]:
-            raise ValueError(
-                f"search.{name}.friction must be a positive increasing range"
-            )
         return cls(
             translation=vec3(
                 data.get("translation", (0.02,) * 3), name=f"{name}.translation"
@@ -67,7 +119,6 @@ class SearchBounds:
             com_fraction=vec3(
                 data.get("com_fraction", (0.1,) * 3), name=f"{name}.com_fraction"
             ),
-            friction=(friction[0], friction[1]),
         )
 
 
@@ -79,7 +130,7 @@ class ShapeConfig:
     gap: float = 0.001
     mu_torsional: float = 0.0005
     mu_rolling: float = 0.00001
-    ground_friction: float = 0.6
+    friction: float = 1.2
     contact_voxel_resolution: tuple[int, int, int] = (4, 4, 4)
 
     @classmethod
@@ -89,16 +140,19 @@ class ShapeConfig:
             raise ValueError(
                 "shape.contact_voxel_resolution must contain three positive integers"
             )
-        return cls(
+        config = cls(
             density=float(data.get("density", 500.0)),
             restitution=float(data.get("restitution", 0.0)),
             margin=float(data.get("margin", 0.0)),
             gap=float(data.get("gap", 0.001)),
             mu_torsional=float(data.get("mu_torsional", 0.0005)),
             mu_rolling=float(data.get("mu_rolling", 0.00001)),
-            ground_friction=float(data.get("ground_friction", 0.6)),
+            friction=float(data.get("friction", 1.2)),
             contact_voxel_resolution=resolution,
         )
+        if config.friction <= 0.0:
+            raise ValueError("shape.friction must be positive")
+        return config
 
 
 @dataclass(frozen=True)
@@ -206,7 +260,6 @@ class QDConfig:
     centroid_samples: int = 20_000
     sigma0: float = 0.15
     seed_spread: float = 0.2
-    parent_elites: int = 8
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "QDConfig":
@@ -219,7 +272,6 @@ class QDConfig:
             centroid_samples=int(data.get("centroid_samples", 20_000)),
             sigma0=float(data.get("sigma0", 0.15)),
             seed_spread=float(data.get("seed_spread", 0.2)),
-            parent_elites=int(data.get("parent_elites", 8)),
         )
         integers = (
             config.iterations,
@@ -227,7 +279,6 @@ class QDConfig:
             config.batch_size,
             config.centroids,
             config.centroid_samples,
-            config.parent_elites,
         )
         if min(integers) < 1 or config.sigma0 <= 0.0:
             raise ValueError("QD counts and sigma0 must be positive")
@@ -241,6 +292,7 @@ class ValidationConfig:
     tail_duration: float = 0.25
     sample_stride: int = 10
     batch_size: int = 16
+    top_k_per_stage: int = 64
     max_penetration: float = 0.005
     max_linear_speed: float = 0.01
     max_angular_speed: float = 0.1
@@ -258,6 +310,7 @@ class ValidationConfig:
             tail_duration=float(data.get("tail_duration", 0.25)),
             sample_stride=max(1, int(data.get("sample_stride", 10))),
             batch_size=max(1, int(data.get("batch_size", 16))),
+            top_k_per_stage=max(1, int(data.get("top_k_per_stage", 64))),
             max_penetration=float(data.get("max_penetration", 0.005)),
             max_linear_speed=float(data.get("max_linear_speed", 0.01)),
             max_angular_speed=float(data.get("max_angular_speed", 0.1)),
@@ -275,6 +328,8 @@ class ValidationConfig:
 class MeshConfig:
     source: str
     reconstruction_dir: Path
+    camera_metadata_path: Path
+    camera_index: int = 0
     collision_representation: str = "coacd"
     coacd_threshold: float = 0.03
     coacd_preprocess_resolution: int = 100
@@ -291,6 +346,11 @@ class MeshConfig:
         reconstruction_dir = Path(data["reconstruction_dir"]).expanduser()
         if not reconstruction_dir.is_absolute():
             reconstruction_dir = repository / reconstruction_dir
+        camera_metadata_path = Path(
+            data.get("camera_metadata_path", reconstruction_dir.parent / "da3_output.npz")
+        ).expanduser()
+        if not camera_metadata_path.is_absolute():
+            camera_metadata_path = repository / camera_metadata_path
         source = str(data.get("source", "reconstructed"))
         if source not in {"reconstructed", "pose_optimized"}:
             raise ValueError("meshes.source must be reconstructed or pose_optimized")
@@ -302,6 +362,8 @@ class MeshConfig:
         config = cls(
             source=source,
             reconstruction_dir=reconstruction_dir.resolve(),
+            camera_metadata_path=camera_metadata_path.resolve(),
+            camera_index=int(data.get("camera_index", 0)),
             collision_representation=collision_representation,
             coacd_threshold=float(data.get("coacd_threshold", 0.03)),
             coacd_preprocess_resolution=int(
@@ -325,6 +387,8 @@ class MeshConfig:
             raise ValueError("meshes.coacd_preprocess_resolution must be positive")
         if config.coacd_max_hull_vertices < 4:
             raise ValueError("meshes.coacd_max_hull_vertices must be at least 4")
+        if config.camera_index < 0:
+            raise ValueError("meshes.camera_index must be non-negative")
         return config
 
 
@@ -338,15 +402,20 @@ class ObjectAsset:
     nominal_pose: np.ndarray
     extents: np.ndarray
     source_path: str
+    parameter_path: str
     collision_source_path: str
+    scale: np.ndarray
+    sam3d_translation: np.ndarray
+    sam3d_rotation_wxyz: np.ndarray
+    camera_to_world: np.ndarray
+    frame_convention: str
+    world_reconstruction_error: float | None
 
 
 @dataclass
 class WorldHypothesis:
     poses: dict[str, np.ndarray]
     com_offsets: dict[str, np.ndarray]
-    frictions: dict[str, float]
-    parent_record_id: int = -1
 
     def copy(self) -> "WorldHypothesis":
         return WorldHypothesis(
@@ -354,8 +423,6 @@ class WorldHypothesis:
             com_offsets={
                 name: value.copy() for name, value in self.com_offsets.items()
             },
-            frictions=dict(self.frictions),
-            parent_record_id=self.parent_record_id,
         )
 
 
@@ -399,64 +466,105 @@ class MeshCatalog:
         self.device = device
 
     def load(self) -> dict[str, ObjectAsset]:
-        meshes = (
-            self._load_reconstructed_meshes()
-            if self.config.source == "reconstructed"
-            else self._load_optimized_meshes()
-        )
-        return {name: self._build_asset(name, meshes[name]) for name in OBJECT_NAMES}
+        camera_to_world = self._load_camera_to_world()
+        return {
+            name: self._load_object(name, camera_to_world) for name in OBJECT_NAMES
+        }
 
-    def _load_reconstructed_meshes(self) -> dict[str, trimesh.Trimesh]:
-        result = {}
-        for name in OBJECT_NAMES:
-            path = (
-                self.config.reconstruction_dir
-                / name
-                / "mesh_World_frame"
-                / "object_world.obj"
-            )
-            if not path.is_file():
-                raise FileNotFoundError(path)
-            mesh = trimesh.load(path, force="mesh", process=False)
-            if not isinstance(mesh, trimesh.Trimesh):
-                raise TypeError(f"Expected a triangle mesh at {path}")
-            mesh.metadata["source_path"] = str(path)
-            mesh.metadata["coacd_input_path"] = str(path)
-            result[name] = mesh
-        return result
-
-    def _load_optimized_meshes(self) -> dict[str, trimesh.Trimesh]:
-        path = self.config.reconstruction_dir / "result_multiobj_merged_optimized.glb"
+    def _load_camera_to_world(self) -> np.ndarray:
+        path = self.config.camera_metadata_path
         if not path.is_file():
             raise FileNotFoundError(path)
-        scene = trimesh.load(path, force="scene", process=False)
-        result = {}
-        for node_name in scene.graph.nodes_geometry:
-            object_name = next(
-                (name for name in OBJECT_NAMES if name in node_name), None
+        with np.load(path, allow_pickle=False) as metadata:
+            if "extrinsics" not in metadata:
+                raise KeyError(f"{path} does not contain extrinsics")
+            extrinsics = np.asarray(metadata["extrinsics"], dtype=np.float64)
+            if extrinsics.ndim != 3 or extrinsics.shape[1:] != (4, 4):
+                raise ValueError(
+                    f"Expected extrinsics with shape (N, 4, 4), got {extrinsics.shape}"
+                )
+            if self.config.camera_index >= len(extrinsics):
+                raise IndexError(
+                    f"camera_index={self.config.camera_index} is outside "
+                    f"{path} with {len(extrinsics)} cameras"
+                )
+            if "extrinsics_convention" in metadata:
+                convention = str(metadata["extrinsics_convention"].item())
+                if convention != "camera_to_world":
+                    raise ValueError(
+                        f"Expected camera_to_world extrinsics in {path}, got {convention}"
+                    )
+            camera_to_world = extrinsics[self.config.camera_index]
+        if camera_to_world.shape != (4, 4):
+            raise ValueError(
+                f"Expected a 4x4 camera extrinsic, got {camera_to_world.shape}"
             )
-            if object_name is None:
-                continue
-            transform, geometry_name = scene.graph[node_name]
-            mesh = scene.geometry[geometry_name].copy()
-            mesh.apply_transform(transform)
-            mesh.metadata["source_path"] = f"{path}::{node_name}"
-            result[object_name] = mesh
-        missing = sorted(set(OBJECT_NAMES) - result.keys())
-        if missing:
-            raise ValueError(f"Optimized GLB is missing named object nodes: {missing}")
-        return result
+        return camera_to_world
 
-    def _build_asset(self, name: str, mesh: trimesh.Trimesh) -> ObjectAsset:
-        vertices = np.asarray(mesh.vertices, dtype=np.float32)
-        pivot = 0.5 * (vertices.min(axis=0) + vertices.max(axis=0))
-        local_vertices = vertices - pivot
-        extents = local_vertices.max(axis=0) - local_vertices.min(axis=0)
-        normals = (
-            np.asarray(mesh.vertex_normals, dtype=np.float32)
-            if len(mesh.vertex_normals) == len(vertices)
-            else None
+    def _load_object(
+        self, name: str, camera_to_world: np.ndarray
+    ) -> ObjectAsset:
+        object_dir = self.config.reconstruction_dir / name
+        source_path = object_dir / "result.obj"
+        parameter_path = (
+            object_dir / "params.npz"
+            if self.config.source == "reconstructed"
+            else object_dir / "pose_optimization" / "optimized_params.npz"
         )
+        if not source_path.is_file():
+            raise FileNotFoundError(source_path)
+        if not parameter_path.is_file():
+            raise FileNotFoundError(parameter_path)
+        mesh = trimesh.load(source_path, force="mesh", process=False)
+        if not isinstance(mesh, trimesh.Trimesh):
+            raise TypeError(f"Expected a triangle mesh at {source_path}")
+        with np.load(parameter_path, allow_pickle=False) as parameters:
+            scale = self._parameter_vector(parameters, "scale", 3, parameter_path)
+            translation = self._parameter_vector(
+                parameters, "translation", 3, parameter_path
+            )
+            rotation_wxyz = self._parameter_vector(
+                parameters, "rotation", 4, parameter_path
+            )
+        return self._build_asset(
+            name,
+            mesh,
+            source_path=source_path,
+            parameter_path=parameter_path,
+            scale=scale,
+            translation=translation,
+            rotation_wxyz=rotation_wxyz,
+            camera_to_world=camera_to_world,
+        )
+
+    @staticmethod
+    def _parameter_vector(
+        parameters: Mapping[str, Any], key: str, size: int, path: Path
+    ) -> np.ndarray:
+        if key not in parameters:
+            raise KeyError(f"{path} does not contain {key}")
+        value = np.asarray(parameters[key], dtype=np.float64).reshape(-1)
+        if value.shape != (size,) or not np.all(np.isfinite(value)):
+            raise ValueError(f"{path}:{key} must contain {size} finite values")
+        return value
+
+    def _build_asset(
+        self,
+        name: str,
+        mesh: trimesh.Trimesh,
+        *,
+        source_path: Path,
+        parameter_path: Path,
+        scale: np.ndarray,
+        translation: np.ndarray,
+        rotation_wxyz: np.ndarray,
+        camera_to_world: np.ndarray,
+    ) -> ObjectAsset:
+        local_vertices = sam3d_local_vertices(mesh.vertices, scale).astype(np.float32)
+        extents = local_vertices.max(axis=0) - local_vertices.min(axis=0)
+        local_mesh = mesh.copy()
+        local_mesh.vertices = local_vertices
+        normals = np.asarray(local_mesh.vertex_normals, dtype=np.float32)
         newton_mesh = newton.Mesh(
             vertices=local_vertices,
             indices=np.asarray(mesh.faces, dtype=np.int32).reshape(-1),
@@ -477,13 +585,19 @@ class MeshCatalog:
                 cache_dir=cache_dir,
             )
             collision_meshes = (newton_mesh,)
-            collision_source_path = str(mesh.metadata.get("source_path", "unknown"))
+            collision_source_path = str(source_path)
         else:
             collision_source_path, collision_meshes = self._build_coacd_meshes(
-                name, mesh, pivot
+                name, source_path, scale
             )
-        nominal_pose = np.eye(4, dtype=np.float64)
-        nominal_pose[:3, 3] = pivot
+        nominal_pose = sam3d_nominal_pose(
+            translation, rotation_wxyz, camera_to_world
+        )
+        reconstruction_error = (
+            self._world_reconstruction_error(name, local_vertices, nominal_pose)
+            if self.config.source == "reconstructed"
+            else None
+        )
         return ObjectAsset(
             name=name,
             mesh=newton_mesh,
@@ -492,16 +606,22 @@ class MeshCatalog:
             render_collision_proxy=self.config.render_collision_proxies,
             nominal_pose=nominal_pose,
             extents=extents.astype(np.float64),
-            source_path=str(mesh.metadata.get("source_path", "unknown")),
+            source_path=str(source_path),
+            parameter_path=str(parameter_path),
             collision_source_path=collision_source_path,
+            scale=scale.copy(),
+            sam3d_translation=translation.copy(),
+            sam3d_rotation_wxyz=rotation_wxyz.copy(),
+            camera_to_world=np.asarray(camera_to_world, dtype=np.float64).copy(),
+            frame_convention=SAM3D_FRAME_CONVENTION,
+            world_reconstruction_error=reconstruction_error,
         )
 
     def _build_coacd_meshes(
-        self, name: str, mesh: trimesh.Trimesh, pivot: np.ndarray
+        self, name: str, input_path: Path, scale: np.ndarray
     ) -> tuple[str, tuple[newton.Mesh, ...]]:
         from sim_newton_world.src.mesh_utils import coacd_convex_decomposition
 
-        input_path = self._coacd_input_path(name, mesh)
         output_hint = input_path.with_name(f"{input_path.stem}_coacd.obj")
         metadata_path = output_hint.with_suffix(".meta.json")
         signature = self._coacd_signature(input_path)
@@ -522,7 +642,7 @@ class MeshCatalog:
         parts = self._load_coacd_parts(output_path)
         collision_meshes = tuple(
             newton.Mesh(
-                vertices=np.asarray(part.vertices, dtype=np.float32) - pivot,
+                vertices=sam3d_local_vertices(part.vertices, scale).astype(np.float32),
                 indices=np.asarray(part.faces, dtype=np.int32).reshape(-1),
                 compute_inertia=False,
                 is_solid=True,
@@ -537,6 +657,29 @@ class MeshCatalog:
             flush=True,
         )
         return str(output_path), collision_meshes
+
+    def _world_reconstruction_error(
+        self, name: str, local_vertices: np.ndarray, nominal_pose: np.ndarray
+    ) -> float | None:
+        world_path = (
+            self.config.reconstruction_dir
+            / name
+            / "mesh_World_frame"
+            / "object_world.obj"
+        )
+        if not world_path.is_file():
+            return None
+        world_mesh = trimesh.load(world_path, force="mesh", process=False)
+        if not isinstance(world_mesh, trimesh.Trimesh):
+            return None
+        world_vertices = np.asarray(world_mesh.vertices, dtype=np.float64)
+        if len(world_vertices) != len(local_vertices):
+            return None
+        reconstructed = (
+            np.asarray(local_vertices, dtype=np.float64) @ nominal_pose[:3, :3].T
+            + nominal_pose[:3, 3]
+        )
+        return float(np.max(np.linalg.norm(reconstructed - world_vertices, axis=1)))
 
     def _coacd_signature(self, input_path: Path) -> dict[str, Any]:
         source_stat = input_path.stat()
@@ -561,22 +704,6 @@ class MeshCatalog:
         except (OSError, json.JSONDecodeError):
             return True
         return cached_signature != signature
-
-    def _coacd_input_path(self, name: str, mesh: trimesh.Trimesh) -> Path:
-        direct_path = mesh.metadata.get("coacd_input_path")
-        if direct_path is not None:
-            return Path(str(direct_path)).resolve()
-
-        export_dir = self.config.reconstruction_dir / "physicsdr_coacd_inputs"
-        export_dir.mkdir(parents=True, exist_ok=True)
-        export_path = export_dir / f"{name}_pose_optimized.obj"
-        source_path = Path(str(mesh.metadata["source_path"]).split("::", 1)[0])
-        if (
-            not export_path.exists()
-            or export_path.stat().st_mtime < source_path.stat().st_mtime
-        ):
-            mesh.export(export_path)
-        return export_path.resolve()
 
     @staticmethod
     def _load_coacd_parts(path: Path) -> tuple[trimesh.Trimesh, ...]:
@@ -638,7 +765,7 @@ class SceneGraphPlan:
 class HypothesisCodec:
     """Decode one normalized CMA-ME vector for the current graph unit."""
 
-    PARAMETERS_PER_OBJECT = 10
+    PARAMETERS_PER_OBJECT = 9
 
     def __init__(
         self,
@@ -668,7 +795,6 @@ class HypothesisCodec:
                     for name, asset in self.assets.items()
                 },
                 com_offsets={name: np.zeros(3) for name in self.assets},
-                frictions={name: 0.5 for name in self.assets},
             )
         )
         for object_index, name in enumerate(self.plan.unit):
@@ -680,10 +806,6 @@ class HypothesisCodec:
             translation = values[:3] * bounds.translation
             rotation = values[3:6] * bounds.rotation
             com_offset = values[6:9] * bounds.com_fraction * self.assets[name].extents
-            log_min, log_max = np.log(bounds.friction)
-            friction = math.exp(
-                0.5 * (log_min + log_max) + 0.5 * values[9] * (log_max - log_min)
-            )
 
             reference = self.plan.references[name]
             reference_nominal = (
@@ -695,14 +817,12 @@ class HypothesisCodec:
             nominal_relative = (
                 np.linalg.inv(reference_nominal) @ self.assets[name].nominal_pose
             )
-            sampled_relative = nominal_relative.copy()
-            sampled_relative[:3, :3] = (
-                Rotation.from_rotvec(rotation).as_matrix() @ nominal_relative[:3, :3]
-            )
-            sampled_relative[:3, 3] = nominal_relative[:3, 3] + translation
+            local_delta = np.eye(4, dtype=np.float64)
+            local_delta[:3, :3] = Rotation.from_rotvec(rotation).as_matrix()
+            local_delta[:3, 3] = translation
+            sampled_relative = nominal_relative @ local_delta
             hypothesis.poses[name] = reference_sampled @ sampled_relative
             hypothesis.com_offsets[name] = com_offset
-            hypothesis.frictions[name] = friction
         return hypothesis
 
 
@@ -742,14 +862,11 @@ class PoseDescriptor:
                 np.linalg.inv(nominal_reference)
                 @ self.assets[entry.object_name].nominal_pose
             )
+            local_delta = np.linalg.inv(nominal_relative) @ relative
             bounds = self.bounds[entry.object_name]
-            translation = (
-                relative[:3, 3] - nominal_relative[:3, 3]
-            ) / bounds.translation
+            translation = local_delta[:3, 3] / bounds.translation
             rotation = (
-                Rotation.from_matrix(
-                    nominal_relative[:3, :3].T @ relative[:3, :3]
-                ).as_rotvec()
+                Rotation.from_matrix(local_delta[:3, :3]).as_rotvec()
                 / bounds.rotation
             )
             output.extend((translation, rotation))
