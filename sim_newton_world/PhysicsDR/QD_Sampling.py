@@ -309,8 +309,10 @@ class QD_Sampling:
             self._descriptor_for_stage(plan), self.assets, self.bounds
         )
         archive = CVTArchive(
+            # solution_dim contains parameters to be optimized
             solution_dim=codec.solution_dim,
             centroids=self.qd_config.centroids,
+            # ranges is the diversity description 
             ranges=[(-1.0, 1.0)] * descriptor.dimension,
             samples=max(self.qd_config.centroids, self.qd_config.centroid_samples),
             seed=self.qd_config.seed + 101 * plan.index,

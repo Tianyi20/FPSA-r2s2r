@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import newton
 import numpy as np
@@ -109,6 +110,7 @@ class NewtonBatchEvaluator:
         *,
         device: wp.context.Device,
         viewer=None,
+        use_cuda_graph: bool = True,
     ):
         self.assets = assets
         self.shape_config = shape_config
@@ -116,6 +118,12 @@ class NewtonBatchEvaluator:
         self.objective_config = objective_config
         self.device = device
         self.viewer = viewer
+        self.use_cuda_graph = bool(use_cuda_graph)
+        if self.use_cuda_graph and solver_config.sim_substeps % 2:
+            raise ValueError("CUDA Graph requires an even simulation.sim_substeps")
+        self._cuda_graph_enabled = self.use_cuda_graph and bool(
+            getattr(device, "is_cuda", False)
+        )
         self.sim_time = 0.0
         self._viewer_camera_initialized = False
 
@@ -165,9 +173,7 @@ class NewtonBatchEvaluator:
             (world_count, object_count), dtype=wp.float32, device=self.device
         )
 
-        steps = max(1, math.ceil(self.solver_config.duration / self.solver_config.dt))
-        for step in range(steps):
-            self._step(batch)
+        def accumulate_motion() -> None:
             wp.launch(
                 accumulate_normalized_motion,
                 dim=(world_count, object_count),
@@ -184,7 +190,24 @@ class NewtonBatchEvaluator:
                 ],
                 device=self.device,
             )
-            self._render(batch, step)
+
+        graph = self.capture_sim(batch, accumulate_motion)
+        steps = max(1, math.ceil(self.solver_config.duration / self.solver_config.dt))
+        if steps % self.solver_config.sim_substeps != 0:
+            raise ValueError(
+                "Simulation steps must be divisible by sim_substeps when tail steps are disabled"
+            )
+        frames = steps // self.solver_config.sim_substeps
+        completed_steps = 0
+        frame_duration = self.solver_config.sim_substeps * self.solver_config.dt
+        for _ in range(frames):
+            if graph is None:
+                self.simulate(batch, accumulate_motion)
+            else:
+                wp.capture_launch(graph)
+            completed_steps += self.solver_config.sim_substeps
+            self.sim_time += frame_duration
+            self._render(batch, completed_steps - 1)
 
         duration = steps * self.solver_config.dt
         linear_terms = linear_integrals.numpy().astype(np.float64) / duration
@@ -256,13 +279,8 @@ class NewtonBatchEvaluator:
             max_penetration[world_id] = max(
                 max_penetration[world_id], max(0.0, -distance)
             )
-        for step in range(steps):
-            self._step(batch)
-            self._render(batch, step)
-            elapsed = (step + 1) * dt
-            if step % config.sample_stride:
-                continue
 
+        def sample_validation(elapsed: float) -> None:
             contact_snapshot = self._contact_snapshot(batch, distances, shape_lookup)
             for world_id, _, _, distance in contact_snapshot:
                 if not np.isfinite(distance):
@@ -272,7 +290,7 @@ class NewtonBatchEvaluator:
                     max_penetration[world_id], max(0.0, -distance)
                 )
             if elapsed + 1.0e-12 < tail_start:
-                continue
+                return
 
             observed_edges = [set() for _ in hypotheses]
             for world_id, left_name, right_name, distance in contact_snapshot:
@@ -303,7 +321,26 @@ class NewtonBatchEvaluator:
                     max_angular_speed[world_id],
                     float(np.linalg.norm(velocities[body_id, 3:])),
                 )
-            sample_counts += 1
+            sample_counts[:] += 1
+
+        graph = self.capture_sim(batch)
+        if steps % self.solver_config.sim_substeps != 0:
+            raise ValueError(
+                "Simulation steps must be divisible by sim_substeps when tail steps are disabled"
+            )
+        frames = steps // self.solver_config.sim_substeps
+        completed_steps = 0
+        frame_duration = self.solver_config.sim_substeps * dt
+        for _ in range(frames):
+            if graph is None:
+                self.simulate(batch)
+            else:
+                wp.capture_launch(graph)
+            completed_steps += self.solver_config.sim_substeps
+            self.sim_time += frame_duration
+            self._render(batch, completed_steps - 1)
+            if completed_steps % config.sample_stride == 0:
+                sample_validation(completed_steps * dt)
 
         settled_poses = self._extract_poses(batch, names)
         results = []
@@ -562,7 +599,7 @@ class NewtonBatchEvaluator:
             is_visible=is_visible,
         )
 
-    def _step(self, batch: _SimulationBatch) -> None:
+    def _device_step(self, batch: _SimulationBatch) -> None:
         # batch.pipeline.collide(batch.state_in, batch.contacts)
         batch.state_in.clear_forces()
         batch.solver.step(
@@ -573,6 +610,50 @@ class NewtonBatchEvaluator:
             self.solver_config.dt,
         )
         batch.state_in, batch.state_out = batch.state_out, batch.state_in
+
+    def simulate(
+        self,
+        batch: _SimulationBatch,
+        after_step: Callable[[], None] | None = None,
+    ) -> None:
+        for _ in range(self.solver_config.sim_substeps):
+            self._device_step(batch)
+            if after_step is not None:
+                after_step()
+
+    def capture_sim(
+        self,
+        batch: _SimulationBatch,
+        after_step: Callable[[], None] | None = None,
+    ) -> wp.Graph | None:
+        if not self._cuda_graph_enabled:
+            return None
+
+        state_in = batch.state_in
+        state_out = batch.state_out
+        try:
+            with wp.ScopedCapture(device=self.device) as capture:
+                self.simulate(batch, after_step)
+        except Exception as exc:
+            batch.state_in = state_in
+            batch.state_out = state_out
+            warnings.warn(
+                f"CUDA Graph capture failed; using eager simulation: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return None
+
+        if batch.state_in is not state_in or batch.state_out is not state_out:
+            batch.state_in = state_in
+            batch.state_out = state_out
+            raise RuntimeError(
+                "CUDA Graph requires an even simulation.sim_substeps"
+            )
+        return capture.graph
+
+    def _step(self, batch: _SimulationBatch) -> None:
+        self._device_step(batch)
         self.sim_time += self.solver_config.dt
 
     def _render(self, batch: _SimulationBatch, step: int) -> None:
