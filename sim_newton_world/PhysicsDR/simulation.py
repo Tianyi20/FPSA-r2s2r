@@ -211,13 +211,8 @@ class NewtonBatchEvaluator:
         duration = steps * self.solver_config.dt
         linear_terms = linear_integrals.numpy().astype(np.float64) / duration
         angular_terms = angular_integrals.numpy().astype(np.float64) / duration
-        weights = np.asarray(
-            [self.objective_config.weight(name) for name in objective_names],
-            dtype=np.float64,
-        )
         motion_costs = np.sum(
-            weights[None, :]
-            * (linear_terms + self.objective_config.rotation_weight * angular_terms),
+            linear_terms + self.objective_config.rotation_weight * angular_terms,
             axis=1,
         )
         qualities = 1.0 / (1.0 + motion_costs)

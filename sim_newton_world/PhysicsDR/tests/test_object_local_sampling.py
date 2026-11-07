@@ -235,11 +235,14 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             * self.assets["object"].extents,
         )
 
-    def test_stage_composition_does_not_transport_child_with_parent(self) -> None:
+    def test_stage_composition_transports_child_with_parent(self) -> None:
         parent_nominal = np.eye(4)
         child_nominal = np.eye(4)
         child_nominal[:3, 3] = (0.1, 0.2, 0.3)
         parent_settled = parent_nominal.copy()
+        parent_settled[:3, :3] = Rotation.from_euler(
+            "z", 30.0, degrees=True
+        ).as_matrix()
         parent_settled[:3, 3] = (0.05, -0.02, 0.01)
         child_settled = child_nominal.copy()
         child_settled[:3, 3] += (0.0, 0.01, -0.02)
@@ -284,7 +287,10 @@ class ObjectLocalSamplingTests(unittest.TestCase):
 
         composite = sampler.composites[0].hypothesis
         np.testing.assert_allclose(composite.poses["parent"], parent_settled)
-        np.testing.assert_allclose(composite.poses["child"], child_settled)
+        np.testing.assert_allclose(
+            composite.poses["child"],
+            parent_settled @ np.linalg.inv(parent_nominal) @ child_settled,
+        )
 
 
 if __name__ == "__main__":

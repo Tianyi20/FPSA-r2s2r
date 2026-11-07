@@ -440,10 +440,19 @@ class QD_Sampling:
         first_elites = self._elite_records(first_stage.archive)[:limit]
         # Top K candidates from stage2
         second_elites = self._elite_records(second_stage.archive)[:limit]
+        parent_name = next(
+            name
+            for name in second_stage.plan.conditioned_on
+            if name in first_stage.plan.unit
+        )
+        parent_nominal_inverse = np.linalg.inv(self.assets[parent_name].nominal_pose)
         # Then do a Cartesian product of two stages Top K candidates
         composite_id = 0
         for first_record in first_elites:
             first_hypothesis = first_record.settled_hypothesis()
+            parent_transport = (
+                first_hypothesis.poses[parent_name] @ parent_nominal_inverse
+            )
             for second_record in second_elites:
                 second_hypothesis = second_record.settled_hypothesis()
                 hypothesis = WorldHypothesis(
@@ -459,7 +468,9 @@ class QD_Sampling:
                         first_hypothesis.com_offsets[name].copy()
                     )
                 for name in second_stage.plan.unit:
-                    hypothesis.poses[name] = second_hypothesis.poses[name].copy()
+                    hypothesis.poses[name] = (
+                        parent_transport @ second_hypothesis.poses[name]
+                    )
                     hypothesis.com_offsets[name] = (
                         second_hypothesis.com_offsets[name].copy()
                     )

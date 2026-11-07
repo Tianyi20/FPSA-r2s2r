@@ -49,13 +49,9 @@ simulation:
   impratio: 10.0
 
 objective:
-  linear_scale_default: 0.05
-  angular_scale_default: 0.5
-  rotation_weight: 1.0
-  object_weights:
-    mug_tree: 1.0
-    manipulated_cup: 1.0
-    static_cup: 1.0
+  linear_scale_default: 0.05 # 线速度归一化尺度
+  angular_scale_default: 0.5 # 角速度归一化尺度
+  rotation_weight: 2.0 # 旋转惩罚权重
 
 diversity:
   # Each optimized object contributes its own local Delta_T_O coordinates.

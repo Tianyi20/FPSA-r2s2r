@@ -96,9 +96,9 @@ ExtractCupOnRack the graph produces two ordered optimization units:
 The stages maintain independent CMA-ME archives. Stage 1 simulates a dynamic
 mug tree against the plane. Stage 2 simulates both dynamic cups while the mug
 tree remains at its nominal world pose as a kinematic collision body. It does
-not inherit a Stage 1 elite. When stage elites are combined, each object's
-settled world pose is copied directly; cup poses are not transported by the
-selected mug-tree perturbation.
+not inherit a Stage 1 elite during optimization. When stage elites are combined,
+the cups are transported by the selected mug-tree transform from its nominal
+pose to its settled Stage 1 pose, as defined in the validation section below.
 
 For a unit containing $n$ objects, the default pose-only solution is
 $6n$-dimensional:
@@ -134,7 +134,7 @@ contact, or stability constraints. For simulation duration $T$,
 
 $$
 J_{\mathrm{motion}}=
-\sum_i w_i\frac{1}{T}\int_0^T
+\sum_i \frac{1}{T}\int_0^T
 \left[
 \frac{\lVert\mathbf v_{i,\mathrm{COM}}(t)\rVert_2}{v_i^\star}
 +
@@ -144,11 +144,11 @@ J_{\mathrm{motion}}=
 $$
 
 $v_i^\star$ and $\omega_i^\star$ are configurable characteristic linear
-and angular velocity scales. The implementation integrates velocity
-magnitudes at every physics substep with the trapezoidal rule and divides by
-the actual simulated duration. It must not integrate velocity vectors first,
-because motion in opposite directions would cancel. Since pyribs maximizes
-quality, the reported objective is
+and angular velocity scales. Every object contributes equally. The
+implementation integrates velocity magnitudes at every physics substep with
+the trapezoidal rule and divides by the actual simulated duration. It must not
+integrate velocity vectors first, because motion in opposite directions would
+cancel. Since pyribs maximizes quality, the reported objective is
 
 $$
 Q(x)=\frac{1}{1+J_{\mathrm{motion}}(x)}.

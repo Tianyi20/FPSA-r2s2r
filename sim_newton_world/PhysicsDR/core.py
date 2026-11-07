@@ -165,7 +165,6 @@ class MotionObjectiveConfig:
     angular_scale_default: float = 0.5
     linear_scales: Mapping[str, float] = field(default_factory=dict)
     angular_scales: Mapping[str, float] = field(default_factory=dict)
-    object_weights: Mapping[str, float] = field(default_factory=dict)
     rotation_weight: float = 1.0
 
     @classmethod
@@ -178,9 +177,6 @@ class MotionObjectiveConfig:
             },
             angular_scales={
                 k: float(v) for k, v in data.get("angular_scales", {}).items()
-            },
-            object_weights={
-                k: float(v) for k, v in data.get("object_weights", {}).items()
             },
             rotation_weight=float(data.get("rotation_weight", 1.0)),
         )
@@ -203,9 +199,6 @@ class MotionObjectiveConfig:
 
     def angular_scale(self, name: str) -> float:
         return self.angular_scales.get(name, self.angular_scale_default)
-
-    def weight(self, name: str) -> float:
-        return self.object_weights.get(name, 1.0)
 
 
 @dataclass(frozen=True)
