@@ -21,7 +21,6 @@ OBJECT_COLORS = {
     "manipulated_cup": (0.85, 0.15, 0.12),
     "static_cup": (0.82, 0.82, 0.82),
 }
-SAM3D_CAMERA_CONVENTION = np.diag((-1.0, -1.0, 1.0))
 SAM3D_LOCAL_AXIS_ROTATION = Rotation.from_euler("x", 90.0, degrees=True).as_matrix()
 SAM3D_FRAME_CONVENTION = "sam3d_object_local_rx90_scaled"
 
@@ -56,49 +55,23 @@ def sam3d_local_vertices(vertices: np.ndarray, scale: Sequence[float]) -> np.nda
     return (vertices * scale) @ SAM3D_LOCAL_AXIS_ROTATION.T
 
 
-def sam3d_nominal_pose(
-    translation: Sequence[float],
-    rotation_wxyz: Sequence[float],
-    camera_to_world: np.ndarray,
+def newton_world_pose(
+    translation: Sequence[float], rotation_wxyz: Sequence[float]
 ) -> np.ndarray:
-    """Recover the Newton-world nominal pose from raw SAM3D parameters."""
-    translation = vec3(translation, name="SAM3D translation")
+    """Build a Newton-world pose from params.npz translation and wxyz rotation."""
+    translation = vec3(translation, name="Newton-world translation")
     quaternion = np.asarray(rotation_wxyz, dtype=np.float64)
-    camera_to_world = np.asarray(camera_to_world, dtype=np.float64)
     if quaternion.shape != (4,) or not np.all(np.isfinite(quaternion)):
-        raise ValueError("SAM3D rotation must be a finite wxyz quaternion")
+        raise ValueError("Newton-world rotation must be a finite wxyz quaternion")
     if np.linalg.norm(quaternion) <= 0.0:
-        raise ValueError("SAM3D rotation quaternion must be nonzero")
-    if camera_to_world.shape != (4, 4) or not np.all(np.isfinite(camera_to_world)):
-        raise ValueError("camera_to_world must be a finite 4x4 matrix")
+        raise ValueError("Newton-world rotation quaternion must be nonzero")
 
-    rotation = Rotation.from_quat(
+    pose = np.eye(4, dtype=np.float64)
+    pose[:3, :3] = Rotation.from_quat(
         [quaternion[1], quaternion[2], quaternion[3], quaternion[0]]
     ).as_matrix()
-    pose = np.eye(4, dtype=np.float64)
-    pose[:3, :3] = (
-        camera_to_world[:3, :3] @ SAM3D_CAMERA_CONVENTION @ rotation.T
-    )
-    pose[:3, 3] = (
-        camera_to_world[:3, :3]
-        @ SAM3D_CAMERA_CONVENTION
-        @ translation
-        + camera_to_world[:3, 3]
-    )
+    pose[:3, 3] = translation
     return pose
-
-
-def compose_child_pose(
-    parent_pose: np.ndarray,
-    parent_nominal_pose: np.ndarray,
-    child_pose: np.ndarray,
-) -> np.ndarray:
-    """Transport a settled child pose from the nominal to a sampled parent."""
-    return (
-        np.asarray(parent_pose, dtype=np.float64)
-        @ np.linalg.inv(np.asarray(parent_nominal_pose, dtype=np.float64))
-        @ np.asarray(child_pose, dtype=np.float64)
-    )
 
 
 @dataclass(frozen=True)
@@ -131,15 +104,9 @@ class ShapeConfig:
     mu_torsional: float = 0.0005
     mu_rolling: float = 0.00001
     friction: float = 1.2
-    contact_voxel_resolution: tuple[int, int, int] = (4, 4, 4)
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "ShapeConfig":
-        resolution = tuple(map(int, data.get("contact_voxel_resolution", (4, 4, 4))))
-        if len(resolution) != 3 or min(resolution) < 1:
-            raise ValueError(
-                "shape.contact_voxel_resolution must contain three positive integers"
-            )
         config = cls(
             density=float(data.get("density", 500.0)),
             restitution=float(data.get("restitution", 0.0)),
@@ -148,7 +115,6 @@ class ShapeConfig:
             mu_torsional=float(data.get("mu_torsional", 0.0005)),
             mu_rolling=float(data.get("mu_rolling", 0.00001)),
             friction=float(data.get("friction", 1.2)),
-            contact_voxel_resolution=resolution,
         )
         if config.friction <= 0.0:
             raise ValueError("shape.friction must be positive")
@@ -166,8 +132,6 @@ class SolverConfig:
     nconmax: int = 1000
     njmax: int = 2000
     impratio: float = 1000.0
-    rigid_contact_max_per_world: int = 1024
-    collision_max_triangle_pairs_per_world: int = 8192
 
     @property
     def dt(self) -> float:
@@ -185,12 +149,6 @@ class SolverConfig:
             nconmax=int(data.get("nconmax", 1000)),
             njmax=int(data.get("njmax", 2000)),
             impratio=float(data.get("impratio", 1000.0)),
-            rigid_contact_max_per_world=int(
-                data.get("rigid_contact_max_per_world", 1024)
-            ),
-            collision_max_triangle_pairs_per_world=int(
-                data.get("collision_max_triangle_pairs_per_world", 8192)
-            ),
         )
         if config.fps < 1 or config.sim_substeps < 1 or config.duration <= 0.0:
             raise ValueError(
@@ -286,6 +244,61 @@ class QDConfig:
 
 
 @dataclass(frozen=True)
+class DiversityConfig:
+    """Pose coordinates retained as QD diversity for every optimized object.
+
+    The descriptor source is deliberately not configurable: it is always the
+    pre-simulation sampled pose. Object membership is also invariant and comes
+    from the current stage's ``StagePlan.unit``.
+    """
+
+    translation_axes: tuple[int, ...] = (0, 1, 2)
+    rotation_axes: tuple[int, ...] = ()
+
+    @property
+    def dimensions_per_object(self) -> int:
+        return len(self.translation_axes) + len(self.rotation_axes)
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "DiversityConfig":
+        # ``relative_poses`` appeared in saved configs before stage membership
+        # became an invariant. Ignore it so archived runs remain viewable.
+        unknown = set(data) - {"translation", "rotation", "relative_poses"}
+        if unknown:
+            raise ValueError(
+                "diversity only accepts translation and rotation axes; "
+                f"unknown fields: {sorted(unknown)}"
+            )
+        config = cls(
+            translation_axes=_descriptor_axes(
+                data.get("translation", ("x", "y", "z")),
+                name="diversity.translation",
+            ),
+            rotation_axes=_descriptor_axes(
+                data.get("rotation", ()), name="diversity.rotation"
+            ),
+        )
+        if config.dimensions_per_object == 0:
+            raise ValueError(
+                "diversity must retain at least one translation or rotation axis"
+            )
+        return config
+
+
+def _descriptor_axes(value: Any, *, name: str) -> tuple[int, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name} must be a list containing x, y, and/or z")
+    lookup = {"x": 0, "y": 1, "z": 2}
+    labels = tuple(str(axis).lower() for axis in value)
+    invalid = [axis for axis in labels if axis not in lookup]
+    if invalid:
+        raise ValueError(f"{name} contains invalid axes: {invalid}")
+    if len(labels) != len(set(labels)):
+        raise ValueError(f"{name} must not contain duplicate axes")
+    return tuple(lookup[axis] for axis in labels)
+
+
+@dataclass(frozen=True)
 class ValidationConfig:
     enabled: bool = True
     duration: float = 1.0
@@ -326,60 +339,25 @@ class ValidationConfig:
 
 @dataclass(frozen=True)
 class MeshConfig:
-    source: str
     reconstruction_dir: Path
-    camera_metadata_path: Path
-    camera_index: int = 0
-    collision_representation: str = "coacd"
     coacd_threshold: float = 0.03
     coacd_preprocess_resolution: int = 100
     coacd_max_hull_vertices: int = 64
     render_collision_proxies: bool = False
-    sdf_max_resolution: int = 128
-    sdf_narrow_band_range: tuple[float, float] = (-0.01, 0.01)
-    sdf_margin: float = 0.005
-    sdf_texture_format: str = "uint16"
-    sdf_cache_dir: Path = Path("~/.cache/fpsa_newton/sdf")
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], *, repository: Path) -> "MeshConfig":
         reconstruction_dir = Path(data["reconstruction_dir"]).expanduser()
         if not reconstruction_dir.is_absolute():
             reconstruction_dir = repository / reconstruction_dir
-        camera_metadata_path = Path(
-            data.get("camera_metadata_path", reconstruction_dir.parent / "da3_output.npz")
-        ).expanduser()
-        if not camera_metadata_path.is_absolute():
-            camera_metadata_path = repository / camera_metadata_path
-        source = str(data.get("source", "reconstructed"))
-        if source not in {"reconstructed", "pose_optimized"}:
-            raise ValueError("meshes.source must be reconstructed or pose_optimized")
-        collision_representation = str(
-            data.get("collision_representation", "coacd")
-        ).lower()
-        if collision_representation not in {"coacd", "sdf"}:
-            raise ValueError("meshes.collision_representation must be coacd or sdf")
         config = cls(
-            source=source,
             reconstruction_dir=reconstruction_dir.resolve(),
-            camera_metadata_path=camera_metadata_path.resolve(),
-            camera_index=int(data.get("camera_index", 0)),
-            collision_representation=collision_representation,
             coacd_threshold=float(data.get("coacd_threshold", 0.03)),
             coacd_preprocess_resolution=int(
                 data.get("coacd_preprocess_resolution", 100)
             ),
             coacd_max_hull_vertices=int(data.get("coacd_max_hull_vertices", 64)),
             render_collision_proxies=bool(data.get("render_collision_proxies", False)),
-            sdf_max_resolution=int(data.get("sdf_max_resolution", 128)),
-            sdf_narrow_band_range=tuple(
-                map(float, data.get("sdf_narrow_band_range", (-0.01, 0.01)))
-            ),
-            sdf_margin=float(data.get("sdf_margin", 0.005)),
-            sdf_texture_format=str(data.get("sdf_texture_format", "uint16")),
-            sdf_cache_dir=Path(
-                data.get("sdf_cache_dir", "~/.cache/fpsa_newton/sdf")
-            ).expanduser(),
         )
         if config.coacd_threshold <= 0.0:
             raise ValueError("meshes.coacd_threshold must be positive")
@@ -387,8 +365,6 @@ class MeshConfig:
             raise ValueError("meshes.coacd_preprocess_resolution must be positive")
         if config.coacd_max_hull_vertices < 4:
             raise ValueError("meshes.coacd_max_hull_vertices must be at least 4")
-        if config.camera_index < 0:
-            raise ValueError("meshes.camera_index must be non-negative")
         return config
 
 
@@ -396,19 +372,18 @@ class MeshConfig:
 class ObjectAsset:
     name: str
     mesh: newton.Mesh
-    collision_meshes: tuple[newton.Mesh, ...]
-    collision_representation: str
-    render_collision_proxy: bool
+    convex_parts: tuple[newton.Mesh, ...]
+    render_collision_proxies: bool
     nominal_pose: np.ndarray
     extents: np.ndarray
     source_path: str
     parameter_path: str
-    collision_source_path: str
+    coacd_path: str
     scale: np.ndarray
-    sam3d_translation: np.ndarray
-    sam3d_rotation_wxyz: np.ndarray
-    camera_to_world: np.ndarray
-    frame_convention: str
+    translation: np.ndarray
+    rotation_wxyz: np.ndarray
+    pose_frame: str
+    local_frame_convention: str
     world_reconstruction_error: float | None
 
 
@@ -428,10 +403,13 @@ class WorldHypothesis:
 
 @dataclass(frozen=True)
 class StagePlan:
+    """
+    优化对象：unit
+    仿真时固定的条件对象：conditioned_on（不参与 pose 坐标变换）
+    """
     index: int
     unit: tuple[str, ...]
     conditioned_on: tuple[str, ...]
-    references: Mapping[str, str]
 
     @property
     def name(self) -> str:
@@ -441,7 +419,6 @@ class StagePlan:
 @dataclass(frozen=True)
 class DescriptorEntry:
     object_name: str
-    reference_name: str
 
 
 class GeometryProvider:
@@ -461,56 +438,16 @@ class IdentityGeometryProvider(GeometryProvider):
 
 
 class MeshCatalog:
-    def __init__(self, config: MeshConfig, *, device: wp.context.Device):
+    def __init__(self, config: MeshConfig):
         self.config = config
-        self.device = device
 
     def load(self) -> dict[str, ObjectAsset]:
-        camera_to_world = self._load_camera_to_world()
-        return {
-            name: self._load_object(name, camera_to_world) for name in OBJECT_NAMES
-        }
+        return {name: self._load_object(name) for name in OBJECT_NAMES}
 
-    def _load_camera_to_world(self) -> np.ndarray:
-        path = self.config.camera_metadata_path
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        with np.load(path, allow_pickle=False) as metadata:
-            if "extrinsics" not in metadata:
-                raise KeyError(f"{path} does not contain extrinsics")
-            extrinsics = np.asarray(metadata["extrinsics"], dtype=np.float64)
-            if extrinsics.ndim != 3 or extrinsics.shape[1:] != (4, 4):
-                raise ValueError(
-                    f"Expected extrinsics with shape (N, 4, 4), got {extrinsics.shape}"
-                )
-            if self.config.camera_index >= len(extrinsics):
-                raise IndexError(
-                    f"camera_index={self.config.camera_index} is outside "
-                    f"{path} with {len(extrinsics)} cameras"
-                )
-            if "extrinsics_convention" in metadata:
-                convention = str(metadata["extrinsics_convention"].item())
-                if convention != "camera_to_world":
-                    raise ValueError(
-                        f"Expected camera_to_world extrinsics in {path}, got {convention}"
-                    )
-            camera_to_world = extrinsics[self.config.camera_index]
-        if camera_to_world.shape != (4, 4):
-            raise ValueError(
-                f"Expected a 4x4 camera extrinsic, got {camera_to_world.shape}"
-            )
-        return camera_to_world
-
-    def _load_object(
-        self, name: str, camera_to_world: np.ndarray
-    ) -> ObjectAsset:
+    def _load_object(self, name: str) -> ObjectAsset:
         object_dir = self.config.reconstruction_dir / name
         source_path = object_dir / "result.obj"
-        parameter_path = (
-            object_dir / "params.npz"
-            if self.config.source == "reconstructed"
-            else object_dir / "pose_optimization" / "optimized_params.npz"
-        )
+        parameter_path = object_dir / "params.npz"
         if not source_path.is_file():
             raise FileNotFoundError(source_path)
         if not parameter_path.is_file():
@@ -526,6 +463,30 @@ class MeshCatalog:
             rotation_wxyz = self._parameter_vector(
                 parameters, "rotation", 4, parameter_path
             )
+            pose_frame = self._parameter_string(
+                parameters, "pose_frame", parameter_path
+            )
+            rotation_convention = self._parameter_string(
+                parameters, "rotation_convention", parameter_path
+            )
+            local_frame_convention = self._parameter_string(
+                parameters, "local_frame_convention", parameter_path
+            )
+        if pose_frame != "newton_world":
+            raise ValueError(
+                f"{parameter_path}:pose_frame must be 'newton_world', got "
+                f"{pose_frame!r}"
+            )
+        if rotation_convention != "wxyz":
+            raise ValueError(
+                f"{parameter_path}:rotation_convention must be 'wxyz', got "
+                f"{rotation_convention!r}"
+            )
+        if local_frame_convention != SAM3D_FRAME_CONVENTION:
+            raise ValueError(
+                f"{parameter_path}:local_frame_convention must be "
+                f"{SAM3D_FRAME_CONVENTION!r}, got {local_frame_convention!r}"
+            )
         return self._build_asset(
             name,
             mesh,
@@ -534,7 +495,8 @@ class MeshCatalog:
             scale=scale,
             translation=translation,
             rotation_wxyz=rotation_wxyz,
-            camera_to_world=camera_to_world,
+            pose_frame=pose_frame,
+            local_frame_convention=local_frame_convention,
         )
 
     @staticmethod
@@ -548,6 +510,17 @@ class MeshCatalog:
             raise ValueError(f"{path}:{key} must contain {size} finite values")
         return value
 
+    @staticmethod
+    def _parameter_string(
+        parameters: Mapping[str, Any], key: str, path: Path
+    ) -> str:
+        if key not in parameters:
+            raise KeyError(f"{path} does not contain {key}")
+        value = np.asarray(parameters[key])
+        if value.size != 1:
+            raise ValueError(f"{path}:{key} must contain one string")
+        return str(value.reshape(()).item())
+
     def _build_asset(
         self,
         name: str,
@@ -558,7 +531,8 @@ class MeshCatalog:
         scale: np.ndarray,
         translation: np.ndarray,
         rotation_wxyz: np.ndarray,
-        camera_to_world: np.ndarray,
+        pose_frame: str,
+        local_frame_convention: str,
     ) -> ObjectAsset:
         local_vertices = sam3d_local_vertices(mesh.vertices, scale).astype(np.float32)
         extents = local_vertices.max(axis=0) - local_vertices.min(axis=0)
@@ -573,47 +547,28 @@ class MeshCatalog:
             is_solid=True,
             color=OBJECT_COLORS[name],
         )
-        if self.config.collision_representation == "sdf":
-            cache_dir = self.config.sdf_cache_dir.resolve()
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            newton_mesh.build_sdf(
-                device=self.device,
-                max_resolution=self.config.sdf_max_resolution,
-                narrow_band_range=self.config.sdf_narrow_band_range,
-                margin=self.config.sdf_margin,
-                texture_format=self.config.sdf_texture_format,
-                cache_dir=cache_dir,
-            )
-            collision_meshes = (newton_mesh,)
-            collision_source_path = str(source_path)
-        else:
-            collision_source_path, collision_meshes = self._build_coacd_meshes(
-                name, source_path, scale
-            )
-        nominal_pose = sam3d_nominal_pose(
-            translation, rotation_wxyz, camera_to_world
+        coacd_path, convex_parts = self._build_coacd_meshes(
+            name, source_path, scale
         )
-        reconstruction_error = (
-            self._world_reconstruction_error(name, local_vertices, nominal_pose)
-            if self.config.source == "reconstructed"
-            else None
+        nominal_pose = newton_world_pose(translation, rotation_wxyz)
+        reconstruction_error = self._world_reconstruction_error(
+            name, local_vertices, nominal_pose
         )
         return ObjectAsset(
             name=name,
             mesh=newton_mesh,
-            collision_meshes=collision_meshes,
-            collision_representation=self.config.collision_representation,
-            render_collision_proxy=self.config.render_collision_proxies,
+            convex_parts=convex_parts,
+            render_collision_proxies=self.config.render_collision_proxies,
             nominal_pose=nominal_pose,
             extents=extents.astype(np.float64),
             source_path=str(source_path),
             parameter_path=str(parameter_path),
-            collision_source_path=collision_source_path,
+            coacd_path=coacd_path,
             scale=scale.copy(),
-            sam3d_translation=translation.copy(),
-            sam3d_rotation_wxyz=rotation_wxyz.copy(),
-            camera_to_world=np.asarray(camera_to_world, dtype=np.float64).copy(),
-            frame_convention=SAM3D_FRAME_CONVENTION,
+            translation=translation.copy(),
+            rotation_wxyz=rotation_wxyz.copy(),
+            pose_frame=pose_frame,
+            local_frame_convention=local_frame_convention,
             world_reconstruction_error=reconstruction_error,
         )
 
@@ -640,7 +595,7 @@ class MeshCatalog:
             json.dumps(signature, indent=2, sort_keys=True), encoding="utf-8"
         )
         parts = self._load_coacd_parts(output_path)
-        collision_meshes = tuple(
+        convex_parts = tuple(
             newton.Mesh(
                 vertices=sam3d_local_vertices(part.vertices, scale).astype(np.float32),
                 indices=np.asarray(part.faces, dtype=np.int32).reshape(-1),
@@ -652,11 +607,11 @@ class MeshCatalog:
             for part in parts
         )
         print(
-            f"[coacd] object={name}, parts={len(collision_meshes)}, "
+            f"[coacd] object={name}, parts={len(convex_parts)}, "
             f"proxy={output_path}",
             flush=True,
         )
-        return str(output_path), collision_meshes
+        return str(output_path), convex_parts
 
     def _world_reconstruction_error(
         self, name: str, local_vertices: np.ndarray, nominal_pose: np.ndarray
@@ -737,19 +692,7 @@ class SceneGraphPlan:
     def _stage(self, index: int, step: Mapping[str, Any]) -> StagePlan:
         unit = tuple(step["unit"])
         conditioned = tuple(step.get("conditioned_on", ()))
-        references = {}
-        for name in unit:
-            references[name] = next(
-                (
-                    relation["source"]
-                    for relation in self.relations
-                    if relation.get("directed", False)
-                    and relation["target"] == name
-                    and relation["source"] in conditioned
-                ),
-                conditioned[0] if conditioned else PLANE,
-            )
-        return StagePlan(index, unit, conditioned, references)
+        return StagePlan(index, unit, conditioned)
 
     def required_edges(
         self, relation_types: Iterable[str]
@@ -763,111 +706,93 @@ class SceneGraphPlan:
 
 
 class HypothesisCodec:
-    """Decode one normalized CMA-ME vector for the current graph unit."""
+    """Apply an object-local perturbation: T_WO' = T_WO^0 @ Delta_T_O."""
 
-    PARAMETERS_PER_OBJECT = 9
+    POSE_PARAMETERS = 6
+    COM_PARAMETERS = 3
 
     def __init__(
         self,
         plan: StagePlan,
         assets: Mapping[str, ObjectAsset],
         bounds: Mapping[str, SearchBounds],
+        *,
+        optimize_com_offset: bool = False,
     ):
         self.plan = plan
         self.assets = assets
         self.bounds = bounds
-        self.solution_dim = self.PARAMETERS_PER_OBJECT * len(plan.unit)
+        self.optimize_com_offset = optimize_com_offset
+        self.parameters_per_object = self.POSE_PARAMETERS + (
+            self.COM_PARAMETERS if optimize_com_offset else 0
+        )
+        self.solution_dim = self.parameters_per_object * len(plan.unit)
 
-    def decode(
-        self, solution: np.ndarray, parent: WorldHypothesis | None
-    ) -> WorldHypothesis:
+    def decode(self, solution: np.ndarray) -> WorldHypothesis:
         solution = np.asarray(solution, dtype=np.float64)
         if solution.shape != (self.solution_dim,):
             raise ValueError(
                 f"Expected solution shape {(self.solution_dim,)}, got {solution.shape}"
             )
-        hypothesis = (
-            parent.copy()
-            if parent is not None
-            else WorldHypothesis(
-                poses={
-                    name: asset.nominal_pose.copy()
-                    for name, asset in self.assets.items()
-                },
-                com_offsets={name: np.zeros(3) for name in self.assets},
-            )
+        hypothesis = WorldHypothesis(
+            poses={
+                name: asset.nominal_pose.copy() for name, asset in self.assets.items()
+            },
+            com_offsets={name: np.zeros(3) for name in self.assets},
         )
         for object_index, name in enumerate(self.plan.unit):
-            start = object_index * self.PARAMETERS_PER_OBJECT
+            start = object_index * self.parameters_per_object
             values = np.clip(
-                solution[start : start + self.PARAMETERS_PER_OBJECT], -1.0, 1.0
+                solution[start : start + self.parameters_per_object], -1.0, 1.0
             )
             bounds = self.bounds[name]
             translation = values[:3] * bounds.translation
             rotation = values[3:6] * bounds.rotation
-            com_offset = values[6:9] * bounds.com_fraction * self.assets[name].extents
 
-            reference = self.plan.references[name]
-            reference_nominal = (
-                np.eye(4) if reference == PLANE else self.assets[reference].nominal_pose
-            )
-            reference_sampled = (
-                np.eye(4) if reference == PLANE else hypothesis.poses[reference]
-            )
-            nominal_relative = (
-                np.linalg.inv(reference_nominal) @ self.assets[name].nominal_pose
-            )
             local_delta = np.eye(4, dtype=np.float64)
             local_delta[:3, :3] = Rotation.from_rotvec(rotation).as_matrix()
             local_delta[:3, 3] = translation
-            sampled_relative = nominal_relative @ local_delta
-            hypothesis.poses[name] = reference_sampled @ sampled_relative
-            hypothesis.com_offsets[name] = com_offset
+            hypothesis.poses[name] = self.assets[name].nominal_pose @ local_delta
+            if self.optimize_com_offset:
+                hypothesis.com_offsets[name] = (
+                    values[6:9] * bounds.com_fraction * self.assets[name].extents
+                )
         return hypothesis
 
 
 class PoseDescriptor:
-    """Configurable pre-simulation relative-pose descriptor."""
+    """Recover each object's local Delta_T_O from its sampled world pose."""
 
     def __init__(
         self,
         entries: Sequence[DescriptorEntry],
         assets: Mapping[str, ObjectAsset],
         bounds: Mapping[str, SearchBounds],
+        diversity: DiversityConfig | None = None,
     ):
         if not entries:
             raise ValueError("A pose descriptor needs at least one entry")
         self.entries = tuple(entries)
         self.assets = assets
         self.bounds = bounds
-        self.dimension = 6 * len(entries)
+        self.diversity = diversity or DiversityConfig()
+        self.dimension = self.diversity.dimensions_per_object * len(entries)
 
     def measure(self, hypothesis: WorldHypothesis) -> np.ndarray:
         output = []
         for entry in self.entries:
-            reference_pose = (
-                np.eye(4)
-                if entry.reference_name == PLANE
-                else hypothesis.poses[entry.reference_name]
+            nominal_pose = self.assets[entry.object_name].nominal_pose
+            local_delta = (
+                np.linalg.inv(nominal_pose) @ hypothesis.poses[entry.object_name]
             )
-            relative = (
-                np.linalg.inv(reference_pose) @ hypothesis.poses[entry.object_name]
-            )
-            nominal_reference = (
-                np.eye(4)
-                if entry.reference_name == PLANE
-                else self.assets[entry.reference_name].nominal_pose
-            )
-            nominal_relative = (
-                np.linalg.inv(nominal_reference)
-                @ self.assets[entry.object_name].nominal_pose
-            )
-            local_delta = np.linalg.inv(nominal_relative) @ relative
             bounds = self.bounds[entry.object_name]
             translation = local_delta[:3, 3] / bounds.translation
-            rotation = (
-                Rotation.from_matrix(local_delta[:3, :3]).as_rotvec()
-                / bounds.rotation
-            )
-            output.extend((translation, rotation))
+            if self.diversity.translation_axes:
+                output.append(translation[list(self.diversity.translation_axes)])
+            if self.diversity.rotation_axes:
+                rotation = (
+                    Rotation.from_matrix(local_delta[:3, :3]).as_rotvec()
+                    / bounds.rotation
+                )
+                output.append(rotation[list(self.diversity.rotation_axes)])
         return np.clip(np.concatenate(output), -1.0, 1.0)

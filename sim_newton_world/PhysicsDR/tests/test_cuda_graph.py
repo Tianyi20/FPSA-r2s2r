@@ -38,7 +38,7 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         config = load_config(CONFIG)
-        config["simulation"]["duration"] = 0.02
+        config["simulation"]["duration"] = 1.0 / config["simulation"]["fps"]
         cls.sampler = QD_Sampling(config, repository=REPOSITORY)
         cls.hypothesis = WorldHypothesis(
             poses={
@@ -103,6 +103,17 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
         )
         self.assertFalse(evaluator._cuda_graph_enabled)
 
+    def test_batch_build_does_not_create_newton_collision_pipeline(self) -> None:
+        with mock.patch(
+            "sim_newton_world.PhysicsDR.simulation.newton.CollisionPipeline",
+            side_effect=AssertionError("Newton collision pipeline must not be used"),
+        ):
+            batch = self.evaluator(False)._build_batch(
+                [self.hypothesis.copy()], ("mug_tree",)
+            )
+        self.assertNotIn("pipeline", batch.__dict__)
+        self.assertNotIn("contacts", batch.__dict__)
+
     def test_evaluate_matches_eager_execution(self) -> None:
         eager = self.evaluator(False).evaluate(
             [self.hypothesis.copy()], ("mug_tree",)
@@ -138,8 +149,8 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
     def test_validate_matches_eager_execution(self) -> None:
         config = replace(
             self.sampler.validation_config,
-            duration=0.02,
-            tail_duration=0.01,
+            duration=1.0 / self.sampler.solver_config.fps,
+            tail_duration=1.0 / self.sampler.solver_config.fps,
             sample_stride=10,
         )
         eager_results, eager_poses = self.evaluator(False).validate(

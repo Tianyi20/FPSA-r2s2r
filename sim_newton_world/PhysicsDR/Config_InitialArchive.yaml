@@ -1,28 +1,20 @@
 device: cuda:0
 
 meshes:
-  source: reconstructed  # Switch to pose_optimized when needed.
-  reconstruction_dir: source_worlds/WorldSampler/dataset/ExtractCupOnRack/ExtractCupOnRack_manipulated_cup_mug_tree_static_cup_multiobj_s1a30_s2e30_20261102_213253
-  camera_metadata_path: source_worlds/WorldSampler/dataset/ExtractCupOnRack/da3_output.npz
-  camera_index: 0
-  collision_representation: coacd  # coacd | sdf
+  reconstruction_dir: source_worlds/WorldSampler/dataset/ExtractCupOnRack/ExtractCupOnRack_manipulated_cup_mug_tree_static_cup_multiobj_s1a30_s2e30_20261107_150347
   coacd_threshold: 0.03
   coacd_preprocess_resolution: 100
   coacd_max_hull_vertices: 64
   render_collision_proxies: false
-  sdf_max_resolution: 512
-  sdf_narrow_band_range: [-0.01, 0.01]
-  sdf_margin: 0.005
-  sdf_texture_format: uint16
-  sdf_cache_dir: ~/.cache/fpsa_newton/sdf
 
 scene_graph:
   graph_path: source_worlds/WorldSampler/dataset/ExtractCupOnRack/scene_graph_artifacts/scene_graph_vlm.json
   optimization_plan_path: source_worlds/WorldSampler/dataset/ExtractCupOnRack/scene_graph_artifacts/optimization_plan.json
 
 search:
+  optimize_com_offset: false  # false: pose only (translation + rotation)
   default:
-    # Translation and rotation bounds are expressed in each object's SAM3D frame.
+    # Bounds define each object's local Delta_T_O in T_WO' = T_WO^0 @ Delta_T_O.
     translation: [0.02, 0.02, 0.02]
     rotation_deg: [10.0, 10.0, 10.0]
     com_fraction: [0.12, 0.12, 0.12]
@@ -44,7 +36,6 @@ shape:
   mu_torsional: 0.0005
   mu_rolling: 0.00001
   friction: 1.2  # Fixed lateral friction for objects and ground.
-  contact_voxel_resolution: [4, 4, 4]
 
 simulation:
   fps: 120
@@ -55,9 +46,7 @@ simulation:
   line_search_iterations: 100
   nconmax: 1000
   njmax: 2000
-  impratio: 1000.0
-  rigid_contact_max_per_world: 1024
-  collision_max_triangle_pairs_per_world: 8192
+  impratio: 10.0
 
 objective:
   linear_scale_default: 0.05
@@ -69,19 +58,21 @@ objective:
     static_cup: 1.0
 
 diversity:
-  relative_poses:
-    - object: manipulated_cup
-      reference: mug_tree
+  # Each optimized object contributes its own local Delta_T_O coordinates.
+  translation: [x, y, z]
+  rotation: []
 
 qd:
   seed: 42
-  iterations: 30
-  emitters: 20
-  batch_size: 64
-  centroids: 512
+  iterations: 300
+  emitters: 60
+  batch_size: 32
+  centroids: 256
   centroid_samples: 20000
-  sigma0: 0.15
-  seed_spread: 0.2
+  # initial standard deviation for the CMA-ES search distribution
+  sigma0: 0.10
+  # bounds used for uniform sampling of the initial guess of the solution
+  seed_spread: 1.0
 
 validation:
   enabled: true

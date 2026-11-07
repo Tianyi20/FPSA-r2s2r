@@ -16,8 +16,8 @@ from ribs.schedulers import Scheduler
 
 from .core import (
     OBJECT_NAMES,
-    PLANE,
     DescriptorEntry,
+    DiversityConfig,
     GeometryProvider,
     HypothesisCodec,
     IdentityGeometryProvider,
@@ -33,10 +33,10 @@ from .core import (
     StagePlan,
     ValidationConfig,
     WorldHypothesis,
-    compose_child_pose,
 )
 from .simulation import NewtonBatchEvaluator, ValidationResult
 
+from icecream import ic
 
 @dataclass
 class EvaluationRecord:
@@ -140,28 +140,21 @@ class QD_Sampling:
             self._repository_path(graph_config["graph_path"]),
             self._repository_path(graph_config["optimization_plan_path"]),
         )
-        self.bounds = self._load_bounds(config.get("search", {}))
-        diversity_config = config.get(
-            "diversity",
-            {
-                "relative_poses": [
-                    {"object": "manipulated_cup", "reference": "mug_tree"}
-                ]
-            },
+        search_config = config.get("search", {})
+        self.optimize_com_offset = bool(
+            search_config.get("optimize_com_offset", False)
         )
-        self.descriptor_entries = tuple(
-            DescriptorEntry(
-                object_name=str(entry["object"]),
-                reference_name=str(entry["reference"]),
-            )
-            for entry in diversity_config["relative_poses"]
+        self.bounds = self._load_bounds(search_config)
+        self.diversity_config = DiversityConfig.from_mapping(
+            config.get("diversity", {})
         )
 
         mesh_start = time.perf_counter()
-        base_assets = MeshCatalog(self.mesh_config, device=self.device).load()
+        # Keep mesh vertices object-local; params.npz supplies the nominal world pose.
+        base_assets = MeshCatalog(self.mesh_config).load()
         print(
-            f"[mesh_preprocessing] source={self.mesh_config.source}, "
-            f"collision={self.mesh_config.collision_representation}, "
+            "[mesh_preprocessing] source=params.npz (newton_world), "
+            "collision=mujoco/coacd, "
             f"objects={len(base_assets)}, elapsed="
             f"{time.perf_counter() - mesh_start:.3f}s",
             flush=True,
@@ -273,22 +266,20 @@ class QD_Sampling:
             json.dumps(validated_payload, indent=2), encoding="utf-8"
         )
         mesh_manifest = {
-            "source": self.mesh_config.source,
-            "collision_representation": self.mesh_config.collision_representation,
+            "source": "params.npz",
+            "collision": "mujoco/coacd",
             "objects": {
                 name: {
                     "source_path": asset.source_path,
                     "parameter_path": asset.parameter_path,
-                    "collision_source_path": asset.collision_source_path,
-                    "collision_representation": asset.collision_representation,
-                    "collision_shape_count": len(asset.collision_meshes),
+                    "coacd_path": asset.coacd_path,
+                    "convex_part_count": len(asset.convex_parts),
                     "nominal_pose": asset.nominal_pose.tolist(),
-                    "sam3d_scale": asset.scale.tolist(),
-                    "sam3d_translation": asset.sam3d_translation.tolist(),
-                    "sam3d_rotation_wxyz": asset.sam3d_rotation_wxyz.tolist(),
-                    "camera_to_world": asset.camera_to_world.tolist(),
-                    "camera_index": self.mesh_config.camera_index,
-                    "frame_convention": asset.frame_convention,
+                    "scale": asset.scale.tolist(),
+                    "translation": asset.translation.tolist(),
+                    "rotation_wxyz": asset.rotation_wxyz.tolist(),
+                    "pose_frame": asset.pose_frame,
+                    "local_frame_convention": asset.local_frame_convention,
                     "world_reconstruction_error": asset.world_reconstruction_error,
                     "extents": asset.extents.tolist(),
                 }
@@ -304,12 +295,31 @@ class QD_Sampling:
         return output
 
     def _sample_stage(self, plan: StagePlan) -> StageResult:
-        codec = HypothesisCodec(plan, self.assets, self.bounds)
-        descriptor = PoseDescriptor(
-            self._descriptor_for_stage(plan), self.assets, self.bounds
+        codec = HypothesisCodec(
+            plan,
+            self.assets,
+            self.bounds,
+            optimize_com_offset=self.optimize_com_offset,
         )
+        descriptor = PoseDescriptor(
+            self._descriptor_for_stage(plan),
+            self.assets,
+            self.bounds,
+            self.diversity_config,
+        )
+        expected_measure_dim = (
+            len(plan.unit) * self.diversity_config.dimensions_per_object
+        )
+        if descriptor.dimension != expected_measure_dim:
+            raise RuntimeError(
+                f"{plan.name}: descriptor dimension {descriptor.dimension} does not "
+                f"match {len(plan.unit)} optimized objects x "
+                f"{self.diversity_config.dimensions_per_object} diversity dimensions"
+            )
+        # ic(descriptor)
+        # ic(descriptor.dimension)
         archive = CVTArchive(
-            # solution_dim contains parameters to be optimized
+            # Dimensionality of solutions in the archive.
             solution_dim=codec.solution_dim,
             centroids=self.qd_config.centroids,
             # ranges is the diversity description 
@@ -327,6 +337,7 @@ class QD_Sampling:
                     self.qd_config.seed_spread,
                     codec.solution_dim,
                 )
+            # ic(x0)
             emitters.append(
                 _make_es_emitter(
                     archive=archive,
@@ -334,7 +345,6 @@ class QD_Sampling:
                     sigma0=self.qd_config.sigma0,
                     bounds=[(-1.0, 1.0)] * codec.solution_dim,
                     batch_size=self.qd_config.batch_size,
-                    restart_rule=self.qd_config.iterations + 1,
                     seed=self.qd_config.seed + plan.index * 1000 + emitter_id,
                 )
             )
@@ -344,8 +354,11 @@ class QD_Sampling:
         objective_objects = tuple(plan.unit)
         kinematic_objects = self._kinematic_objects(plan)
         print(
-            f"[{plan.name}] solution_dim={codec.solution_dim}, "
-            f"measure_dim={descriptor.dimension}, worlds_per_iteration="
+            f"[{plan.name}] optimized_objects={len(plan.unit)}, "
+            f"diversity_dims_per_object="
+            f"{self.diversity_config.dimensions_per_object}, "
+            f"solution_dim={codec.solution_dim}, measure_dim={descriptor.dimension}, "
+            f"worlds_per_iteration="
             f"{len(emitters) * self.qd_config.batch_size}",
             flush=True,
         )
@@ -356,7 +369,7 @@ class QD_Sampling:
             hypotheses = []
             measures = []
             for solution in solutions:
-                hypothesis = codec.decode(solution, None)
+                hypothesis = codec.decode(solution)
                 hypotheses.append(hypothesis)
                 measures.append(descriptor.measure(hypothesis))
 
@@ -394,6 +407,7 @@ class QD_Sampling:
                     sampled_hypothesis=hypothesis,
                     settled_poses=evaluation.settled_poses[index],
                 )
+                # ic(record.angular_terms, record.linear_terms, record.motion_cost)
                 self.records[record_id] = record
                 stage_record_ids.append(record_id)
             scheduler.tell(
@@ -401,9 +415,13 @@ class QD_Sampling:
                 measures_array,
                 record_id=record_ids,
             )
+            elite_qualities = archive.data("objective")
+
             print(
                 f"[{plan.name}] iteration {iteration + 1}/{self.qd_config.iterations}: "
                 f"quality(best/median)={evaluation.qualities.max():.6f}/"
+                f"archive_best={np.max(elite_qualities):.6f},/"
+                f"archive_mean={np.mean(elite_qualities):.6f},/"
                 f"{np.median(evaluation.qualities):.6f}, elites={len(archive)}, "
                 f"elapsed={time.perf_counter() - iteration_start:.2f}s",
                 flush=True,
@@ -418,8 +436,11 @@ class QD_Sampling:
             )
         first_stage, second_stage = self.stage_results
         limit = self.validation_config.top_k_per_stage
+        # Top K candidates from stage1
         first_elites = self._elite_records(first_stage.archive)[:limit]
+        # Top K candidates from stage2
         second_elites = self._elite_records(second_stage.archive)[:limit]
+        # Then do a Cartesian product of two stages Top K candidates
         composite_id = 0
         for first_record in first_elites:
             first_hypothesis = first_record.settled_hypothesis()
@@ -438,18 +459,7 @@ class QD_Sampling:
                         first_hypothesis.com_offsets[name].copy()
                     )
                 for name in second_stage.plan.unit:
-                    reference = second_stage.plan.references[name]
-                    if reference == PLANE:
-                        reference_nominal = np.eye(4)
-                        reference_composed = np.eye(4)
-                    else:
-                        reference_nominal = self.assets[reference].nominal_pose
-                        reference_composed = hypothesis.poses[reference]
-                    hypothesis.poses[name] = compose_child_pose(
-                        reference_composed,
-                        reference_nominal,
-                        second_hypothesis.poses[name],
-                    )
+                    hypothesis.poses[name] = second_hypothesis.poses[name].copy()
                     hypothesis.com_offsets[name] = (
                         second_hypothesis.com_offsets[name].copy()
                     )
@@ -506,10 +516,9 @@ class QD_Sampling:
     def _kinematic_objects(plan: StagePlan) -> tuple[str, ...]:
         return tuple(name for name in plan.conditioned_on if name in OBJECT_NAMES)
 
-    def _descriptor_for_stage(self, plan: StagePlan) -> tuple[DescriptorEntry, ...]:
-        if plan.index == len(self.scene_graph.stages) - 1:
-            return self.descriptor_entries
-        return tuple(DescriptorEntry(name, plan.references[name]) for name in plan.unit)
+    @staticmethod
+    def _descriptor_for_stage(plan: StagePlan) -> tuple[DescriptorEntry, ...]:
+        return tuple(DescriptorEntry(name) for name in plan.unit)
 
     def _load_bounds(self, search_config: Mapping[str, Any]) -> dict[str, SearchBounds]:
         default = search_config.get("default", {})

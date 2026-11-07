@@ -3,14 +3,44 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
+# Import Newton first: loading COACD before Warp/Newton crashes this runtime.
+import newton
+import coacd
 import numpy as np
 import trimesh
 import yaml
 from scipy.spatial.transform import Rotation
 
-import newton
+
+def coacd_convex_decomposition(
+    obj_filename, threshold=0.03, preprocess_resolution=100
+):
+    """Create and cache a COACD convex decomposition next to an OBJ mesh."""
+    output_file = os.path.splitext(obj_filename)[0] + "_coacd.obj"
+    if os.path.exists(output_file):
+        print(f"[COACD]: Convex decomposition mesh {output_file} exists")
+        return output_file
+
+    source = trimesh.load(obj_filename, force="mesh")
+    result = coacd.run_coacd(
+        coacd.Mesh(source.vertices, source.faces),
+        threshold=threshold,
+        preprocess_resolution=preprocess_resolution,
+    )
+
+    scene = trimesh.Scene()
+    np.random.seed(0)
+    for vertices, faces in result:
+        part = trimesh.Trimesh(vertices, faces)
+        part.visual.vertex_colors[:, :3] = (
+            np.random.rand(3) * 255
+        ).astype(np.uint8)
+        scene.add_geometry(part)
+    scene.export(output_file)
+    return output_file
 
 
 def load_grasp_pose(path: str | Path) -> dict:
@@ -100,42 +130,41 @@ def load_newton_mesh(
     return newton_mesh
 
 
-def load_newton_mesh_with_sdf(
+def load_coacd_convex_meshes(
     path: str | Path,
     *,
-    device,
-    max_resolution=128,
-    narrow_band_range=(-0.01, 0.01),
-    margin=0.0,
-    texture_format="uint16",
-    cache_dir=None,
-    color=None,
-    load_texture=True,
-) -> newton.Mesh:
-    """Load the authored mesh and attach a cached Newton sparse SDF.
+    threshold=0.03,
+    preprocess_resolution=100,
+) -> tuple[newton.Mesh, ...]:
+    """Load one Newton convex-hull mesh per cached COACD part."""
+    proxy_path = coacd_convex_decomposition(
+        str(Path(path).expanduser()),
+        threshold=float(threshold),
+        preprocess_resolution=int(preprocess_resolution),
+    )
+    scene = trimesh.load(proxy_path, force="scene", process=False)
+    if not isinstance(scene, trimesh.Scene):
+        raise TypeError(f"Expected a scene of COACD parts at {proxy_path}")
 
-    The cache is content-addressed by Newton, so the original mesh can be used
-    directly without a COACD sidecar or runtime convex decomposition.
-    """
-    mesh = load_newton_mesh(
-        path,
-        compute_inertia=True,
-        is_solid=True,
-        color=color,
-        load_texture=load_texture,
-    )
-    if cache_dir is not None:
-        cache_dir = Path(cache_dir).expanduser().resolve()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-    mesh.build_sdf(
-        device=device,
-        max_resolution=int(max_resolution),
-        narrow_band_range=tuple(map(float, narrow_band_range)),
-        margin=float(margin),
-        texture_format=str(texture_format),
-        cache_dir=cache_dir,
-    )
-    return mesh
+    meshes = []
+    for node_name in sorted(scene.graph.nodes_geometry):
+        transform, geometry_name = scene.graph[node_name]
+        geometry = scene.geometry[geometry_name].copy()
+        geometry.apply_transform(transform)
+        for part in geometry.split(only_watertight=False):
+            if len(part.vertices) < 4 or len(part.faces) < 4:
+                continue
+            meshes.append(
+                newton.Mesh(
+                    vertices=np.asarray(part.vertices, dtype=np.float32),
+                    indices=np.asarray(part.faces, dtype=np.int32).reshape(-1),
+                    compute_inertia=False,
+                    is_solid=True,
+                )
+            )
+    if not meshes:
+        raise ValueError(f"COACD produced no valid convex parts at {proxy_path}")
+    return tuple(meshes)
 
 
 def matrix_to_transform(matrix: np.ndarray):

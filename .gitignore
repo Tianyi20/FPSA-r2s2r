@@ -25,3 +25,5 @@ temp_rgb*.png
 .idea/
 .DS_Store
 newton_pickup_data/
+logs/
+/outputs/

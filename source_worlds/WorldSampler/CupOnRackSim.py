@@ -2,7 +2,7 @@
 
 This module replaces the original PyBullet scene while reusing the shared
 Newton Panda, calibrated cameras, policy-action API, and domain randomizers.
-The rack and both cups are dynamic SDF bodies affected by gravity and contacts.
+The rack and both cups use COACD convex collision proxies with MuJoCo contacts.
 """
 
 from __future__ import annotations
@@ -27,9 +27,9 @@ from Base_Simulation import (
 )
 from VisualDR import PoseDR
 from src.mesh_utils import (
+    load_coacd_convex_meshes,
     load_grasp_pose,
     load_newton_mesh,
-    load_newton_mesh_with_sdf,
 )
 
 
@@ -62,6 +62,44 @@ class CupOnRackTask(enum.IntEnum):
 
 TASK_NAMES = tuple(task.name.lower() for task in CupOnRackTask)
 TASK_DURATIONS = (0.01, 2.0, 0.5, 0.25, 1.0, 0.75, 1.0)
+
+
+def _add_coacd_object(
+    builder,
+    *,
+    transform,
+    label,
+    visual_mesh,
+    collision_meshes,
+    visual_cfg,
+    collision_cfg,
+    color,
+    density,
+):
+    """Add one dynamic visual mesh backed by convex MuJoCo collision geoms."""
+    body = builder.add_body(
+        xform=transform,
+        mass=float(visual_mesh.mass) * density,
+        com=wp.vec3(*np.asarray(visual_mesh.com, dtype=np.float32)),
+        inertia=wp.mat33(np.asarray(visual_mesh.inertia) * density),
+        lock_inertia=True,
+        label=label,
+    )
+    visual_shape = builder.add_shape_mesh(
+        body,
+        mesh=visual_mesh,
+        cfg=visual_cfg,
+        color=color,
+        label=f"{label}_visual",
+    )
+    for part_id, mesh in enumerate(collision_meshes):
+        builder.add_shape_convex_hull(
+            body,
+            mesh=mesh,
+            cfg=collision_cfg,
+            label=f"{label}_coacd_{part_id:03d}",
+        )
+    return body, visual_shape
 
 
 @wp.kernel(enable_backward=False)
@@ -418,13 +456,8 @@ class CupOnRackSim(BaseSimulation):
         skybox_texture_size=256,
         randomize_plane_height=True,
         plane_height_jit=0.003,
-        sdf_max_resolution=128,
-        sdf_narrow_band_range=(-0.01, 0.01),
-        sdf_margin=0.005,
-        sdf_texture_format="uint16",
-        sdf_cache_dir="~/.cache/fpsa_newton/sdf",
-        object_contact_voxel_resolution=(3, 3, 2),
-        rack_contact_voxel_resolution=(4, 4, 5),
+        coacd_threshold=0.03,
+        coacd_preprocess_resolution=100,
         rigid_contact_max_per_world=192,
         **_unused,
     ):
@@ -441,12 +474,6 @@ class CupOnRackSim(BaseSimulation):
             settle_angular_velocity_threshold
         )
         self.settle_consecutive_steps = int(settle_consecutive_steps)
-        self.object_contact_voxel_resolution = tuple(
-            map(int, object_contact_voxel_resolution)
-        )
-        self.rack_contact_voxel_resolution = tuple(
-            map(int, rack_contact_voxel_resolution)
-        )
         self.rigid_contact_max_per_world = int(rigid_contact_max_per_world)
 
         if abs(float(cluster_z_eul_jit)) > math.pi / 4.0 + 1.0e-8:
@@ -469,10 +496,10 @@ class CupOnRackSim(BaseSimulation):
             raise ValueError("settle velocity thresholds must be non-negative")
         if self.settle_consecutive_steps < 1:
             raise ValueError("settle_consecutive_steps must be positive")
-        if min(self.object_contact_voxel_resolution) < 1:
-            raise ValueError("object_contact_voxel_resolution must be positive")
-        if min(self.rack_contact_voxel_resolution) < 1:
-            raise ValueError("rack_contact_voxel_resolution must be positive")
+        if coacd_threshold <= 0.0:
+            raise ValueError("coacd_threshold must be positive")
+        if coacd_preprocess_resolution < 1:
+            raise ValueError("coacd_preprocess_resolution must be positive")
 
         manipulated_cup_path = self._asset_path(
             manipulated_cup_path, "objects/google_mug/model.obj"
@@ -512,20 +539,21 @@ class CupOnRackSim(BaseSimulation):
             eye_principal_jit_px=eye_principal_jit_px,
         )
 
-        mesh_kwargs = dict(
-            device=self.device,
-            max_resolution=sdf_max_resolution,
-            narrow_band_range=sdf_narrow_band_range,
-            margin=sdf_margin,
-            texture_format=sdf_texture_format,
-            cache_dir=sdf_cache_dir,
-            load_texture=True,
+        mesh_paths = (manipulated_cup_path, static_cup_path, mug_tree_path)
+        manipulated_mesh, static_mesh, rack_mesh = (
+            load_newton_mesh(path, load_texture=True) for path in mesh_paths
         )
-        manipulated_mesh = load_newton_mesh_with_sdf(
-            manipulated_cup_path, **mesh_kwargs
+        collision_meshes = tuple(
+            load_coacd_convex_meshes(
+                path,
+                threshold=coacd_threshold,
+                preprocess_resolution=coacd_preprocess_resolution,
+            )
+            for path in mesh_paths
         )
-        static_mesh = load_newton_mesh_with_sdf(static_cup_path, **mesh_kwargs)
-        rack_mesh = load_newton_mesh_with_sdf(mug_tree_path, **mesh_kwargs)
+        manipulated_collision_meshes, static_collision_meshes, rack_collision_meshes = (
+            collision_meshes
+        )
         env_mesh = (
             load_newton_mesh(
                 env_mesh_path,
@@ -635,8 +663,16 @@ class CupOnRackSim(BaseSimulation):
             mu_rolling=0.00001,
             is_visible=False,
         )
-        dynamic_cfg = newton.ModelBuilder.ShapeConfig(
-            density=500.0,
+        object_density = 500.0
+        visual_cfg = newton.ModelBuilder.ShapeConfig(
+            density=0.0,
+            has_shape_collision=False,
+            has_particle_collision=False,
+            collision_group=0,
+            is_visible=False,
+        )
+        collision_cfg = newton.ModelBuilder.ShapeConfig(
+            density=0.0,
             mu=0.5,
             mu_torsional=0.0005,
             mu_rolling=0.00001,
@@ -671,7 +707,7 @@ class CupOnRackSim(BaseSimulation):
                     skybox_texture_size,
                 )
             if env_mesh is not None:
-                visual_cfg = newton.ModelBuilder.ShapeConfig(
+                background_cfg = newton.ModelBuilder.ShapeConfig(
                     density=0.0,
                     has_shape_collision=False,
                     has_particle_collision=False,
@@ -684,7 +720,7 @@ class CupOnRackSim(BaseSimulation):
                     xform=wp.transform(
                         wp.vec3(0.0, 0.0, -0.005), wp.quat_identity()
                     ),
-                    cfg=visual_cfg,
+                    cfg=background_cfg,
                     color=(1.0, 1.0, 1.0),
                     label="background",
                 )
@@ -712,46 +748,47 @@ class CupOnRackSim(BaseSimulation):
                     strength=object_color_strength,
                 )
 
-            rack_body = scene.add_body(
-                xform=transform,
+            rack_body, rack_shape = _add_coacd_object(
+                scene,
+                transform=transform,
                 label="mug_tree",
+                visual_mesh=rack_mesh,
+                collision_meshes=rack_collision_meshes,
+                visual_cfg=visual_cfg,
+                collision_cfg=collision_cfg,
+                color=tuple(map(float, rack_color)),
+                density=object_density,
             )
             rack_local_indices.append(rack_body - world_body_start)
-            rack_shape = scene.add_shape_mesh(
-                rack_body,
-                mesh=rack_mesh,
-                cfg=dynamic_cfg,
-                color=tuple(map(float, rack_color)),
-                label="mug_tree_sdf",
-            )
             self.object_shape_indices["mug_tree"].append(rack_shape)
 
-            static_body = scene.add_body(
-                xform=transform,
+            static_body, static_shape = _add_coacd_object(
+                scene,
+                transform=transform,
                 label="static_cup",
+                visual_mesh=static_mesh,
+                collision_meshes=static_collision_meshes,
+                visual_cfg=visual_cfg,
+                collision_cfg=collision_cfg,
+                color=tuple(map(float, static_color)),
+                density=object_density,
             )
             static_local_indices.append(static_body - world_body_start)
-            static_shape = scene.add_shape_mesh(
-                static_body,
-                mesh=static_mesh,
-                cfg=dynamic_cfg,
-                color=tuple(map(float, static_color)),
-                label="static_cup_sdf",
-            )
             self.object_shape_indices["static_cup"].append(static_shape)
 
-            object_body = scene.add_body(
-                xform=transform, label="manipulated_cup"
+            object_body, object_shape = _add_coacd_object(
+                scene,
+                transform=transform,
+                label="manipulated_cup",
+                visual_mesh=manipulated_mesh,
+                collision_meshes=manipulated_collision_meshes,
+                visual_cfg=visual_cfg,
+                collision_cfg=collision_cfg,
+                color=tuple(map(float, manipulated_color)),
+                density=object_density,
             )
             object_local_indices.append(object_body - world_body_start)
             initial_cup_positions.append(position)
-            object_shape = scene.add_shape_mesh(
-                object_body,
-                mesh=manipulated_mesh,
-                cfg=dynamic_cfg,
-                color=tuple(map(float, manipulated_color)),
-                label="manipulated_cup_sdf",
-            )
             self.object_shape_indices["manipulated_cup"].append(object_shape)
 
             grasp_local = np.asarray(grasp["t"], dtype=np.float32)
@@ -1004,28 +1041,6 @@ class CupOnRackSim(BaseSimulation):
             "stable_steps": stable_steps,
             "velocities": report,
         }
-
-    def configure_collision_model(self):
-        resolutions = self.model._shape_voxel_resolution.numpy()
-        label_to_resolution = {
-            "manipulated_cup_sdf": self.object_contact_voxel_resolution,
-            "static_cup_sdf": self.object_contact_voxel_resolution,
-            "mug_tree_sdf": self.rack_contact_voxel_resolution,
-        }
-        for label, resolution in label_to_resolution.items():
-            shape_ids = [
-                index
-                for index, shape_label in enumerate(self.model.shape_label)
-                if shape_label == label
-            ]
-            if len(shape_ids) != self.world_count:
-                raise RuntimeError(
-                    f"Expected one {label} shape per world, got {len(shape_ids)}"
-                )
-            resolutions[shape_ids] = resolution
-        self.model._shape_voxel_resolution = wp.array(
-            resolutions, dtype=wp.vec3i, device=self.device
-        )
 
     def setup_tasks(self):
         self.task_schedule = wp.array(

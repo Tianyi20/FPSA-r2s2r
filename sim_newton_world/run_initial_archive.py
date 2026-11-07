@@ -31,7 +31,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--duration", type=float)
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--collision-representation", choices=("coacd", "sdf"))
     parser.add_argument("--render", action="store_true")
     parser.add_argument("--render-collision-proxies", action="store_true")
     parser.add_argument("--visible-worlds", type=int, default=32)
@@ -49,8 +48,6 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
         config["simulation"]["duration"] = args.duration
     if args.seed is not None:
         config["qd"]["seed"] = args.seed
-    if args.collision_representation is not None:
-        config["meshes"]["collision_representation"] = args.collision_representation
     if args.render_collision_proxies:
         config["meshes"]["render_collision_proxies"] = True
     if args.no_validation:

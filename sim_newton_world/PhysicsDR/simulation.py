@@ -7,6 +7,7 @@ import warnings
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
+import mujoco_warp as mjw
 import newton
 import numpy as np
 import warp as wp
@@ -89,8 +90,6 @@ class ValidationResult:
 class _SimulationBatch:
     model: newton.Model
     solver: newton.solvers.SolverMuJoCo
-    pipeline: newton.CollisionPipeline
-    contacts: newton.Contacts
     state_in: newton.State
     state_out: newton.State
     control: newton.Control
@@ -256,9 +255,6 @@ class NewtonBatchEvaluator:
         dt = self.solver_config.dt
         steps = max(1, math.ceil(config.duration / dt))
         tail_start = max(0.0, steps * dt - config.tail_duration)
-        distances = wp.empty(
-            batch.model.rigid_contact_max, dtype=wp.float32, device=self.device
-        )
         body_world = {
             int(body_id): world_id
             for world_id, row in enumerate(batch.body_ids)
@@ -270,9 +266,7 @@ class NewtonBatchEvaluator:
             for name, object_shape_ids in world_shapes.items()
             for shape_id in object_shape_ids
         }
-        for world_id, _, _, distance in self._contact_snapshot(
-            batch, distances, shape_lookup
-        ):
+        for world_id, _, _, distance in self._contact_snapshot(batch, shape_lookup):
             if not np.isfinite(distance):
                 non_finite_state[world_id] = True
                 continue
@@ -281,7 +275,7 @@ class NewtonBatchEvaluator:
             )
 
         def sample_validation(elapsed: float) -> None:
-            contact_snapshot = self._contact_snapshot(batch, distances, shape_lookup)
+            contact_snapshot = self._contact_snapshot(batch, shape_lookup)
             for world_id, _, _, distance in contact_snapshot:
                 if not np.isfinite(distance):
                     non_finite_state[world_id] = True
@@ -403,24 +397,41 @@ class NewtonBatchEvaluator:
     @staticmethod
     def _contact_snapshot(
         batch: _SimulationBatch,
-        distances: wp.array,
         shape_lookup: Mapping[int, tuple[int, str]],
     ) -> list[tuple[int, str, str, float]]:
-        batch.pipeline.collide(batch.state_in, batch.contacts)
-        newton.eval_rigid_contact_kinematics(
-            batch.model, batch.state_in, batch.contacts, out_distance=distances
-        )
-        count = int(batch.contacts.rigid_contact_count.numpy()[0])
-        distance_values = distances.numpy()[:count]
-        shape0 = batch.contacts.rigid_contact_shape0.numpy()[:count]
-        shape1 = batch.contacts.rigid_contact_shape1.numpy()[:count]
+        data = batch.solver.mjw_data
+        shape_mapping = batch.solver.mjc_geom_to_newton_shape
+        if data is None or shape_mapping is None:
+            raise RuntimeError("MuJoCo Warp contact data is unavailable")
+        count = int(data.nacon.numpy()[0])
+        contacts = data.contact
+        distance_values = contacts.dist.numpy()[:count]
+        geom_pairs = contacts.geom.numpy()[:count]
+        world_ids = contacts.worldid.numpy()[:count]
+        geom_to_shape = shape_mapping.numpy()
         snapshot = []
         for contact_id, distance in enumerate(distance_values):
-            left = shape_lookup.get(int(shape0[contact_id]))
-            right = shape_lookup.get(int(shape1[contact_id]))
-            if left is None or right is None or left[0] != right[0]:
+            world_id = int(world_ids[contact_id])
+            geom0, geom1 = map(int, geom_pairs[contact_id])
+            if (
+                world_id < 0
+                or world_id >= len(geom_to_shape)
+                or geom0 < 0
+                or geom1 < 0
+                or geom0 >= geom_to_shape.shape[1]
+                or geom1 >= geom_to_shape.shape[1]
+            ):
                 continue
-            snapshot.append((left[0], left[1], right[1], float(distance)))
+            left = shape_lookup.get(int(geom_to_shape[world_id, geom0]))
+            right = shape_lookup.get(int(geom_to_shape[world_id, geom1]))
+            if (
+                left is None
+                or right is None
+                or left[0] != world_id
+                or right[0] != world_id
+            ):
+                continue
+            snapshot.append((world_id, left[1], right[1], float(distance)))
         return snapshot
 
     def _build_batch(
@@ -461,40 +472,26 @@ class NewtonBatchEvaluator:
                     is_kinematic=name in kinematic,
                     label=f"world_{world_id}/{name}",
                 )
-                collision_cfg = self._shape_config(
-                    is_visible=(
-                        asset.collision_representation == "sdf"
-                        or asset.render_collision_proxy
-                    ),
-                )
-                if asset.collision_representation == "coacd":
-                    builder.add_shape_mesh(
-                        body_id,
+                builder.add_shape_mesh(
+                    body_id,
                         mesh=asset.mesh,
                         cfg=self._shape_config(
                             has_shape_collision=False,
-                            is_visible=not asset.render_collision_proxy,
+                            is_visible=not asset.render_collision_proxies,
+                    ),
+                    label=f"world_{world_id}/{name}/visual",
+                )
+                object_shape_ids = tuple(
+                    builder.add_shape_convex_hull(
+                        body_id,
+                        mesh=part,
+                        cfg=self._shape_config(
+                            is_visible=asset.render_collision_proxies,
                         ),
-                        label=f"world_{world_id}/{name}/visual",
+                        label=f"world_{world_id}/{name}/coacd_{part_id:03d}",
                     )
-                    object_shape_ids = tuple(
-                        builder.add_shape_convex_hull(
-                            body_id,
-                            mesh=part,
-                            cfg=collision_cfg,
-                            label=f"world_{world_id}/{name}/coacd_{part_id:03d}",
-                        )
-                        for part_id, part in enumerate(asset.collision_meshes)
-                    )
-                else:
-                    object_shape_ids = (
-                        builder.add_shape_mesh(
-                            body_id,
-                            mesh=asset.collision_meshes[0],
-                            cfg=collision_cfg,
-                            label=f"world_{world_id}/{name}/sdf",
-                        ),
-                    )
+                    for part_id, part in enumerate(asset.convex_parts)
+                )
                 body_ids[world_id, object_id] = body_id
                 world_shapes[name] = object_shape_ids
             ground_id = builder.add_ground_plane(
@@ -516,23 +513,6 @@ class NewtonBatchEvaluator:
             builder.end_world()
 
         model = builder.finalize(device=self.device)
-        model.rigid_contact_max = self.solver_config.rigid_contact_max_per_world * len(
-            hypotheses
-        )
-        sdf_shape_ids = [
-            shape_id
-            for world_shapes in shape_ids
-            for name, object_shape_ids in world_shapes.items()
-            if name != PLANE and self.assets[name].collision_representation == "sdf"
-            for shape_id in object_shape_ids
-        ]
-        if sdf_shape_ids:
-            resolutions = model._shape_voxel_resolution.numpy()
-            for shape_id in sdf_shape_ids:
-                resolutions[shape_id] = self.shape_config.contact_voxel_resolution
-            model._shape_voxel_resolution = wp.array(
-                resolutions, dtype=wp.vec3i, device=self.device
-            )
         solver = newton.solvers.SolverMuJoCo(
             model,
             solver="newton",
@@ -543,18 +523,10 @@ class NewtonBatchEvaluator:
             njmax=self.solver_config.njmax,
             cone="elliptic",
             impratio=self.solver_config.impratio,
-            # use mujoco's contact; newton collision pipeline is not needed
             use_mujoco_contacts=True,
         )
-        pipeline = newton.CollisionPipeline(
-            model,
-            rigid_contact_max=model.rigid_contact_max,
-            max_triangle_pairs=(
-                self.solver_config.collision_max_triangle_pairs_per_world
-                * len(hypotheses)
-            ),
-        )
-        contacts = pipeline.contacts()
+        # Overflow is reflected in state validation; avoid repeated console warnings.
+        solver.mjw_model.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS
         state_in = model.state()
         state_out = model.state()
         control = model.control()
@@ -570,8 +542,6 @@ class NewtonBatchEvaluator:
         return _SimulationBatch(
             model=model,
             solver=solver,
-            pipeline=pipeline,
-            contacts=contacts,
             state_in=state_in,
             state_out=state_out,
             control=control,
@@ -600,13 +570,12 @@ class NewtonBatchEvaluator:
         )
 
     def _device_step(self, batch: _SimulationBatch) -> None:
-        # batch.pipeline.collide(batch.state_in, batch.contacts)
         batch.state_in.clear_forces()
         batch.solver.step(
             batch.state_in,
             batch.state_out,
             batch.control,
-            batch.contacts,
+            None,
             self.solver_config.dt,
         )
         batch.state_in, batch.state_out = batch.state_out, batch.state_in
@@ -652,16 +621,11 @@ class NewtonBatchEvaluator:
             )
         return capture.graph
 
-    def _step(self, batch: _SimulationBatch) -> None:
-        self._device_step(batch)
-        self.sim_time += self.solver_config.dt
-
     def _render(self, batch: _SimulationBatch, step: int) -> None:
         if self.viewer is None or (step + 1) % self.solver_config.sim_substeps:
             return
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(batch.state_in)
-        self.viewer.log_contacts(batch.contacts, batch.state_in)
         self.viewer.end_frame()
 
     @staticmethod

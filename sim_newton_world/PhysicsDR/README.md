@@ -46,29 +46,23 @@ friction are fixed; each active object samples an object-local pose perturbation
 and local center-of-mass offset. `IdentityGeometryProvider` is the extension
 point for the later reshaping stage.
 
-### SAM3D object-local assets
+### Newton-world poses with object-local geometry
 
 Physics loads each canonical `result.obj`, not the pose-baked
-`mesh_World_frame/object_world.obj`. The selected pose parameters come from
-`params.npz` for `meshes.source: reconstructed`, or
-`pose_optimization/optimized_params.npz` for `pose_optimized`. The first
-camera-to-world matrix is loaded from `da3_output.npz` by default.
+`mesh_World_frame/object_world.obj`. `params.npz` directly supplies `scale`,
+Newton-world `translation`, and Newton-world `rotation` in `wxyz` order. The
+loader requires `pose_frame: newton_world` so a raw camera-frame pose cannot be
+silently interpreted as a world pose.
 
-For raw SAM3D scale $s_i$, translation $t_i$, and a `wxyz` quaternion $q_i$,
-the local physics vertices and nominal Newton-world pose are
+For scale $s_i$, world translation $t_i$, and world quaternion $q_i$, the local
+physics vertices and nominal pose are
 
 $$
 V_i^{\mathrm{local}}=
 R_x(90^\circ)\operatorname{diag}(s_i)V_i^{\mathrm{result}},
 $$
 
-$$
-R_i^0=R_{c2w}F R(q_i)^\top,
-\qquad
-t_i^0=R_{c2w}F t_i+t_{c2w},
-\qquad
-F=\operatorname{diag}(-1,-1,1).
-$$
+$$R_i^0=R(q_i),\qquad t_i^0=t_i.$$
 
 This reconstruction matches the provided world-frame OBJ vertices to numerical
 precision. Scale and the fixed axis correction are baked into local geometry;
@@ -86,14 +80,9 @@ $$
 T_i^{\mathrm{sample}}=T_i^0\Delta T_i.
 $$
 
-Right multiplication makes both translation and rotation follow the SAM3D
-object-local axes. For a scene-graph child, the equivalent expression is
-
-$$
-T_{child}^{\mathrm{sample}}=
-T_{parent}^{\mathrm{sample}}
-T_{parent\rightarrow child}^{0}\Delta T_{child}.
-$$
+Right multiplication makes both translation and rotation follow that object's
+local axes. There is no parent-relative pose conversion: every object uses
+$T_i^{\mathrm{sample}}=T_i^0\Delta T_i$ independently.
 
 ### Scene-graph factorization
 
@@ -106,37 +95,37 @@ ExtractCupOnRack the graph produces two ordered optimization units:
 
 The stages maintain independent CMA-ME archives. Stage 1 simulates a dynamic
 mug tree against the plane. Stage 2 simulates both dynamic cups while the mug
-tree remains at its SAM3D nominal pose as a kinematic collision body. It does
-not inherit a Stage 1 elite.
+tree remains at its nominal world pose as a kinematic collision body. It does
+not inherit a Stage 1 elite. When stage elites are combined, each object's
+settled world pose is copied directly; cup poses are not transported by the
+selected mug-tree perturbation.
 
-For a unit containing $n$ objects, the complete solution is $9n$-dimensional:
+For a unit containing $n$ objects, the default pose-only solution is
+$6n$-dimensional:
 
 $$
-x_i=(\delta t_i,\delta\theta_i,\Delta c_i),
+x_i=(\delta t_i,\delta\theta_i).
 $$
 
-where every component is expressed in the object's local frame. Stage 1 is 9D
-and Stage 2 is 18D. Lateral, rolling, and torsional friction are fixed for both
-objects and ground at `1.2`, `1e-5`, and `5e-4` respectively.
+Every component is expressed in the object's local frame. Stage 1 is 6D and
+Stage 2 is 12D. Setting `search.optimize_com_offset` adds the three-dimensional
+COM offset $\Delta c_i$ for each object. Lateral, rolling, and torsional
+friction are fixed for both objects and ground at `1.2`, `1e-5`, and `5e-4`
+respectively.
 
 ### Collision geometry representation
 
-The collision representation can be `coacd` or `sdf`; CoACD is the default.
-Both representations use the scaled and axis-corrected canonical local frame.
-
-In CoACD mode, `coacd_convex_decomposition` produces a cached
+`coacd_convex_decomposition` produces a cached
 `result_coacd.obj` from `result.obj`. Every component is transformed into the
 same local frame and attached to one rigid body. Since the proxy is canonical,
 changing nominal pose parameters does not rerun CoACD. Collision proxies are
 hidden unless `render_collision_proxies` is enabled.
 
-In SDF mode, the transformed canonical mesh is one SDF collision shape. Both
-modes use mass, inertia, and COM from that same local mesh. Collision shapes
-have zero density, so the number of convex parts cannot change body mass.
-
-The two modes share the Newton collision pipeline and SolverMuJoCo. Only the
-collision geometry changes. Contact records from all CoACD parts are mapped
-back to their logical object before post-hoc physics validation.
+`SolverMuJoCo` owns collision detection and contact generation through
+MuJoCo Warp. There is no secondary Newton collision pipeline. Validation reads
+MuJoCo's native contacts and maps all convex-part contacts back to their
+logical object. Collision shapes have zero density, so the number of convex
+parts cannot change body mass.
 
 ### Quality objective
 
@@ -167,28 +156,36 @@ $$
 
 ### Diversity descriptor
 
-Diversity is computed exclusively from pre-simulation sampled poses. COM and
-settled poses are not measures. For each configured relative-pose entry,
+Diversity is invariantly computed from the pre-simulation sampled pose of
+every object in the current optimization unit. Conditioned kinematic objects,
+COM, and settled poses are not measures. For each optimized object,
 
 $$
 \Delta T_{descriptor}=
-(T_{parent\rightarrow child}^{0})^{-1}
-T_{parent\rightarrow child}^{\mathrm{sample}}
+(T_i^0)^{-1}T_i^{\mathrm{sample}}
 $$
 
-provides normalized local translation and an SO(3) rotation vector.
+provides local pose coordinates normalized by that object's search bounds.
+The configured `translation` and `rotation` axis lists select which coordinates
+are retained. The default configuration is translation-only:
 
-The initial ExtractCupOnRack implementation uses only
+```yaml
+diversity:
+  translation: [x, y, z]
+  rotation: []
+```
+
+Thus the descriptor dimensionality is enforced as
 
 $$
-T^{\mathrm{sampled}}_{\mathrm{mug\_tree}\rightarrow
-\mathrm{manipulated\_cup}}\in\mathbb R^6.
+D_{measure}=N_{optimized}\,D_{per-object}.
 $$
 
-Although both cups are jointly optimized with a 12D pose block, the archive
-does not concatenate both cups, the rack, or all three object poses into an
-18D measure by default. A `CVTArchive`, `EvolutionStrategyEmitter`, and
-`Scheduler` implement CMA-ME.
+Stage 1 therefore has a 3D descriptor for `mug_tree`, while Stage 2 has a 6D
+descriptor containing the three translation coordinates of each
+cup's own local perturbation. Rotation remains in the optimization solution and physics objective; it
+only does not select the QD cell. A `CVTArchive`,
+`EvolutionStrategyEmitter`, and `Scheduler` implement CMA-ME.
 
 ### Physics validation boundary
 
@@ -217,14 +214,14 @@ is retained for later geometry reshaping.
 
 Each run writes both raw QD archives, the candidate ledger, a composite ledger,
 the independent validation report, and all validated composite hypotheses.
-The mesh manifest records raw SAM3D parameters, scale, camera pose/index,
-nominal world transform, frame convention, and the world-OBJ reconstruction
+The mesh manifest records scale, Newton-world translation and rotation,
+nominal world transform, frame conventions, and the world-OBJ reconstruction
 error when that oracle is available.
 
 ### Running
 
-The default configuration uses canonical `result.obj` geometry and unoptimized
-`params.npz` poses. All mesh, search-bound, shape, solver, objective, QD, and
+The default configuration uses canonical `result.obj` geometry and the direct
+Newton-world poses in `params.npz`. All mesh, search-bound, shape, solver, objective, QD, and
 validation parameters are exposed in `Config_InitialArchive.yaml`; rendering
 is controlled by the command-line runner.
 
@@ -242,6 +239,43 @@ behavior; it only skips the independent final validation pass. The
 Conda may buffer the preprocessing and per-iteration messages until the run
 finishes.
 
-Use `--collision-representation sdf` to run the SDF baseline. With CoACD,
 `--render --render-collision-proxies` hides the original visual mesh and shows
 the convex collision parts for debugging.
+
+### Inspecting a saved hypothesis archive
+
+Use the archive viewer to inspect completed optimization results without
+rerunning QD. It joins the composite ledger with validation metrics, prints the
+slot-to-composite mapping, and lays out the selected worlds in a grid:
+
+```bash
+conda run --no-capture-output -n newton \
+  python sim_newton_world/view_initial_archive.py \
+  --archive outputs/initial_archive/ExtractCupOnRack \
+  --status failed --sort max_penetration --descending --count 16
+```
+
+Useful debug views include:
+
+```bash
+# Only hypotheses rejected for contact persistence.
+conda run --no-capture-output -n newton \
+  python sim_newton_world/view_initial_archive.py \
+  --status failed --failure-reason contact_persistence
+
+# Inspect exact composite IDs and render CoACD proxies.
+conda run --no-capture-output -n newton \
+  python sim_newton_world/view_initial_archive.py \
+  --ids 303,1071,2863,3695 --collision-proxies
+
+# Browser-based viewer; open http://localhost:8080.
+conda run --no-capture-output -n newton \
+  python sim_newton_world/view_initial_archive.py --backend viser
+
+# Query and print a page without loading Newton/CUDA meshes.
+python sim_newton_world/view_initial_archive.py --list --status passed
+```
+
+The viewer starts a looped physics replay by default. Use `--paused` to start
+paused, `--static` to inspect only the optimized initial poses, and the
+viewer's Play/Pause, Step, and Reset controls for close inspection.

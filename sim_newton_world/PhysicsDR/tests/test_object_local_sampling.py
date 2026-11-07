@@ -8,16 +8,18 @@ import numpy as np
 import trimesh
 from scipy.spatial.transform import Rotation
 
+from sim_newton_world.PhysicsDR.QD_Sampling import QD_Sampling
 from sim_newton_world.PhysicsDR.core import (
     PLANE,
     DescriptorEntry,
+    DiversityConfig,
     HypothesisCodec,
     PoseDescriptor,
     SearchBounds,
     StagePlan,
-    compose_child_pose,
+    WorldHypothesis,
+    newton_world_pose,
     sam3d_local_vertices,
-    sam3d_nominal_pose,
 )
 
 
@@ -25,16 +27,13 @@ REPOSITORY = Path(__file__).resolve().parents[3]
 DATASET = REPOSITORY / "source_worlds/WorldSampler/dataset/ExtractCupOnRack"
 RECONSTRUCTION = DATASET / (
     "ExtractCupOnRack_manipulated_cup_mug_tree_static_cup_multiobj_"
-    "s1a30_s2e30_20261102_213253"
+    "s1a30_s2e30_20261107_150347"
 )
 OBJECT_NAMES = ("mug_tree", "manipulated_cup", "static_cup")
 
 
 class Sam3DAssetTests(unittest.TestCase):
     def test_canonical_assets_reconstruct_world_meshes(self) -> None:
-        with np.load(DATASET / "da3_output.npz", allow_pickle=False) as metadata:
-            camera_to_world = np.asarray(metadata["extrinsics"][0], dtype=np.float64)
-
         for name in OBJECT_NAMES:
             object_dir = RECONSTRUCTION / name
             canonical = trimesh.load(
@@ -49,10 +48,9 @@ class Sam3DAssetTests(unittest.TestCase):
                 local = sam3d_local_vertices(
                     canonical.vertices, np.asarray(params["scale"]).reshape(3)
                 )
-                pose = sam3d_nominal_pose(
+                pose = newton_world_pose(
                     np.asarray(params["translation"]).reshape(3),
                     np.asarray(params["rotation"]).reshape(4),
-                    camera_to_world,
                 )
             reconstructed = local @ pose[:3, :3].T + pose[:3, 3]
             error = np.max(
@@ -86,20 +84,20 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             index=0,
             unit=("object",),
             conditioned_on=(PLANE,),
-            references={"object": PLANE},
         )
 
     def test_identity_solution_returns_nominal_pose(self) -> None:
         hypothesis = HypothesisCodec(
             self.plan, self.assets, self.bounds
-        ).decode(np.zeros(9), None)
+        ).decode(np.zeros(6))
         np.testing.assert_allclose(hypothesis.poses["object"], self.nominal)
+        np.testing.assert_allclose(hypothesis.com_offsets["object"], np.zeros(3))
 
     def test_pose_perturbation_is_right_multiplied(self) -> None:
-        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4, 0.0, 0.0, 0.0))
+        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
         hypothesis = HypothesisCodec(
             self.plan, self.assets, self.bounds
-        ).decode(solution, None)
+        ).decode(solution)
         delta = np.eye(4)
         delta[:3, 3] = solution[:3] * self.bounds["object"].translation
         delta[:3, :3] = Rotation.from_rotvec(
@@ -110,18 +108,19 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         )
 
     def test_descriptor_recovers_local_pose_coordinates(self) -> None:
-        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4, 0.0, 0.0, 0.0))
+        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
         hypothesis = HypothesisCodec(
             self.plan, self.assets, self.bounds
-        ).decode(solution, None)
+        ).decode(solution)
         descriptor = PoseDescriptor(
-            (DescriptorEntry("object", PLANE),), self.assets, self.bounds
+            (DescriptorEntry("object"),), self.assets, self.bounds
         )
         np.testing.assert_allclose(
-            descriptor.measure(hypothesis), solution[:6], atol=1.0e-12
+            descriptor.measure(hypothesis), solution[:3], atol=1.0e-12
         )
+        self.assertEqual(descriptor.dimension, 3)
 
-    def test_child_descriptor_uses_child_local_frame(self) -> None:
+    def test_conditioned_parent_is_not_used_for_object_perturbation(self) -> None:
         parent = np.eye(4)
         parent[:3, :3] = Rotation.from_euler(
             "z", 60.0, degrees=True
@@ -139,39 +138,153 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             index=1,
             unit=("object",),
             conditioned_on=("parent",),
-            references={"object": "parent"},
         )
-        solution = np.asarray((0.4, 0.2, -0.3, -0.2, 0.1, 0.3, 0.0, 0.0, 0.0))
-        hypothesis = HypothesisCodec(plan, assets, self.bounds).decode(solution, None)
+        solution = np.asarray((0.4, 0.2, -0.3, -0.2, 0.1, 0.3))
+        hypothesis = HypothesisCodec(plan, assets, self.bounds).decode(solution)
         descriptor = PoseDescriptor(
-            (DescriptorEntry("object", "parent"),), assets, self.bounds
+            (DescriptorEntry("object"),), assets, self.bounds
         )
-        np.testing.assert_allclose(
-            descriptor.measure(hypothesis), solution[:6], atol=1.0e-12
-        )
-
-    def test_composition_is_identity_at_nominal_parent(self) -> None:
-        child = np.eye(4)
-        child[:3, :3] = Rotation.from_euler("z", 22.0, degrees=True).as_matrix()
-        child[:3, 3] = (0.1, 0.2, 0.3)
-        np.testing.assert_allclose(
-            compose_child_pose(self.nominal, self.nominal, child), child, atol=1.0e-12
-        )
-
-    def test_composition_transports_child_with_parent(self) -> None:
-        child = np.eye(4)
-        child[:3, 3] = (0.1, 0.2, 0.3)
-        parent_delta = np.eye(4)
-        parent_delta[:3, :3] = Rotation.from_euler(
-            "y", 15.0, degrees=True
+        expected_delta = np.eye(4)
+        expected_delta[:3, 3] = solution[:3] * self.bounds["object"].translation
+        expected_delta[:3, :3] = Rotation.from_rotvec(
+            solution[3:6] * self.bounds["object"].rotation
         ).as_matrix()
-        parent_delta[:3, 3] = (0.02, -0.03, 0.01)
-        sampled_parent = parent_delta @ self.nominal
         np.testing.assert_allclose(
-            compose_child_pose(sampled_parent, self.nominal, child),
-            parent_delta @ child,
-            atol=1.0e-12,
+            hypothesis.poses["object"], child @ expected_delta, atol=1.0e-12
         )
+        np.testing.assert_allclose(
+            descriptor.measure(hypothesis), solution[:3], atol=1.0e-12
+        )
+
+    def test_rotation_is_only_included_when_configured(self) -> None:
+        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
+        hypothesis = HypothesisCodec(
+            self.plan, self.assets, self.bounds
+        ).decode(solution)
+        descriptor = PoseDescriptor(
+            (DescriptorEntry("object"),),
+            self.assets,
+            self.bounds,
+            DiversityConfig.from_mapping(
+                {"translation": ["x", "z"], "rotation": ["y"]}
+            ),
+        )
+        np.testing.assert_allclose(
+            descriptor.measure(hypothesis), solution[[0, 2, 4]], atol=1.0e-12
+        )
+
+    def test_descriptor_dimension_scales_with_all_optimized_objects(self) -> None:
+        second_nominal = self.nominal.copy()
+        second_nominal[:3, 3] += (0.1, 0.0, 0.0)
+        assets = {
+            **self.assets,
+            "second": SimpleNamespace(
+                nominal_pose=second_nominal,
+                extents=np.asarray((0.2, 0.3, 0.4)),
+            ),
+        }
+        bounds = {**self.bounds, "second": self.bounds["object"]}
+        descriptor = PoseDescriptor(
+            (
+                DescriptorEntry("object"),
+                DescriptorEntry("second"),
+            ),
+            assets,
+            bounds,
+        )
+        self.assertEqual(descriptor.dimension, 2 * 3)
+
+    def test_stage_descriptor_contains_every_optimized_object(self) -> None:
+        plan = StagePlan(
+            index=1,
+            unit=("first", "second"),
+            conditioned_on=("parent",),
+        )
+        entries = QD_Sampling._descriptor_for_stage(plan)
+        self.assertEqual(
+            [entry.object_name for entry in entries], ["first", "second"]
+        )
+
+    def test_diversity_source_is_not_configurable(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown fields"):
+            DiversityConfig.from_mapping(
+                {
+                    "source": "settled_pose",
+                    "translation": ["x", "y", "z"],
+                    "rotation": [],
+                }
+            )
+
+    def test_com_offset_is_an_optional_solution_dimension(self) -> None:
+        solution = np.asarray(
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -0.25, 0.75)
+        )
+        codec = HypothesisCodec(
+            self.plan,
+            self.assets,
+            self.bounds,
+            optimize_com_offset=True,
+        )
+        hypothesis = codec.decode(solution)
+
+        self.assertEqual(codec.solution_dim, 9)
+        np.testing.assert_allclose(
+            hypothesis.com_offsets["object"],
+            solution[6:9]
+            * self.bounds["object"].com_fraction
+            * self.assets["object"].extents,
+        )
+
+    def test_stage_composition_does_not_transport_child_with_parent(self) -> None:
+        parent_nominal = np.eye(4)
+        child_nominal = np.eye(4)
+        child_nominal[:3, 3] = (0.1, 0.2, 0.3)
+        parent_settled = parent_nominal.copy()
+        parent_settled[:3, 3] = (0.05, -0.02, 0.01)
+        child_settled = child_nominal.copy()
+        child_settled[:3, 3] += (0.0, 0.01, -0.02)
+
+        def hypothesis(parent_pose, child_pose):
+            return WorldHypothesis(
+                poses={"parent": parent_pose.copy(), "child": child_pose.copy()},
+                com_offsets={"parent": np.zeros(3), "child": np.zeros(3)},
+            )
+
+        first_record = SimpleNamespace(
+            record_id=1,
+            settled_hypothesis=lambda: hypothesis(parent_settled, child_nominal),
+        )
+        second_record = SimpleNamespace(
+            record_id=2,
+            settled_hypothesis=lambda: hypothesis(parent_nominal, child_settled),
+        )
+        first_archive = object()
+        second_archive = object()
+        sampler = object.__new__(QD_Sampling)
+        sampler.stage_results = (
+            SimpleNamespace(
+                plan=StagePlan(0, ("parent",), (PLANE,)), archive=first_archive
+            ),
+            SimpleNamespace(
+                plan=StagePlan(1, ("child",), ("parent",)),
+                archive=second_archive,
+            ),
+        )
+        sampler.validation_config = SimpleNamespace(top_k_per_stage=1)
+        sampler.assets = {
+            "parent": SimpleNamespace(nominal_pose=parent_nominal),
+            "child": SimpleNamespace(nominal_pose=child_nominal),
+        }
+        sampler.composites = {}
+        sampler._elite_records = lambda archive: (
+            [first_record] if archive is first_archive else [second_record]
+        )
+
+        sampler._compose_stage_elites()
+
+        composite = sampler.composites[0].hypothesis
+        np.testing.assert_allclose(composite.poses["parent"], parent_settled)
+        np.testing.assert_allclose(composite.poses["child"], child_settled)
 
 
 if __name__ == "__main__":
