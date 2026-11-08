@@ -338,8 +338,13 @@ class QD_Sampling:
             seed=self.qd_config.seed + 101 * plan.index,
             extra_fields={"record_id": ((), np.int64)},
         )
+        emitter_count = (
+            self.qd_config.base_emitters
+            if len(plan.unit) == 1
+            else self.qd_config.hard_emitters
+        )
         emitters = []
-        for emitter_id in range(self.qd_config.emitters):
+        for emitter_id in range(emitter_count):
             x0 = np.zeros(codec.solution_dim, dtype=np.float64)
             if emitter_id:
                 x0 = self.rng.uniform(

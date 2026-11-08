@@ -15,18 +15,10 @@ search:
   optimize_com_offset: false  # false: pose only (translation + rotation)
   default:
     # Bounds define each object's local Delta_T_O in T_WO' = T_WO^0 @ Delta_T_O.
-    translation: [0.02, 0.02, 0.02]
-    rotation_deg: [10.0, 10.0, 10.0]
+    translation: [0.04, 0.04, 0.04]
+    rotation_deg: [20.0, 20.0, 20.0]
     com_fraction: [0.12, 0.12, 0.12]
-  mug_tree:
-    translation: [0.02, 0.02, 0.03]
-    rotation_deg: [6.0, 6.0, 10.0]
-  manipulated_cup:
-    translation: [0.025, 0.025, 0.025]
-    rotation_deg: [15.0, 15.0, 15.0]
-  static_cup:
-    translation: [0.025, 0.025, 0.025]
-    rotation_deg: [15.0, 15.0, 15.0]
+
 
 shape:
   density: 500.0
@@ -52,7 +44,7 @@ objective:
   linear_scale_default: 0.05 # 线速度归一化尺度
   angular_scale_default: 0.5 # 角速度归一化尺度
   rotation_weight: 2.0 # 旋转惩罚权重
-  max_penetration: 0.005 # 硬约束：最大穿透超过 5 mm 时 quality 置零
+  max_penetration: 0.01 # 硬约束：最大穿透超过 10 mm 时 quality 置零
   drift_weight: 1.0
   position_drift_scale: 0.02 # 2 cm
   rotation_drift_scale_deg: 10.0
@@ -66,7 +58,8 @@ diversity:
 qd:
   seed: 42
   iterations: 300
-  emitters: 60
+  base_emitters: 256 # 单物体优化
+  hard_emitters: 78 # 两个及以上物体联合优化
   batch_size: 32
   centroids: 256
   centroid_samples: 20000

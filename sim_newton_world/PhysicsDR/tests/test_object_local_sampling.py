@@ -219,6 +219,8 @@ class ObjectLocalSamplingTests(unittest.TestCase):
     def test_qd_early_stop_config(self) -> None:
         config = QDConfig.from_mapping(
             {
+                "base_emitters": 128,
+                "hard_emitters": 64,
                 "early_stop": {
                     "enabled": True,
                     "top_k": 16,
@@ -229,6 +231,8 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                 }
             }
         )
+        self.assertEqual(config.base_emitters, 128)
+        self.assertEqual(config.hard_emitters, 64)
         self.assertTrue(config.early_stop.enabled)
         self.assertEqual(config.early_stop.top_k, 16)
         self.assertEqual(config.early_stop.min_iterations, 30)

@@ -254,7 +254,8 @@ class QDEarlyStopConfig:
 class QDConfig:
     seed: int = 42
     iterations: int = 30
-    emitters: int = 4
+    base_emitters: int = 128
+    hard_emitters: int = 64
     batch_size: int = 16
     centroids: int = 256
     centroid_samples: int = 20_000
@@ -267,7 +268,8 @@ class QDConfig:
         config = cls(
             seed=int(data.get("seed", 42)),
             iterations=int(data.get("iterations", 30)),
-            emitters=int(data.get("emitters", 4)),
+            base_emitters=int(data.get("base_emitters", 128)),
+            hard_emitters=int(data.get("hard_emitters", 64)),
             batch_size=int(data.get("batch_size", 16)),
             centroids=int(data.get("centroids", 256)),
             centroid_samples=int(data.get("centroid_samples", 20_000)),
@@ -277,7 +279,8 @@ class QDConfig:
         )
         integers = (
             config.iterations,
-            config.emitters,
+            config.base_emitters,
+            config.hard_emitters,
             config.batch_size,
             config.centroids,
             config.centroid_samples,

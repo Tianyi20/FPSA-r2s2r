@@ -274,25 +274,37 @@ class NewtonBatchEvaluator:
                 device=self.device,
             )
 
-        def accumulate_step_metrics() -> None:
+        def accumulate_initial_metrics() -> None:
             accumulate_motion()
             accumulate_penetration()
 
         # The solver constructor has already generated contacts for the sampled
         # state. Record them before graph capture so t=0 is always included.
         accumulate_penetration()
-        graph = self.capture_sim(batch, accumulate_step_metrics)
         steps = max(1, math.ceil(self.solver_config.duration / self.solver_config.dt))
         if steps % self.solver_config.sim_substeps != 0:
             raise ValueError(
                 "Simulation steps must be divisible by sim_substeps when tail steps are disabled"
             )
         frames = steps // self.solver_config.sim_substeps
+        penetration_frames = min(10, frames)
+        initial_graph = self.capture_sim(batch, accumulate_initial_metrics)
+        motion_graph = (
+            self.capture_sim(batch, accumulate_motion)
+            if frames > penetration_frames
+            else initial_graph
+        )
         completed_steps = 0
         frame_duration = self.solver_config.sim_substeps * self.solver_config.dt
-        for _ in range(frames):
+        for frame in range(frames):
+            if frame < penetration_frames:
+                graph = initial_graph
+                after_step = accumulate_initial_metrics
+            else:
+                graph = motion_graph
+                after_step = accumulate_motion
             if graph is None:
-                self.simulate(batch, accumulate_step_metrics)
+                self.simulate(batch, after_step)
             else:
                 wp.capture_launch(graph)
             completed_steps += self.solver_config.sim_substeps
