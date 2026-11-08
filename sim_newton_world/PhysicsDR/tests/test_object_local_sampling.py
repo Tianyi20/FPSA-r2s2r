@@ -15,6 +15,7 @@ from sim_newton_world.PhysicsDR.core import (
     DiversityConfig,
     HypothesisCodec,
     PoseDescriptor,
+    QDConfig,
     SearchBounds,
     StagePlan,
     WorldHypothesis,
@@ -214,6 +215,26 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                     "rotation": [],
                 }
             )
+
+    def test_qd_early_stop_config(self) -> None:
+        config = QDConfig.from_mapping(
+            {
+                "early_stop": {
+                    "enabled": True,
+                    "top_k": 16,
+                    "min_iterations": 30,
+                    "patience": 5,
+                    "min_delta": 0.05,
+                    "min_best_quality": 0.8,
+                }
+            }
+        )
+        self.assertTrue(config.early_stop.enabled)
+        self.assertEqual(config.early_stop.top_k, 16)
+        self.assertEqual(config.early_stop.min_iterations, 30)
+        self.assertEqual(config.early_stop.patience, 5)
+        self.assertEqual(config.early_stop.min_delta, 0.05)
+        self.assertEqual(config.early_stop.min_best_quality, 0.8)
 
     def test_com_offset_is_an_optional_solution_dimension(self) -> None:
         solution = np.asarray(

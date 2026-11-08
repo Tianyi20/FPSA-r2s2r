@@ -52,6 +52,11 @@ objective:
   linear_scale_default: 0.05 # 线速度归一化尺度
   angular_scale_default: 0.5 # 角速度归一化尺度
   rotation_weight: 2.0 # 旋转惩罚权重
+  max_penetration: 0.005 # 硬约束：最大穿透超过 5 mm 时 quality 置零
+  drift_weight: 1.0
+  position_drift_scale: 0.02 # 2 cm
+  rotation_drift_scale_deg: 10.0
+  drift_rotation_weight: 1.0
 
 diversity:
   # Each optimized object contributes its own local Delta_T_O coordinates.
@@ -69,6 +74,13 @@ qd:
   sigma0: 0.10
   # bounds used for uniform sampling of the initial guess of the solution
   seed_spread: 1.0
+  early_stop:
+    enabled: true
+    top_k: 16
+    min_iterations: 30
+    patience: 5
+    min_delta: 0.05
+    min_best_quality: 0.8
 
 validation:
   enabled: true

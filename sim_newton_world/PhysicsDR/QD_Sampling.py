@@ -46,8 +46,13 @@ class EvaluationRecord:
     quality: float
     measures: np.ndarray
     motion_cost: float
+    drift_cost: float
+    max_penetration: float
     linear_terms: dict[str, float]
     angular_terms: dict[str, float]
+    position_drifts: dict[str, float]
+    rotation_drifts_deg: dict[str, float]
+    drift_terms: dict[str, float]
     sampled_hypothesis: WorldHypothesis
     settled_poses: dict[str, np.ndarray]
 
@@ -66,8 +71,13 @@ class EvaluationRecord:
             "quality": self.quality,
             "measures": self.measures.tolist(),
             "motion_cost": self.motion_cost,
+            "drift_cost": self.drift_cost,
+            "max_penetration": self.max_penetration,
             "linear_terms": self.linear_terms,
             "angular_terms": self.angular_terms,
+            "position_drifts": self.position_drifts,
+            "rotation_drifts_deg": self.rotation_drifts_deg,
+            "drift_terms": self.drift_terms,
             "sampled": _hypothesis_to_dict(self.sampled_hypothesis),
             "settled_poses": {
                 name: pose.tolist() for name, pose in self.settled_poses.items()
@@ -362,6 +372,9 @@ class QD_Sampling:
             f"{len(emitters) * self.qd_config.batch_size}",
             flush=True,
         )
+        early_stop = self.qd_config.early_stop
+        best_top_quality_sum = -np.inf
+        iterations_without_improvement = 0
 
         for iteration in range(self.qd_config.iterations):
             iteration_start = time.perf_counter()
@@ -392,6 +405,8 @@ class QD_Sampling:
                     quality=float(evaluation.qualities[index]),
                     measures=measures_array[index].copy(),
                     motion_cost=float(evaluation.motion_costs[index]),
+                    drift_cost=float(evaluation.drift_costs[index]),
+                    max_penetration=float(evaluation.max_penetrations[index]),
                     linear_terms={
                         name: float(value)
                         for name, value in zip(
@@ -402,6 +417,24 @@ class QD_Sampling:
                         name: float(value)
                         for name, value in zip(
                             objective_objects, evaluation.angular_terms[index]
+                        )
+                    },
+                    position_drifts={
+                        name: float(value)
+                        for name, value in zip(
+                            objective_objects, evaluation.position_drifts[index]
+                        )
+                    },
+                    rotation_drifts_deg={
+                        name: float(value)
+                        for name, value in zip(
+                            objective_objects, evaluation.rotation_drifts_deg[index]
+                        )
+                    },
+                    drift_terms={
+                        name: float(value)
+                        for name, value in zip(
+                            objective_objects, evaluation.drift_terms[index]
                         )
                     },
                     sampled_hypothesis=hypothesis,
@@ -416,6 +449,15 @@ class QD_Sampling:
                 record_id=record_ids,
             )
             elite_qualities = archive.data("objective")
+            ranked_elite_qualities = np.sort(elite_qualities)[::-1]
+            top_quality_sum = float(
+                np.sum(ranked_elite_qualities[: early_stop.top_k], dtype=np.float64)
+            )
+            if top_quality_sum >= best_top_quality_sum + early_stop.min_delta:
+                best_top_quality_sum = top_quality_sum
+                iterations_without_improvement = 0
+            else:
+                iterations_without_improvement += 1
 
             print(
                 f"[{plan.name}] iteration {iteration + 1}/{self.qd_config.iterations}: "
@@ -426,6 +468,27 @@ class QD_Sampling:
                 f"elapsed={time.perf_counter() - iteration_start:.2f}s",
                 flush=True,
             )
+            print(f"[{plan.name}] top_10_elites={ranked_elite_qualities[:10].tolist()}", flush=True)
+            print(
+                f"[{plan.name}] top_{early_stop.top_k}_quality_sum={top_quality_sum:.6f}, "
+                f"best={best_top_quality_sum:.6f}, "
+                f"patience={iterations_without_improvement}/{early_stop.patience}",
+                flush=True,
+            )
+            if (
+                early_stop.enabled
+                and iteration + 1 >= early_stop.min_iterations
+                and len(elite_qualities) >= early_stop.top_k
+                and np.max(elite_qualities) > early_stop.min_best_quality
+                and iterations_without_improvement >= early_stop.patience
+            ):
+                print(
+                    f"[{plan.name}] early stopping at iteration {iteration + 1}: "
+                    f"top_{early_stop.top_k}_quality_sum={top_quality_sum:.6f}, "
+                    f"best={best_top_quality_sum:.6f}",
+                    flush=True,
+                )
+                break
 
         return StageResult(plan, archive, tuple(stage_record_ids))
 

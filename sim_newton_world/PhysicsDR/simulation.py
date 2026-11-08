@@ -51,12 +51,75 @@ def accumulate_normalized_motion(
     previous_angular[world_id, object_id] = angular
 
 
+@wp.kernel(enable_backward=False)
+def accumulate_max_penetration(
+    contact_count: wp.array(dtype=wp.int32),
+    contact_distances: wp.array(dtype=wp.float32),
+    contact_world_ids: wp.array(dtype=wp.int32),
+    max_penetrations: wp.array(dtype=wp.float32),
+    world_count: int,
+):
+    contact_id = wp.tid()
+    if contact_id < contact_count[0]:
+        world_id = contact_world_ids[contact_id]
+        if world_id >= 0 and world_id < world_count:
+            penetration = wp.max(0.0, -contact_distances[contact_id])
+            wp.atomic_max(max_penetrations, world_id, penetration)
+
+
+@wp.kernel(enable_backward=False)
+def compute_pose_drift(
+    body_q: wp.array(dtype=wp.transform),
+    body_ids: wp.array2d(dtype=wp.int32),
+    initial_positions: wp.array2d(dtype=wp.vec3),
+    initial_rotations: wp.array2d(dtype=wp.quat),
+    position_scale: float,
+    rotation_scale: float,
+    rotation_weight: float,
+    position_drifts: wp.array2d(dtype=wp.float32),
+    rotation_drifts: wp.array2d(dtype=wp.float32),
+    drift_terms: wp.array2d(dtype=wp.float32),
+    drift_costs: wp.array(dtype=wp.float32),
+):
+    world_id, object_id = wp.tid()
+    final_pose = body_q[body_ids[world_id, object_id]]
+    final_position = wp.transform_get_translation(final_pose)
+    final_rotation = wp.normalize(wp.transform_get_rotation(final_pose))
+    initial_rotation = wp.normalize(initial_rotations[world_id, object_id])
+
+    position_drift = wp.length(final_position - initial_positions[world_id, object_id])
+    if wp.dot(final_rotation, initial_rotation) < 0.0:
+        initial_rotation = -initial_rotation
+    # This chordal form is equivalent to the quaternion geodesic angle but is
+    # much more accurate than acos(dot(q1, q2)) for small rotations in float32.
+    rotation_drift = 4.0 * wp.atan2(
+        wp.length(final_rotation - initial_rotation),
+        wp.length(final_rotation + initial_rotation),
+    )
+    position_term = position_drift / position_scale
+    rotation_term = rotation_drift / rotation_scale
+    drift_term = (
+        position_term * position_term
+        + rotation_weight * rotation_term * rotation_term
+    )
+
+    position_drifts[world_id, object_id] = position_drift
+    rotation_drifts[world_id, object_id] = rotation_drift
+    drift_terms[world_id, object_id] = drift_term
+    wp.atomic_add(drift_costs, world_id, drift_term)
+
+
 @dataclass(frozen=True)
 class BatchEvaluation:
     qualities: np.ndarray
     motion_costs: np.ndarray
+    drift_costs: np.ndarray
+    max_penetrations: np.ndarray
     linear_terms: np.ndarray
     angular_terms: np.ndarray
+    position_drifts: np.ndarray
+    rotation_drifts_deg: np.ndarray
+    drift_terms: np.ndarray
     settled_poses: tuple[dict[str, np.ndarray], ...]
 
 
@@ -98,7 +161,7 @@ class _SimulationBatch:
 
 
 class NewtonBatchEvaluator:
-    """Evaluate hypotheses without applying feasibility logic to QD quality."""
+    """Evaluate batched hypotheses for QD and perform independent validation."""
 
     def __init__(
         self,
@@ -133,7 +196,7 @@ class NewtonBatchEvaluator:
         objective_objects: Sequence[str] | None = None,
         kinematic_objects: Sequence[str] = (),
     ) -> BatchEvaluation:
-        """Run one QD batch and compute only the motion-based objective."""
+        """Run one QD batch and compute motion, drift, and penetration quality."""
         if not hypotheses:
             raise ValueError("Cannot evaluate an empty hypothesis batch")
         names = tuple(simulated_objects)
@@ -171,6 +234,13 @@ class NewtonBatchEvaluator:
         angular_integrals = wp.zeros(
             (world_count, object_count), dtype=wp.float32, device=self.device
         )
+        max_penetrations_wp = wp.zeros(
+            world_count, dtype=wp.float32, device=self.device
+        )
+
+        contact_data = batch.solver.mjw_data
+        if contact_data is None:
+            raise RuntimeError("MuJoCo Warp contact data is unavailable")
 
         def accumulate_motion() -> None:
             wp.launch(
@@ -190,7 +260,28 @@ class NewtonBatchEvaluator:
                 device=self.device,
             )
 
-        graph = self.capture_sim(batch, accumulate_motion)
+        def accumulate_penetration() -> None:
+            wp.launch(
+                accumulate_max_penetration,
+                dim=contact_data.naconmax,
+                inputs=[
+                    contact_data.nacon,
+                    contact_data.contact.dist,
+                    contact_data.contact.worldid,
+                    max_penetrations_wp,
+                    world_count,
+                ],
+                device=self.device,
+            )
+
+        def accumulate_step_metrics() -> None:
+            accumulate_motion()
+            accumulate_penetration()
+
+        # The solver constructor has already generated contacts for the sampled
+        # state. Record them before graph capture so t=0 is always included.
+        accumulate_penetration()
+        graph = self.capture_sim(batch, accumulate_step_metrics)
         steps = max(1, math.ceil(self.solver_config.duration / self.solver_config.dt))
         if steps % self.solver_config.sim_substeps != 0:
             raise ValueError(
@@ -201,7 +292,7 @@ class NewtonBatchEvaluator:
         frame_duration = self.solver_config.sim_substeps * self.solver_config.dt
         for _ in range(frames):
             if graph is None:
-                self.simulate(batch, accumulate_motion)
+                self.simulate(batch, accumulate_step_metrics)
             else:
                 wp.capture_launch(graph)
             completed_steps += self.solver_config.sim_substeps
@@ -215,14 +306,73 @@ class NewtonBatchEvaluator:
             linear_terms + self.objective_config.rotation_weight * angular_terms,
             axis=1,
         )
-        qualities = 1.0 / (1.0 + motion_costs)
-        qualities = np.where(np.isfinite(qualities), qualities, 0.0)
+
+        initial_positions = np.empty((world_count, object_count, 3), dtype=np.float32)
+        initial_rotations = np.empty((world_count, object_count, 4), dtype=np.float32)
+        for world_id, hypothesis in enumerate(hypotheses):
+            for object_id, name in enumerate(objective_names):
+                pose = hypothesis.poses[name]
+                initial_positions[world_id, object_id] = pose[:3, 3]
+                initial_rotations[world_id, object_id] = Rotation.from_matrix(
+                    pose[:3, :3]
+                ).as_quat()
+
+        position_drifts_wp = wp.zeros(
+            (world_count, object_count), dtype=wp.float32, device=self.device
+        )
+        rotation_drifts_wp = wp.zeros(
+            (world_count, object_count), dtype=wp.float32, device=self.device
+        )
+        drift_terms_wp = wp.zeros(
+            (world_count, object_count), dtype=wp.float32, device=self.device
+        )
+        drift_costs_wp = wp.zeros(world_count, dtype=wp.float32, device=self.device)
+        wp.launch(
+            compute_pose_drift,
+            dim=(world_count, object_count),
+            inputs=[
+                batch.state_in.body_q,
+                body_ids_wp,
+                wp.array(initial_positions, dtype=wp.vec3, device=self.device),
+                wp.array(initial_rotations, dtype=wp.quat, device=self.device),
+                self.objective_config.position_drift_scale,
+                math.radians(self.objective_config.rotation_drift_scale_deg),
+                self.objective_config.drift_rotation_weight,
+                position_drifts_wp,
+                rotation_drifts_wp,
+                drift_terms_wp,
+                drift_costs_wp,
+            ],
+            device=self.device,
+        )
+        drift_costs = drift_costs_wp.numpy().astype(np.float64)
+        max_penetrations = max_penetrations_wp.numpy().astype(np.float64)
+        total_costs = motion_costs + self.objective_config.drift_weight * drift_costs
+        qualities = 1.0 / (1.0 + total_costs)
+        penetration_feasible = (
+            np.isfinite(max_penetrations)
+            & (max_penetrations <= self.objective_config.max_penetration)
+        )
+        qualities = np.where(
+            penetration_feasible & np.isfinite(qualities), qualities, 0.0
+        )
         motion_costs = np.where(np.isfinite(motion_costs), motion_costs, np.inf)
+        drift_costs = np.where(np.isfinite(drift_costs), drift_costs, np.inf)
+        max_penetrations = np.where(
+            np.isfinite(max_penetrations), max_penetrations, np.inf
+        )
         return BatchEvaluation(
             qualities=qualities,
             motion_costs=motion_costs,
+            drift_costs=drift_costs,
+            max_penetrations=max_penetrations,
             linear_terms=linear_terms,
             angular_terms=angular_terms,
+            position_drifts=position_drifts_wp.numpy().astype(np.float64),
+            rotation_drifts_deg=np.rad2deg(
+                rotation_drifts_wp.numpy().astype(np.float64)
+            ),
+            drift_terms=drift_terms_wp.numpy().astype(np.float64),
             settled_poses=self._extract_poses(batch, names),
         )
 

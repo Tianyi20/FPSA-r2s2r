@@ -129,8 +129,9 @@ parts cannot change body mass.
 
 ### Quality objective
 
-QD quality uses motion only. It does not contain penetration, floating,
-contact, or stability constraints. For simulation duration $T$,
+QD quality retains the normalized motion cost and adds final-pose drift for
+the objects in the current stage's optimization unit. For simulation duration
+$T$,
 
 $$
 J_{\mathrm{motion}}=
@@ -144,15 +145,40 @@ J_{\mathrm{motion}}=
 $$
 
 $v_i^\star$ and $\omega_i^\star$ are configurable characteristic linear
-and angular velocity scales. Every object contributes equally. The
-implementation integrates velocity magnitudes at every physics substep with
+and angular velocity scales. The implementation integrates velocity magnitudes
+at every physics substep with
 the trapezoidal rule and divides by the actual simulated duration. It must not
 integrate velocity vectors first, because motion in opposite directions would
-cancel. Since pyribs maximizes quality, the reported objective is
+cancel. Final-pose drift is
 
 $$
-Q(x)=\frac{1}{1+J_{\mathrm{motion}}(x)}.
+L_{\mathrm{drift}}=
+\sum_{i\in\mathcal C_l}\left[
+\left(\frac{\lVert\mathbf p_i^f-\mathbf p_i^s\rVert}{s_p}\right)^2
++\lambda_d
+\left(\frac{d_{SO(3)}(R_i^f,R_i^s)}{s_R}\right)^2
+\right],
 $$
+
+where $\mathcal C_l$ is exactly `StagePlan.unit`; conditioned kinematic objects
+do not contribute drift. The default scales are $s_p=0.02$ m and $s_R=10$
+degrees. The maximum penetration is reduced on the GPU over every native
+MuJoCo-Warp contact at the initial state and every simulated substep, covering
+$t=0$ through $T-\Delta t$. This avoids a second full collision pass after the
+CUDA Graph. The contacts include optimized objects, conditioned kinematic
+objects, and the ground plane. Since pyribs maximizes quality, the reported
+objective is
+
+$$
+Q(x)=
+\begin{cases}
+0, & P_{\max}>P_{\mathrm{limit}},\\
+\dfrac{1}{1+J_{\mathrm{motion}}+\lambda_{\mathrm{drift}}L_{\mathrm{drift}}},
+& \text{otherwise}.
+\end{cases}
+$$
+
+Penetration is a hard constraint and is not added as a continuous loss.
 
 ### Diversity descriptor
 
@@ -187,6 +213,14 @@ cup's own local perturbation. Rotation remains in the optimization solution and 
 only does not select the QD cell. A `CVTArchive`,
 `EvolutionStrategyEmitter`, and `Scheduler` implement CMA-ME.
 
+Each stage independently monitors the sum of its top-$K$ archive objectives
+after `scheduler.tell()`. Early stopping is allowed only after `min_iterations`
+and once the archive contains at least $K$ elites. An improvement resets
+patience only when the sum increases by at least `min_delta`; otherwise the
+stage stops after `patience` consecutive rounds. This changes only the number
+of CMA-ME iterations executed and does not alter archive insertion, descriptor
+calculation, stage composition, or physics validation.
+
 ### Physics validation boundary
 
 Physics validation is a separate post-hoc pass. It never changes QD quality,
@@ -214,6 +248,8 @@ is retained for later geometry reshaping.
 
 Each run writes both raw QD archives, the candidate ledger, a composite ledger,
 the independent validation report, and all validated composite hypotheses.
+Candidate records include motion cost, drift cost, per-object position and
+rotation drift, per-object drift terms, and maximum penetration.
 The mesh manifest records scale, Newton-world translation and rotation,
 nominal world transform, frame conventions, and the world-OBJ reconstruction
 error when that oracle is available.

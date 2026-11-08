@@ -166,6 +166,11 @@ class MotionObjectiveConfig:
     linear_scales: Mapping[str, float] = field(default_factory=dict)
     angular_scales: Mapping[str, float] = field(default_factory=dict)
     rotation_weight: float = 1.0
+    max_penetration: float = 0.005
+    drift_weight: float = 1.0
+    position_drift_scale: float = 0.02
+    rotation_drift_scale_deg: float = 10.0
+    drift_rotation_weight: float = 1.0
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "MotionObjectiveConfig":
@@ -179,19 +184,33 @@ class MotionObjectiveConfig:
                 k: float(v) for k, v in data.get("angular_scales", {}).items()
             },
             rotation_weight=float(data.get("rotation_weight", 1.0)),
+            max_penetration=float(data.get("max_penetration", 0.005)),
+            drift_weight=float(data.get("drift_weight", 1.0)),
+            position_drift_scale=float(data.get("position_drift_scale", 0.02)),
+            rotation_drift_scale_deg=float(
+                data.get("rotation_drift_scale_deg", 10.0)
+            ),
+            drift_rotation_weight=float(data.get("drift_rotation_weight", 1.0)),
         )
         scales = [
             config.linear_scale_default,
             config.angular_scale_default,
+            config.position_drift_scale,
+            config.rotation_drift_scale_deg,
             *config.linear_scales.values(),
             *config.angular_scales.values(),
         ]
         if any(not np.isfinite(value) or value <= 0.0 for value in scales):
-            raise ValueError(
-                "characteristic velocity scales must be finite and positive"
-            )
-        if config.rotation_weight < 0.0:
-            raise ValueError("objective.rotation_weight must be non-negative")
+            raise ValueError("objective scales must be finite and positive")
+        non_negative = {
+            "rotation_weight": config.rotation_weight,
+            "max_penetration": config.max_penetration,
+            "drift_weight": config.drift_weight,
+            "drift_rotation_weight": config.drift_rotation_weight,
+        }
+        for name, value in non_negative.items():
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(f"objective.{name} must be finite and non-negative")
         return config
 
     def linear_scale(self, name: str) -> float:
@@ -199,6 +218,36 @@ class MotionObjectiveConfig:
 
     def angular_scale(self, name: str) -> float:
         return self.angular_scales.get(name, self.angular_scale_default)
+
+
+@dataclass(frozen=True)
+class QDEarlyStopConfig:
+    enabled: bool = False
+    top_k: int = 16
+    min_iterations: int = 30
+    patience: int = 5
+    min_delta: float = 0.05
+    min_best_quality: float = 0.8
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "QDEarlyStopConfig":
+        config = cls(
+            enabled=bool(data.get("enabled", False)),
+            top_k=int(data.get("top_k", 16)),
+            min_iterations=int(data.get("min_iterations", 30)),
+            patience=int(data.get("patience", 5)),
+            min_delta=float(data.get("min_delta", 0.05)),
+            min_best_quality=float(data.get("min_best_quality", 0.8)),
+        )
+        if min(config.top_k, config.min_iterations, config.patience) < 1:
+            raise ValueError(
+                "qd.early_stop top_k, min_iterations, and patience must be positive"
+            )
+        if not np.isfinite(config.min_delta) or config.min_delta < 0.0:
+            raise ValueError("qd.early_stop.min_delta must be finite and non-negative")
+        if not np.isfinite(config.min_best_quality):
+            raise ValueError("qd.early_stop.min_best_quality must be finite")
+        return config
 
 
 @dataclass(frozen=True)
@@ -211,6 +260,7 @@ class QDConfig:
     centroid_samples: int = 20_000
     sigma0: float = 0.15
     seed_spread: float = 0.2
+    early_stop: QDEarlyStopConfig = field(default_factory=QDEarlyStopConfig)
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "QDConfig":
@@ -223,6 +273,7 @@ class QDConfig:
             centroid_samples=int(data.get("centroid_samples", 20_000)),
             sigma0=float(data.get("sigma0", 0.15)),
             seed_spread=float(data.get("seed_spread", 0.2)),
+            early_stop=QDEarlyStopConfig.from_mapping(data.get("early_stop", {})),
         )
         integers = (
             config.iterations,
