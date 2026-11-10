@@ -84,6 +84,19 @@ def accumulate_max_penetration(
 
 
 @wp.kernel(enable_backward=False)
+def extract_terminal_speeds(
+    body_qd: wp.array(dtype=wp.spatial_vector),
+    body_ids: wp.array2d(dtype=wp.int32),
+    linear_speeds: wp.array2d(dtype=wp.float32),
+    angular_speeds: wp.array2d(dtype=wp.float32),
+):
+    world_id, object_id = wp.tid()
+    velocity = body_qd[body_ids[world_id, object_id]]
+    linear_speeds[world_id, object_id] = wp.length(wp.spatial_top(velocity))
+    angular_speeds[world_id, object_id] = wp.length(wp.spatial_bottom(velocity))
+
+
+@wp.kernel(enable_backward=False)
 def compute_pose_drift(
     body_q: wp.array(dtype=wp.transform),
     body_ids: wp.array2d(dtype=wp.int32),
@@ -130,8 +143,11 @@ class BatchEvaluation:
     motion_costs: np.ndarray
     drift_costs: np.ndarray
     max_penetrations: np.ndarray
+    end_penetrations: np.ndarray
     linear_terms: np.ndarray
     angular_terms: np.ndarray
+    end_linear_speeds: np.ndarray
+    end_angular_speeds: np.ndarray
     position_drifts: np.ndarray
     rotation_drifts_deg: np.ndarray
     drift_terms: np.ndarray
@@ -268,6 +284,9 @@ class NewtonBatchEvaluator:
         max_penetrations_wp = wp.zeros(
             world_count, dtype=wp.float32, device=self.device
         )
+        end_penetrations_wp = wp.zeros(
+            world_count, dtype=wp.float32, device=self.device
+        )
         contact_data = batch.solver.mjw_data
         if contact_data is None:
             raise RuntimeError("MuJoCo Warp contact data is unavailable")
@@ -354,6 +373,36 @@ class NewtonBatchEvaluator:
             self._render(batch, completed_steps - 1)
 
         simulated_duration = steps * self.solver_config.dt
+        end_linear_speeds_wp = wp.zeros(
+            (world_count, object_count), dtype=wp.float32, device=self.device
+        )
+        end_angular_speeds_wp = wp.zeros(
+            (world_count, object_count), dtype=wp.float32, device=self.device
+        )
+        wp.launch(
+            accumulate_max_penetration,
+            dim=contact_data.naconmax,
+            inputs=[
+                contact_data.nacon,
+                contact_data.contact.dist,
+                contact_data.contact.worldid,
+                contact_data.contact.geom,
+                dynamic_geoms,
+                end_penetrations_wp,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            extract_terminal_speeds,
+            dim=(world_count, object_count),
+            inputs=[
+                batch.state_in.body_qd,
+                body_ids_wp,
+                end_linear_speeds_wp,
+                end_angular_speeds_wp,
+            ],
+            device=self.device,
+        )
         wp.synchronize_device(self.device)
         rollout_elapsed = time.perf_counter() - rollout_start
         print(
@@ -426,8 +475,11 @@ class NewtonBatchEvaluator:
             motion_costs=motion_costs,
             drift_costs=drift_costs,
             max_penetrations=max_penetrations,
+            end_penetrations=end_penetrations_wp.numpy().astype(np.float64),
             linear_terms=linear_terms,
             angular_terms=angular_terms,
+            end_linear_speeds=end_linear_speeds_wp.numpy().astype(np.float64),
+            end_angular_speeds=end_angular_speeds_wp.numpy().astype(np.float64),
             position_drifts=position_drifts_wp.numpy().astype(np.float64),
             rotation_drifts_deg=np.rad2deg(
                 rotation_drifts_wp.numpy().astype(np.float64)

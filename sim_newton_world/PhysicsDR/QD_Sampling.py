@@ -15,6 +15,7 @@ from ribs.archives import GridArchive
 from ribs.emitters import EvolutionStrategyEmitter, IsoLineEmitter
 from ribs.schedulers import BanditScheduler
 
+from .PhysicsFeedbackEmitter import PhysicsFeedbackEmitter
 from .core import (
     OBJECT_NAMES,
     DescriptorEntry,
@@ -35,7 +36,7 @@ from .core import (
     ValidationConfig,
     WorldHypothesis,
 )
-from .simulation import NewtonBatchEvaluator, ValidationResult
+from .simulation import BatchEvaluation, NewtonBatchEvaluator, ValidationResult
 
 
 @dataclass
@@ -48,8 +49,11 @@ class EvaluationRecord:
     motion_cost: float
     drift_cost: float
     max_penetration: float
+    end_penetration: float
     linear_terms: dict[str, float]
     angular_terms: dict[str, float]
+    end_linear_speeds: dict[str, float]
+    end_angular_speeds: dict[str, float]
     position_drifts: dict[str, float]
     rotation_drifts_deg: dict[str, float]
     drift_terms: dict[str, float]
@@ -73,8 +77,11 @@ class EvaluationRecord:
             "motion_cost": self.motion_cost,
             "drift_cost": self.drift_cost,
             "max_penetration": self.max_penetration,
+            "end_penetration": self.end_penetration,
             "linear_terms": self.linear_terms,
             "angular_terms": self.angular_terms,
+            "end_linear_speeds": self.end_linear_speeds,
+            "end_angular_speeds": self.end_angular_speeds,
             "position_drifts": self.position_drifts,
             "rotation_drifts_deg": self.rotation_drifts_deg,
             "drift_terms": self.drift_terms,
@@ -343,8 +350,11 @@ class QD_Sampling:
             else self.qd_config.multi_object_emitters
         )
         emitters = []
+        physics_emitters: list[PhysicsFeedbackEmitter] = []
         bounds = [(-1.0, 1.0)] * codec.solution_dim
-        strategies = ("obj", "2imp", "2rd", "iso_line")
+        strategies = ["obj", "2imp", "2rd", "iso_line"]
+        if self.qd_config.physics_feedback.enabled:
+            strategies.append("physics_feedback")
         for emitter_id in range(emitter_count):
             x0 = np.zeros(codec.solution_dim, dtype=np.float64)
             if emitter_id:
@@ -361,7 +371,20 @@ class QD_Sampling:
                 "seed": self.qd_config.seed + plan.index * 1000 + emitter_id,
             }
             strategy = strategies[emitter_id % len(strategies)]
-            if strategy == "iso_line":
+            if strategy == "physics_feedback":
+                feedback = self.qd_config.physics_feedback
+                emitter = PhysicsFeedbackEmitter(
+                    archive,
+                    solution_dim=codec.solution_dim,
+                    bounds=bounds,
+                    batch_size=feedback.batch_size,
+                    sigma=feedback.sigma,
+                    direct_seed_fraction=feedback.direct_seed_fraction,
+                    max_pool_size=feedback.max_pool_size,
+                    seed=self.qd_config.seed + plan.index * 1000 + emitter_id,
+                )
+                physics_emitters.append(emitter)
+            elif strategy == "iso_line":
                 emitter = IsoLineEmitter(
                     iso_sigma=self.qd_config.iso_sigma,
                     line_sigma=self.qd_config.line_sigma,
@@ -390,7 +413,7 @@ class QD_Sampling:
             f"{','.join(entry.object_name for entry in descriptor_entries)}, "
             f"solution_dim={codec.solution_dim}, measure_dim={descriptor.dimension}, "
             f"worlds_per_iteration="
-            f"{len(emitters) * self.qd_config.emitter_batch_size}",
+            f"{sum(emitter.batch_size for emitter in emitters)}",
             flush=True,
         )
         early_stop = self.qd_config.early_stop
@@ -432,6 +455,7 @@ class QD_Sampling:
                     motion_cost=float(evaluation.motion_costs[index]),
                     drift_cost=float(evaluation.drift_costs[index]),
                     max_penetration=float(evaluation.max_penetrations[index]),
+                    end_penetration=float(evaluation.end_penetrations[index]),
                     linear_terms={
                         name: float(value)
                         for name, value in zip(
@@ -442,6 +466,18 @@ class QD_Sampling:
                         name: float(value)
                         for name, value in zip(
                             objective_objects, evaluation.angular_terms[index]
+                        )
+                    },
+                    end_linear_speeds={
+                        name: float(value)
+                        for name, value in zip(
+                            objective_objects, evaluation.end_linear_speeds[index]
+                        )
+                    },
+                    end_angular_speeds={
+                        name: float(value)
+                        for name, value in zip(
+                            objective_objects, evaluation.end_angular_speeds[index]
                         )
                     },
                     position_drifts={
@@ -472,6 +508,52 @@ class QD_Sampling:
                 measures_array,
                 record_id=record_ids,
             )
+            if physics_emitters:
+                # debug only
+                linear = np.max(evaluation.end_linear_speeds, axis=1)
+                angular = np.max(evaluation.end_angular_speeds, axis=1)
+
+                for name, values in [
+                    ("linear", linear),
+                    ("angular", angular),
+                ]:
+                    values = values[np.isfinite(values)]
+                    if len(values):
+                        print(
+                            f"[feedback_{name}] "
+                            f"p50={np.percentile(values, 50):.4f}, "
+                            f"p75={np.percentile(values, 75):.4f}, "
+                            f"p90={np.percentile(values, 90):.4f}"
+                        )
+                # debug only
+                        
+                feedback_solutions, feedback_objectives, feedback_stats = (
+                    self._collect_physics_feedback(
+                        codec, plan, hypotheses, evaluation
+                    )
+                )
+                prefer_top = (
+                    feedback_stats["accepted"] * 2
+                    > feedback_stats["collected"]
+                )
+                for emitter in physics_emitters:
+                    emitter.add_feedback(
+                        feedback_solutions,
+                        feedback_objectives,
+                        prefer_top=prefer_top,
+                    )
+                print(
+                    "[physics_feedback] "
+                    f"collected={feedback_stats['collected']} "
+                    f"accepted={feedback_stats['accepted']} "
+                    f"rejected_penetration="
+                    f"{feedback_stats['rejected_penetration']} "
+                    f"rejected_velocity={feedback_stats['rejected_velocity']} "
+                    f"rejected_bounds={feedback_stats['rejected_bounds']} "
+                    f"rejected_nonfinite={feedback_stats['rejected_nonfinite']} "
+                    f"pool_size={physics_emitters[0].pool_size}",
+                    flush=True,
+                )
             elite_qualities = archive.data("objective")
             ranked_elite_qualities = np.sort(elite_qualities)[::-1]
             top_quality_sum = float(
@@ -521,6 +603,77 @@ class QD_Sampling:
                 break
 
         return StageResult(plan, archive, tuple(stage_record_ids))
+
+    def _collect_physics_feedback(
+        self,
+        codec: HypothesisCodec,
+        plan: StagePlan,
+        hypotheses: list[WorldHypothesis],
+        evaluation: BatchEvaluation,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
+        """Encode admissible settled poses for the next QD iteration."""
+        stats = {
+            "collected": len(hypotheses),
+            "accepted": 0,
+            "rejected_penetration": 0,
+            "rejected_velocity": 0,
+            "rejected_bounds": 0,
+            "rejected_nonfinite": 0,
+        }
+        accepted_solutions = []
+        accepted_objectives = []
+        feedback = self.qd_config.physics_feedback
+
+        for index, sampled_hypothesis in enumerate(hypotheses):
+            end_penetration = evaluation.end_penetrations[index]
+            linear_speeds = evaluation.end_linear_speeds[index]
+            angular_speeds = evaluation.end_angular_speeds[index]
+            settled = [
+                evaluation.settled_poses[index][name] for name in plan.unit
+            ]
+            if not (
+                np.isfinite(end_penetration)
+                and np.all(np.isfinite(linear_speeds))
+                and np.all(np.isfinite(angular_speeds))
+                and all(np.all(np.isfinite(pose)) for pose in settled)
+            ):
+                stats["rejected_nonfinite"] += 1
+                continue
+            if end_penetration > self.objective_config.max_penetration:
+                stats["rejected_penetration"] += 1
+                continue
+            if np.any(linear_speeds > feedback.max_linear_speed) or np.any(
+                angular_speeds > feedback.max_angular_speed
+            ):
+                stats["rejected_velocity"] += 1
+                continue
+
+            # Preserve all conditioned objects exactly as sampled and replace only
+            # the current stage's optimized poses with their settled transforms.
+            settled_hypothesis = sampled_hypothesis.copy()
+            for name, pose in zip(plan.unit, settled):
+                settled_hypothesis.poses[name] = pose.copy()
+            try:
+                solution = codec.encode(settled_hypothesis)
+            except (ValueError, np.linalg.LinAlgError):
+                stats["rejected_nonfinite"] += 1
+                continue
+            if not np.all(np.isfinite(solution)):
+                stats["rejected_nonfinite"] += 1
+                continue
+            if np.any(solution < -1.0) or np.any(solution > 1.0):
+                stats["rejected_bounds"] += 1
+                continue
+
+            accepted_solutions.append(solution)
+            accepted_objectives.append(float(evaluation.qualities[index]))
+            stats["accepted"] += 1
+
+        solutions = np.asarray(accepted_solutions, dtype=np.float64).reshape(
+            -1, codec.solution_dim
+        )
+        objectives = np.asarray(accepted_objectives, dtype=np.float64)
+        return solutions, objectives, stats
 
     def _compose_stage_elites(self) -> None:
         if len(self.stage_results) != 2:

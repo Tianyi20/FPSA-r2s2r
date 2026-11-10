@@ -15,8 +15,8 @@ search:
   optimize_com_offset: false  # false: pose only (translation + rotation)
   default:
     # Bounds define each object's local Delta_T_O in T_WO' = T_WO^0 @ Delta_T_O.
-    translation: [0.02, 0.02, 0.02]
-    rotation_deg: [35.0, 35.0, 35.0]
+    translation: [0.03, 0.03, 0.03]
+    rotation_deg: [45.0, 45.0, 45.0]
     com_fraction: [0.12, 0.12, 0.12]
 
 
@@ -64,7 +64,7 @@ diversity:
 qd:
   seed: 42
   iterations: 300
-  # All emitters are active; the count is divided across the four strategies.
+  # All emitters are active; the count is divided across the enabled strategies.
   single_object_emitters: 300
   multi_object_emitters: 64
   emitter_batch_size: 32
@@ -75,10 +75,18 @@ qd:
   line_sigma: 0.10
   # Half-width of uniform sampling for the initial CMA-ES / IsoLine centers.
   x0_spread: 1.0
+  physics_feedback:
+    enabled: true
+    batch_size: 32
+    sigma: 0.05
+    direct_seed_fraction: 0.25
+    max_pool_size: 2048
+    max_linear_speed: 0.1
+    max_angular_speed: 0.8
   early_stop:
     enabled: true
     top_k: 16
-    min_iterations: 10
+    min_iterations: 5
     patience: 5
     min_delta: 0.05
     min_best_quality: 0.8

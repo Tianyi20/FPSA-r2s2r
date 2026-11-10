@@ -186,6 +186,24 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             atol=1e-6,
         )
         np.testing.assert_allclose(
+            eager.end_penetrations,
+            graph.end_penetrations,
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
+            eager.end_linear_speeds,
+            graph.end_linear_speeds,
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
+            eager.end_angular_speeds,
+            graph.end_angular_speeds,
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
             eager.position_drifts, graph.position_drifts, rtol=1e-5, atol=1e-6
         )
         np.testing.assert_allclose(
@@ -278,7 +296,9 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             for call in launch.call_args_list
             if call.args and call.args[0] is accumulate_max_penetration
         ]
-        self.assertEqual(len(penetration_launches), 10)
+        # Ten launches update the original objective metric. The final launch
+        # records rollout-end penetration exclusively for feedback admission.
+        self.assertEqual(len(penetration_launches), 11)
 
     def test_penetration_gates_mixed_batch_after_rollout(self) -> None:
         penetrating = self.hypothesis.copy()

@@ -121,6 +121,30 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             hypothesis.poses["object"], self.nominal @ delta, atol=1.0e-12
         )
 
+    def test_codec_round_trip_preserves_object_local_solution(self) -> None:
+        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+
+        encoded = codec.encode(codec.decode(solution))
+
+        np.testing.assert_allclose(encoded, solution, atol=1.0e-12)
+        np.testing.assert_allclose(
+            codec.decode(encoded).poses["object"],
+            codec.decode(solution).poses["object"],
+            atol=1.0e-12,
+        )
+
+    def test_codec_encode_does_not_clip_out_of_bounds_pose(self) -> None:
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+        hypothesis = codec.decode(np.zeros(6))
+        local_delta = np.eye(4)
+        local_delta[0, 3] = 1.25 * self.bounds["object"].translation[0]
+        hypothesis.poses["object"] = self.nominal @ local_delta
+
+        encoded = codec.encode(hypothesis)
+
+        self.assertAlmostEqual(encoded[0], 1.25)
+
     def test_descriptor_recovers_local_pose_coordinates(self) -> None:
         solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
         hypothesis = HypothesisCodec(
@@ -276,6 +300,72 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         self.assertEqual(config.early_stop.min_delta, 0.05)
         self.assertEqual(config.early_stop.min_best_quality, 0.8)
 
+    def test_qd_physics_feedback_config(self) -> None:
+        config = QDConfig.from_mapping(
+            {
+                "single_object_emitters": 5,
+                "multi_object_emitters": 5,
+                "physics_feedback": {
+                    "enabled": True,
+                    "batch_size": 7,
+                    "sigma": 0.04,
+                    "direct_seed_fraction": 0.5,
+                    "max_pool_size": 12,
+                    "max_linear_speed": 0.02,
+                    "max_angular_speed": 0.1,
+                },
+            }
+        )
+        self.assertTrue(config.physics_feedback.enabled)
+        self.assertEqual(config.physics_feedback.batch_size, 7)
+        self.assertEqual(config.physics_feedback.max_pool_size, 12)
+
+    def test_feedback_admission_uses_terminal_metrics_without_quality_gate(self) -> None:
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+        sampler = object.__new__(QD_Sampling)
+        sampler.objective_config = SimpleNamespace(max_penetration=0.002)
+        sampler.qd_config = SimpleNamespace(
+            physics_feedback=SimpleNamespace(
+                max_linear_speed=0.03,
+                max_angular_speed=0.2,
+            )
+        )
+        hypotheses = [codec.decode(np.zeros(6)) for _ in range(5)]
+        settled = []
+        normalized_x = (0.2, 0.2, 0.2, 1.2, 0.2)
+        for value in normalized_x:
+            pose = self.nominal.copy()
+            pose[:3, 3] += (
+                self.nominal[:3, :3]
+                @ np.asarray(
+                    (value * self.bounds["object"].translation[0], 0.0, 0.0)
+                )
+            )
+            settled.append({"object": pose})
+        settled[4]["object"] = np.full((4, 4), np.nan)
+        evaluation = SimpleNamespace(
+            qualities=np.asarray([0.0, 0.9, 0.8, 0.7, 0.6]),
+            end_penetrations=np.asarray([0.001, 0.003, 0.001, 0.001, 0.001]),
+            end_linear_speeds=np.asarray([[0.01], [0.01], [0.04], [0.01], [0.01]]),
+            end_angular_speeds=np.asarray([[0.1]] * 5),
+            settled_poses=tuple(settled),
+        )
+
+        solutions, objectives, stats = sampler._collect_physics_feedback(
+            codec, self.plan, hypotheses, evaluation
+        )
+
+        self.assertEqual(stats["accepted"], 1)
+        self.assertEqual(stats["rejected_penetration"], 1)
+        self.assertEqual(stats["rejected_velocity"], 1)
+        self.assertEqual(stats["rejected_bounds"], 1)
+        self.assertEqual(stats["rejected_nonfinite"], 1)
+        np.testing.assert_allclose(
+            solutions[0], (0.2, 0, 0, 0, 0, 0), atol=1.0e-12
+        )
+        # A zero objective remains admissible; objective is only seed-ranking data.
+        np.testing.assert_array_equal(objectives, np.asarray([0.0]))
+
     def test_qd_config_rejects_legacy_fields(self) -> None:
         with self.assertRaisesRegex(ValueError, "centroids"):
             QDConfig.from_mapping({"centroids": 256})
@@ -349,6 +439,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             * self.bounds["object"].com_fraction
             * self.assets["object"].extents,
         )
+        np.testing.assert_allclose(codec.encode(hypothesis), solution, atol=1.0e-12)
 
     def test_stage_composition_transports_child_with_parent(self) -> None:
         parent_nominal = np.eye(4)

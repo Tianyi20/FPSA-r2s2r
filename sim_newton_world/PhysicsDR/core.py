@@ -253,6 +253,64 @@ class QDEarlyStopConfig:
 
 
 @dataclass(frozen=True)
+class PhysicsFeedbackConfig:
+    enabled: bool = False
+    batch_size: int = 32
+    sigma: float = 0.05
+    direct_seed_fraction: float = 0.25
+    max_pool_size: int = 2048
+    max_linear_speed: float = 0.03
+    max_angular_speed: float = 0.2
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "PhysicsFeedbackConfig":
+        allowed = {
+            "enabled",
+            "batch_size",
+            "sigma",
+            "direct_seed_fraction",
+            "max_pool_size",
+            "max_linear_speed",
+            "max_angular_speed",
+        }
+        unknown = set(data) - allowed
+        if unknown:
+            raise ValueError(
+                f"Unknown qd.physics_feedback fields: {sorted(unknown)}"
+            )
+        config = cls(
+            enabled=bool(data.get("enabled", False)),
+            batch_size=int(data.get("batch_size", 32)),
+            sigma=float(data.get("sigma", 0.05)),
+            direct_seed_fraction=float(data.get("direct_seed_fraction", 0.25)),
+            max_pool_size=int(data.get("max_pool_size", 2048)),
+            max_linear_speed=float(data.get("max_linear_speed", 0.03)),
+            max_angular_speed=float(data.get("max_angular_speed", 0.2)),
+        )
+        if min(config.batch_size, config.max_pool_size) < 1:
+            raise ValueError(
+                "qd.physics_feedback batch_size and max_pool_size must be positive"
+            )
+        positive = {
+            "sigma": config.sigma,
+            "max_linear_speed": config.max_linear_speed,
+            "max_angular_speed": config.max_angular_speed,
+        }
+        for name, value in positive.items():
+            if not np.isfinite(value) or value <= 0.0:
+                raise ValueError(
+                    f"qd.physics_feedback.{name} must be finite and positive"
+                )
+        if not np.isfinite(config.direct_seed_fraction) or not (
+            0.0 <= config.direct_seed_fraction <= 1.0
+        ):
+            raise ValueError(
+                "qd.physics_feedback.direct_seed_fraction must be in [0, 1]"
+            )
+        return config
+
+
+@dataclass(frozen=True)
 class QDConfig:
     seed: int = 42
     iterations: int = 30
@@ -265,6 +323,9 @@ class QDConfig:
     line_sigma: float = 0.1
     x0_spread: float = 0.2
     early_stop: QDEarlyStopConfig = field(default_factory=QDEarlyStopConfig)
+    physics_feedback: PhysicsFeedbackConfig = field(
+        default_factory=PhysicsFeedbackConfig
+    )
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "QDConfig":
@@ -280,6 +341,7 @@ class QDConfig:
             "line_sigma",
             "x0_spread",
             "early_stop",
+            "physics_feedback",
         }
         unknown = set(data) - allowed
         if unknown:
@@ -297,6 +359,9 @@ class QDConfig:
             line_sigma=float(data.get("line_sigma", 0.1)),
             x0_spread=float(data.get("x0_spread", 0.2)),
             early_stop=QDEarlyStopConfig.from_mapping(data.get("early_stop", {})),
+            physics_feedback=PhysicsFeedbackConfig.from_mapping(
+                data.get("physics_feedback", {})
+            ),
         )
         counts = (
             config.iterations,
@@ -307,6 +372,12 @@ class QDConfig:
             raise ValueError("QD iteration, batch, and grid counts must be positive")
         if min(config.single_object_emitters, config.multi_object_emitters) < 4:
             raise ValueError("QD stages require at least four emitters")
+        if config.physics_feedback.enabled and min(
+            config.single_object_emitters, config.multi_object_emitters
+        ) < 5:
+            raise ValueError(
+                "Physics feedback requires at least five emitters per QD stage"
+            )
         sigmas = (config.es_sigma0, config.iso_sigma, config.line_sigma)
         if any(not np.isfinite(value) or value <= 0.0 for value in sigmas):
             raise ValueError("QD emitter sigmas must be finite and positive")
@@ -833,6 +904,42 @@ class HypothesisCodec:
                     values[6:9] * bounds.com_fraction * self.assets[name].extents
                 )
         return hypothesis
+
+    def encode(self, hypothesis: WorldHypothesis) -> np.ndarray:
+        """Encode optimized objects with the object-local search convention.
+
+        Values outside the normalized optimization bounds are deliberately
+        returned unchanged so callers can reject them explicitly.
+        """
+        solution = np.empty(self.solution_dim, dtype=np.float64)
+        for object_index, name in enumerate(self.plan.unit):
+            if name not in hypothesis.poses:
+                raise ValueError(f"Hypothesis has no pose for {name}")
+            start = object_index * self.parameters_per_object
+            bounds = self.bounds[name]
+            local_delta = (
+                np.linalg.inv(self.assets[name].nominal_pose)
+                @ np.asarray(hypothesis.poses[name], dtype=np.float64)
+            )
+            if local_delta.shape != (4, 4) or not np.all(np.isfinite(local_delta)):
+                raise ValueError(
+                    f"Hypothesis pose for {name} must be a finite 4x4 matrix"
+                )
+            solution[start : start + 3] = (
+                local_delta[:3, 3] / bounds.translation
+            )
+            solution[start + 3 : start + 6] = (
+                Rotation.from_matrix(local_delta[:3, :3]).as_rotvec()
+                / bounds.rotation
+            )
+            if self.optimize_com_offset:
+                if name not in hypothesis.com_offsets:
+                    raise ValueError(f"Hypothesis has no COM offset for {name}")
+                solution[start + 6 : start + 9] = (
+                    np.asarray(hypothesis.com_offsets[name], dtype=np.float64)
+                    / (bounds.com_fraction * self.assets[name].extents)
+                )
+        return solution
 
 
 class PoseDescriptor:
