@@ -15,18 +15,23 @@ search:
   optimize_com_offset: false  # false: pose only (translation + rotation)
   default:
     # Bounds define each object's local Delta_T_O in T_WO' = T_WO^0 @ Delta_T_O.
-    translation: [0.04, 0.04, 0.04]
-    rotation_deg: [20.0, 20.0, 20.0]
+    translation: [0.02, 0.02, 0.02]
+    rotation_deg: [35.0, 35.0, 35.0]
     com_fraction: [0.12, 0.12, 0.12]
 
 
 shape:
   density: 500.0
+  ke: 2500.0
+  kd: 200.0
   restitution: 0.0
   margin: 0.0
   gap: 0.001
-  mu_torsional: 0.0005
-  mu_rolling: 0.00001
+  # COACD collision geoms use MuJoCo condim=6, so both rotational friction
+  # coefficients participate in the contact constraints.
+  mu_torsional: 0.008
+  # Keep this slightly above MuJoCo Warp's MJ_MINMU=1e-5 after float32 conversion.
+  mu_rolling: 0.008
   friction: 1.2  # Fixed lateral friction for objects and ground.
 
 simulation:
@@ -34,7 +39,7 @@ simulation:
   sim_substeps: 10
   duration: 0.5
   gravity: [0.0, 0.0, -9.81]
-  iterations: 60
+  iterations: 40
   line_search_iterations: 100
   nconmax: 1000
   njmax: 2000
@@ -44,33 +49,36 @@ objective:
   linear_scale_default: 0.05 # 线速度归一化尺度
   angular_scale_default: 0.5 # 角速度归一化尺度
   rotation_weight: 2.0 # 旋转惩罚权重
-  max_penetration: 0.01 # 硬约束：最大穿透超过 10 mm 时 quality 置零
+  max_penetration: 0.002 # 硬约束：最大穿透超过 2 mm 时 quality 置零
   drift_weight: 1.0
   position_drift_scale: 0.02 # 2 cm
   rotation_drift_scale_deg: 10.0
   drift_rotation_weight: 1.0
 
 diversity:
-  # Each optimized object contributes its own local Delta_T_O coordinates.
+  # Single-object stages use these axes. Joint stages always use xyz translation
+  # from the first object in the optimization unit (3D total).
   translation: [x, y, z]
   rotation: []
 
 qd:
   seed: 42
   iterations: 300
-  base_emitters: 256 # 单物体优化
-  hard_emitters: 78 # 两个及以上物体联合优化
-  batch_size: 32
-  centroids: 256
-  centroid_samples: 20000
-  # initial standard deviation for the CMA-ES search distribution
-  sigma0: 0.10
-  # bounds used for uniform sampling of the initial guess of the solution
-  seed_spread: 1.0
+  # All emitters are active; the count is divided across the four strategies.
+  single_object_emitters: 300
+  multi_object_emitters: 64
+  emitter_batch_size: 32
+  # Target total GridArchive cells, balanced across the measure dimensions.
+  grid_cells: 256
+  es_sigma0: 0.10
+  iso_sigma: 0.10
+  line_sigma: 0.10
+  # Half-width of uniform sampling for the initial CMA-ES / IsoLine centers.
+  x0_spread: 1.0
   early_stop:
     enabled: true
     top_k: 16
-    min_iterations: 30
+    min_iterations: 10
     patience: 5
     min_delta: 0.05
     min_best_quality: 0.8
@@ -82,7 +90,7 @@ validation:
   sample_stride: 10
   batch_size: 512
   top_k_per_stage: 64
-  max_penetration: 0.005
+  max_penetration: 0.002
   max_linear_speed: 0.01
   max_angular_speed: 0.1
   max_position_drift: 0.005

@@ -43,7 +43,7 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
     if args.iterations is not None:
         config["qd"]["iterations"] = args.iterations
     if args.batch_size is not None:
-        config["qd"]["batch_size"] = args.batch_size
+        config["qd"]["emitter_batch_size"] = args.batch_size
     if args.duration is not None:
         config["simulation"]["duration"] = args.duration
     if args.seed is not None:

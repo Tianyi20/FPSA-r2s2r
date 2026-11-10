@@ -97,6 +97,9 @@ def _add_coacd_object(
             body,
             mesh=mesh,
             cfg=collision_cfg,
+            custom_attributes={
+                "mujoco:condim": 6,
+            },
             label=f"{label}_coacd_{part_id:03d}",
         )
     return body, visual_shape
@@ -660,7 +663,7 @@ class CupOnRackSim(BaseSimulation):
             density=0.0,
             mu=0.6,
             mu_torsional=0.0005,
-            mu_rolling=0.00001,
+            mu_rolling=0.000011,
             is_visible=False,
         )
         object_density = 500.0
@@ -675,7 +678,7 @@ class CupOnRackSim(BaseSimulation):
             density=0.0,
             mu=0.5,
             mu_torsional=0.0005,
-            mu_rolling=0.00001,
+            mu_rolling=0.000011,
             margin=0.0,
             gap=0.001,
             restitution=0.0,

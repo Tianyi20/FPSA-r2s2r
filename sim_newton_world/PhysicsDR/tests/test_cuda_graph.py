@@ -115,17 +115,49 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
         self.assertNotIn("pipeline", batch.__dict__)
         self.assertNotIn("contacts", batch.__dict__)
 
-    def test_evaluate_matches_eager_execution(self) -> None:
-        eager = self.evaluator(False).evaluate(
+    def test_coacd_geoms_enable_and_forward_rotational_friction(self) -> None:
+        batch = self.evaluator(False)._build_batch(
             [self.hypothesis.copy()], ("mug_tree",)
         )
+        shape_ids = np.asarray(batch.shape_ids[0]["mug_tree"], dtype=np.int32)
+
+        np.testing.assert_array_equal(
+            batch.model.mujoco.condim.numpy()[shape_ids],
+            np.full(len(shape_ids), 6, dtype=np.int32),
+        )
+        np.testing.assert_allclose(
+            batch.model.shape_material_mu_torsional.numpy()[shape_ids],
+            self.sampler.shape_config.mu_torsional,
+        )
+        np.testing.assert_allclose(
+            batch.model.shape_material_mu_rolling.numpy()[shape_ids],
+            self.sampler.shape_config.mu_rolling,
+        )
+
+        geom_to_shape = batch.solver.mjc_geom_to_newton_shape.numpy()[0]
+        geom_mask = np.isin(geom_to_shape, shape_ids)
+        np.testing.assert_array_equal(
+            batch.solver.mjw_model.geom_condim.numpy()[geom_mask],
+            np.full(np.count_nonzero(geom_mask), 6, dtype=np.int32),
+        )
+        np.testing.assert_allclose(
+            batch.solver.mjw_model.geom_friction.numpy()[0, geom_mask, 1],
+            self.sampler.shape_config.mu_torsional,
+        )
+        np.testing.assert_allclose(
+            batch.solver.mjw_model.geom_friction.numpy()[0, geom_mask, 2],
+            self.sampler.shape_config.mu_rolling,
+        )
+
+    def test_evaluate_matches_eager_execution(self) -> None:
+        hypothesis = self.hypothesis.copy()
+        hypothesis.poses["mug_tree"][2, 3] += 0.1
+        eager = self.evaluator(False).evaluate([hypothesis.copy()], ("mug_tree",))
         with mock.patch(
             "sim_newton_world.PhysicsDR.simulation.wp.capture_launch",
             wraps=wp.capture_launch,
         ) as launch:
-            graph = self.evaluator(True).evaluate(
-                [self.hypothesis.copy()], ("mug_tree",)
-            )
+            graph = self.evaluator(True).evaluate([hypothesis.copy()], ("mug_tree",))
         self.assertGreater(launch.call_count, 0)
 
         np.testing.assert_allclose(
@@ -169,9 +201,7 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
         )
 
     def test_quality_includes_pose_drift_and_penetration_gate(self) -> None:
-        objective_config = replace(
-            self.sampler.objective_config, max_penetration=1.0
-        )
+        objective_config = replace(self.sampler.objective_config, max_penetration=1.0)
         evaluator = NewtonBatchEvaluator(
             self.sampler.assets,
             self.sampler.shape_config,
@@ -221,10 +251,86 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             use_cuda_graph=False,
         )
         gated = gated_evaluator.evaluate(
-            [self.hypothesis.copy()], ("mug_tree",), objective_objects=("mug_tree",)
+            [self.hypothesis.copy()],
+            ("mug_tree",),
+            objective_objects=("mug_tree",),
         )
         self.assertGreater(gated.max_penetrations[0], 0.0)
         self.assertEqual(gated.qualities[0], 0.0)
+        self.assertGreater(gated_evaluator.sim_time, 0.0)
+
+    def test_initial_penetration_gates_mixed_batch_after_rollout(self) -> None:
+        penetrating = self.hypothesis.copy()
+        feasible = self.hypothesis.copy()
+        feasible.poses["mug_tree"][2, 3] += 0.1
+        evaluator = NewtonBatchEvaluator(
+            self.sampler.assets,
+            self.sampler.shape_config,
+            self.sampler.solver_config,
+            replace(self.sampler.objective_config, max_penetration=0.0),
+            device=self.sampler.device,
+            use_cuda_graph=False,
+        )
+
+        with mock.patch.object(
+            evaluator, "_device_step", wraps=evaluator._device_step
+        ) as step:
+            evaluation = evaluator.evaluate(
+                [penetrating, feasible], ("mug_tree",), objective_objects=("mug_tree",)
+            )
+
+        self.assertEqual(evaluation.qualities[0], 0.0)
+        self.assertGreater(evaluation.qualities[1], 0.0)
+        self.assertGreater(evaluation.max_penetrations[0], 0.0)
+        self.assertEqual(evaluation.max_penetrations[1], 0.0)
+        self.assertTrue(step.called)
+        self.assertTrue(
+            all(call.args[0].model.world_count == 2 for call in step.call_args_list)
+        )
+
+    def test_initial_penetration_ignores_fixed_fixed_contacts(self) -> None:
+        evaluator = NewtonBatchEvaluator(
+            self.sampler.assets,
+            self.sampler.shape_config,
+            self.sampler.solver_config,
+            replace(self.sampler.objective_config, max_penetration=0.0),
+            device=self.sampler.device,
+            use_cuda_graph=False,
+        )
+
+        evaluation = evaluator.evaluate(
+            [self.hypothesis.copy()],
+            ("mug_tree",),
+            objective_objects=("mug_tree",),
+            kinematic_objects=("mug_tree",),
+        )
+
+        self.assertEqual(evaluation.max_penetrations[0], 0.0)
+        self.assertGreater(evaluation.qualities[0], 0.0)
+        self.assertGreater(evaluator.sim_time, 0.0)
+
+    def test_initial_penetration_keeps_dynamic_fixed_contacts(self) -> None:
+        hypothesis = self.hypothesis.copy()
+        hypothesis.poses["manipulated_cup"] = hypothesis.poses["mug_tree"].copy()
+        evaluator = NewtonBatchEvaluator(
+            self.sampler.assets,
+            self.sampler.shape_config,
+            self.sampler.solver_config,
+            replace(self.sampler.objective_config, max_penetration=0.0),
+            device=self.sampler.device,
+            use_cuda_graph=False,
+        )
+
+        evaluation = evaluator.evaluate(
+            [hypothesis],
+            ("mug_tree", "manipulated_cup"),
+            objective_objects=("manipulated_cup",),
+            kinematic_objects=("mug_tree",),
+        )
+
+        self.assertGreater(evaluation.max_penetrations[0], 0.0)
+        self.assertEqual(evaluation.qualities[0], 0.0)
+        self.assertGreater(evaluator.sim_time, 0.0)
 
     def test_validate_matches_eager_execution(self) -> None:
         config = replace(

@@ -98,22 +98,26 @@ class SearchBounds:
 @dataclass(frozen=True)
 class ShapeConfig:
     density: float = 500.0
+    ke: float = 2500.0
+    kd: float = 100.0
     restitution: float = 0.0
     margin: float = 0.0
     gap: float = 0.001
     mu_torsional: float = 0.0005
-    mu_rolling: float = 0.00001
+    mu_rolling: float = 0.000011
     friction: float = 1.2
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "ShapeConfig":
         config = cls(
             density=float(data.get("density", 500.0)),
+            ke=float(data.get("ke", 2500.0)),
+            kd=float(data.get("kd", 100.0)),
             restitution=float(data.get("restitution", 0.0)),
             margin=float(data.get("margin", 0.0)),
             gap=float(data.get("gap", 0.001)),
             mu_torsional=float(data.get("mu_torsional", 0.0005)),
-            mu_rolling=float(data.get("mu_rolling", 0.00001)),
+            mu_rolling=float(data.get("mu_rolling", 0.000011)),
             friction=float(data.get("friction", 1.2)),
         )
         if config.friction <= 0.0:
@@ -187,9 +191,7 @@ class MotionObjectiveConfig:
             max_penetration=float(data.get("max_penetration", 0.005)),
             drift_weight=float(data.get("drift_weight", 1.0)),
             position_drift_scale=float(data.get("position_drift_scale", 0.02)),
-            rotation_drift_scale_deg=float(
-                data.get("rotation_drift_scale_deg", 10.0)
-            ),
+            rotation_drift_scale_deg=float(data.get("rotation_drift_scale_deg", 10.0)),
             drift_rotation_weight=float(data.get("drift_rotation_weight", 1.0)),
         )
         scales = [
@@ -254,49 +256,72 @@ class QDEarlyStopConfig:
 class QDConfig:
     seed: int = 42
     iterations: int = 30
-    base_emitters: int = 128
-    hard_emitters: int = 64
-    batch_size: int = 16
-    centroids: int = 256
-    centroid_samples: int = 20_000
-    sigma0: float = 0.15
-    seed_spread: float = 0.2
+    single_object_emitters: int = 128
+    multi_object_emitters: int = 64
+    emitter_batch_size: int = 16
+    grid_cells: int = 256
+    es_sigma0: float = 0.15
+    iso_sigma: float = 0.15
+    line_sigma: float = 0.1
+    x0_spread: float = 0.2
     early_stop: QDEarlyStopConfig = field(default_factory=QDEarlyStopConfig)
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "QDConfig":
+        allowed = {
+            "seed",
+            "iterations",
+            "single_object_emitters",
+            "multi_object_emitters",
+            "emitter_batch_size",
+            "grid_cells",
+            "es_sigma0",
+            "iso_sigma",
+            "line_sigma",
+            "x0_spread",
+            "early_stop",
+        }
+        unknown = set(data) - allowed
+        if unknown:
+            raise ValueError(f"Unknown qd fields: {sorted(unknown)}")
+
         config = cls(
             seed=int(data.get("seed", 42)),
             iterations=int(data.get("iterations", 30)),
-            base_emitters=int(data.get("base_emitters", 128)),
-            hard_emitters=int(data.get("hard_emitters", 64)),
-            batch_size=int(data.get("batch_size", 16)),
-            centroids=int(data.get("centroids", 256)),
-            centroid_samples=int(data.get("centroid_samples", 20_000)),
-            sigma0=float(data.get("sigma0", 0.15)),
-            seed_spread=float(data.get("seed_spread", 0.2)),
+            single_object_emitters=int(data.get("single_object_emitters", 128)),
+            multi_object_emitters=int(data.get("multi_object_emitters", 64)),
+            emitter_batch_size=int(data.get("emitter_batch_size", 16)),
+            grid_cells=int(data.get("grid_cells", 256)),
+            es_sigma0=float(data.get("es_sigma0", 0.15)),
+            iso_sigma=float(data.get("iso_sigma", 0.15)),
+            line_sigma=float(data.get("line_sigma", 0.1)),
+            x0_spread=float(data.get("x0_spread", 0.2)),
             early_stop=QDEarlyStopConfig.from_mapping(data.get("early_stop", {})),
         )
-        integers = (
+        counts = (
             config.iterations,
-            config.base_emitters,
-            config.hard_emitters,
-            config.batch_size,
-            config.centroids,
-            config.centroid_samples,
+            config.emitter_batch_size,
+            config.grid_cells,
         )
-        if min(integers) < 1 or config.sigma0 <= 0.0:
-            raise ValueError("QD counts and sigma0 must be positive")
+        if min(counts) < 1:
+            raise ValueError("QD iteration, batch, and grid counts must be positive")
+        if min(config.single_object_emitters, config.multi_object_emitters) < 4:
+            raise ValueError("QD stages require at least four emitters")
+        sigmas = (config.es_sigma0, config.iso_sigma, config.line_sigma)
+        if any(not np.isfinite(value) or value <= 0.0 for value in sigmas):
+            raise ValueError("QD emitter sigmas must be finite and positive")
+        if not np.isfinite(config.x0_spread) or config.x0_spread < 0.0:
+            raise ValueError("qd.x0_spread must be finite and non-negative")
         return config
 
 
 @dataclass(frozen=True)
 class DiversityConfig:
-    """Pose coordinates retained as QD diversity for every optimized object.
+    """Pose coordinates retained as QD diversity for each descriptor object.
 
     The descriptor source is deliberately not configurable: it is always the
-    pre-simulation sampled pose. Object membership is also invariant and comes
-    from the current stage's ``StagePlan.unit``.
+    pre-simulation sampled pose. The stage sampler selects which optimized
+    objects contribute descriptor entries.
     """
 
     translation_axes: tuple[int, ...] = (0, 1, 2)
@@ -454,6 +479,7 @@ class StagePlan:
     优化对象：unit
     仿真时固定的条件对象：conditioned_on（不参与 pose 坐标变换）
     """
+
     index: int
     unit: tuple[str, ...]
     conditioned_on: tuple[str, ...]
@@ -558,9 +584,7 @@ class MeshCatalog:
         return value
 
     @staticmethod
-    def _parameter_string(
-        parameters: Mapping[str, Any], key: str, path: Path
-    ) -> str:
+    def _parameter_string(parameters: Mapping[str, Any], key: str, path: Path) -> str:
         if key not in parameters:
             raise KeyError(f"{path} does not contain {key}")
         value = np.asarray(parameters[key])
@@ -594,9 +618,7 @@ class MeshCatalog:
             is_solid=True,
             color=OBJECT_COLORS[name],
         )
-        coacd_path, convex_parts = self._build_coacd_meshes(
-            name, source_path, scale
-        )
+        coacd_path, convex_parts = self._build_coacd_meshes(name, source_path, scale)
         nominal_pose = newton_world_pose(translation, rotation_wxyz)
         reconstruction_error = self._world_reconstruction_error(
             name, local_vertices, nominal_pose

@@ -1,7 +1,8 @@
-"""Scene-graph-guided CMA-ME sampling for the initial physics archive."""
+"""Scene-graph-guided Multi-Emitter MAP-Elites sampling."""
 
 from __future__ import annotations
 
+import gc
 import json
 import time
 from dataclasses import dataclass
@@ -10,9 +11,9 @@ from typing import Any, Mapping
 
 import numpy as np
 import warp as wp
-from ribs.archives import CVTArchive
-from ribs.emitters import EvolutionStrategyEmitter
-from ribs.schedulers import Scheduler
+from ribs.archives import GridArchive
+from ribs.emitters import EvolutionStrategyEmitter, IsoLineEmitter
+from ribs.schedulers import BanditScheduler
 
 from .core import (
     OBJECT_NAMES,
@@ -36,7 +37,6 @@ from .core import (
 )
 from .simulation import NewtonBatchEvaluator, ValidationResult
 
-from icecream import ic
 
 @dataclass
 class EvaluationRecord:
@@ -88,7 +88,7 @@ class EvaluationRecord:
 @dataclass(frozen=True)
 class StageResult:
     plan: StagePlan
-    archive: CVTArchive
+    archive: GridArchive
     record_ids: tuple[int, ...]
 
 
@@ -151,9 +151,7 @@ class QD_Sampling:
             self._repository_path(graph_config["optimization_plan_path"]),
         )
         search_config = config.get("search", {})
-        self.optimize_com_offset = bool(
-            search_config.get("optimize_com_offset", False)
-        )
+        self.optimize_com_offset = bool(search_config.get("optimize_com_offset", False))
         self.bounds = self._load_bounds(search_config)
         self.diversity_config = DiversityConfig.from_mapping(
             config.get("diversity", {})
@@ -240,13 +238,9 @@ class QD_Sampling:
             for record_id in sorted(self.records):
                 stream.write(json.dumps(self.records[record_id].to_dict()) + "\n")
 
-        with (output / "composite_ledger.jsonl").open(
-            "w", encoding="utf-8"
-        ) as stream:
+        with (output / "composite_ledger.jsonl").open("w", encoding="utf-8") as stream:
             for composite_id in sorted(self.composites):
-                stream.write(
-                    json.dumps(self.composites[composite_id].to_dict()) + "\n"
-                )
+                stream.write(json.dumps(self.composites[composite_id].to_dict()) + "\n")
 
         validation_payload = {
             "enabled": self.validation_config.enabled,
@@ -266,9 +260,11 @@ class QD_Sampling:
         validated_payload = [
             {
                 **self.composites[composite_id].to_dict(),
-                "validation": self.validation_results[composite_id].to_dict()
-                if composite_id in self.validation_results
-                else None,
+                "validation": (
+                    self.validation_results[composite_id].to_dict()
+                    if composite_id in self.validation_results
+                    else None
+                ),
             }
             for composite_id in self.validated_composite_ids
         ]
@@ -311,70 +307,86 @@ class QD_Sampling:
             self.bounds,
             optimize_com_offset=self.optimize_com_offset,
         )
+        descriptor_entries = self._descriptor_for_stage(plan)
+        descriptor_diversity = self._diversity_for_stage(
+            plan, self.diversity_config
+        )
         descriptor = PoseDescriptor(
-            self._descriptor_for_stage(plan),
+            descriptor_entries,
             self.assets,
             self.bounds,
-            self.diversity_config,
+            descriptor_diversity,
         )
         expected_measure_dim = (
-            len(plan.unit) * self.diversity_config.dimensions_per_object
+            len(descriptor_entries) * descriptor_diversity.dimensions_per_object
         )
         if descriptor.dimension != expected_measure_dim:
             raise RuntimeError(
                 f"{plan.name}: descriptor dimension {descriptor.dimension} does not "
-                f"match {len(plan.unit)} optimized objects x "
-                f"{self.diversity_config.dimensions_per_object} diversity dimensions"
+                f"match {len(descriptor_entries)} descriptor objects x "
+                f"{descriptor_diversity.dimensions_per_object} diversity dimensions"
             )
-        # ic(descriptor)
-        # ic(descriptor.dimension)
-        archive = CVTArchive(
-            # Dimensionality of solutions in the archive.
+        archive = GridArchive(
             solution_dim=codec.solution_dim,
-            centroids=self.qd_config.centroids,
-            # ranges is the diversity description 
+            dims=_balanced_grid_dims(self.qd_config.grid_cells, descriptor.dimension),
             ranges=[(-1.0, 1.0)] * descriptor.dimension,
-            samples=max(self.qd_config.centroids, self.qd_config.centroid_samples),
             seed=self.qd_config.seed + 101 * plan.index,
             extra_fields={"record_id": ((), np.int64)},
         )
         emitter_count = (
-            self.qd_config.base_emitters
+            self.qd_config.single_object_emitters
             if len(plan.unit) == 1
-            else self.qd_config.hard_emitters
+            else self.qd_config.multi_object_emitters
         )
         emitters = []
+        bounds = [(-1.0, 1.0)] * codec.solution_dim
+        strategies = ("obj", "2imp", "2rd", "iso_line")
         for emitter_id in range(emitter_count):
             x0 = np.zeros(codec.solution_dim, dtype=np.float64)
             if emitter_id:
                 x0 = self.rng.uniform(
-                    -self.qd_config.seed_spread,
-                    self.qd_config.seed_spread,
+                    -self.qd_config.x0_spread,
+                    self.qd_config.x0_spread,
                     codec.solution_dim,
                 )
-            # ic(x0)
-            emitters.append(
-                _make_es_emitter(
-                    archive=archive,
-                    x0=x0,
-                    sigma0=self.qd_config.sigma0,
-                    bounds=[(-1.0, 1.0)] * codec.solution_dim,
-                    batch_size=self.qd_config.batch_size,
-                    seed=self.qd_config.seed + plan.index * 1000 + emitter_id,
+            emitter_kwargs = {
+                "archive": archive,
+                "x0": x0,
+                "bounds": bounds,
+                "batch_size": self.qd_config.emitter_batch_size,
+                "seed": self.qd_config.seed + plan.index * 1000 + emitter_id,
+            }
+            strategy = strategies[emitter_id % len(strategies)]
+            if strategy == "iso_line":
+                emitter = IsoLineEmitter(
+                    iso_sigma=self.qd_config.iso_sigma,
+                    line_sigma=self.qd_config.line_sigma,
+                    **emitter_kwargs,
                 )
-            )
-        scheduler = Scheduler(archive, emitters)
+            else:
+                emitter = _make_es_emitter(
+                    sigma0=self.qd_config.es_sigma0,
+                    ranker=strategy,
+                    **emitter_kwargs,
+                )
+            emitters.append(emitter)
+        scheduler = BanditScheduler(
+            archive,
+            emitters,
+            num_active=emitter_count,
+            reselect="all",
+        )
         stage_record_ids = []
         simulated_objects = self._simulated_objects(plan)
         objective_objects = tuple(plan.unit)
         kinematic_objects = self._kinematic_objects(plan)
         print(
             f"[{plan.name}] optimized_objects={len(plan.unit)}, "
-            f"diversity_dims_per_object="
-            f"{self.diversity_config.dimensions_per_object}, "
+            f"diversity_objects="
+            f"{','.join(entry.object_name for entry in descriptor_entries)}, "
             f"solution_dim={codec.solution_dim}, measure_dim={descriptor.dimension}, "
             f"worlds_per_iteration="
-            f"{len(emitters) * self.qd_config.batch_size}",
+            f"{len(emitters) * self.qd_config.emitter_batch_size}",
             flush=True,
         )
         early_stop = self.qd_config.early_stop
@@ -382,8 +394,9 @@ class QD_Sampling:
         iterations_without_improvement = 0
 
         for iteration in range(self.qd_config.iterations):
-            iteration_start = time.perf_counter()
+            emitter_start = time.perf_counter()
             solutions = np.asarray(scheduler.ask())
+            emitter_elapsed = time.perf_counter() - emitter_start
             hypotheses = []
             measures = []
             for solution in solutions:
@@ -392,12 +405,14 @@ class QD_Sampling:
                 measures.append(descriptor.measure(hypothesis))
 
             measures_array = np.asarray(measures, dtype=np.float64)
+            physics_start = time.perf_counter()
             evaluation = self.evaluator.evaluate(
                 hypotheses,
                 simulated_objects=simulated_objects,
                 objective_objects=objective_objects,
                 kinematic_objects=kinematic_objects,
             )
+            physics_elapsed = time.perf_counter() - physics_start
             record_ids = np.empty(len(solutions), dtype=np.int64)
             for index, (solution, hypothesis) in enumerate(zip(solutions, hypotheses)):
                 record_id = self._next_record_id
@@ -445,7 +460,6 @@ class QD_Sampling:
                     sampled_hypothesis=hypothesis,
                     settled_poses=evaluation.settled_poses[index],
                 )
-                # ic(record.angular_terms, record.linear_terms, record.motion_cost)
                 self.records[record_id] = record
                 stage_record_ids.append(record_id)
             scheduler.tell(
@@ -470,16 +484,22 @@ class QD_Sampling:
                 f"archive_best={np.max(elite_qualities):.6f},/"
                 f"archive_mean={np.mean(elite_qualities):.6f},/"
                 f"{np.median(evaluation.qualities):.6f}, elites={len(archive)}, "
-                f"elapsed={time.perf_counter() - iteration_start:.2f}s",
+                f"emitter_elapsed={emitter_elapsed:.4f}s, "
+                f"physics_elapsed={physics_elapsed:.2f}s",
                 flush=True,
             )
-            print(f"[{plan.name}] top_10_elites={ranked_elite_qualities[:10].tolist()}", flush=True)
+            print(
+                f"[{plan.name}] top_10_elites={ranked_elite_qualities[:10].tolist()}",
+                flush=True,
+            )
             print(
                 f"[{plan.name}] top_{early_stop.top_k}_quality_sum={top_quality_sum:.6f}, "
                 f"best={best_top_quality_sum:.6f}, "
                 f"patience={iterations_without_improvement}/{early_stop.patience}",
                 flush=True,
             )
+            gc.collect()
+            wp.synchronize_device(self.device)
             if (
                 early_stop.enabled
                 and iteration + 1 >= early_stop.min_iterations
@@ -532,16 +552,16 @@ class QD_Sampling:
                 )
                 for name in first_stage.plan.unit:
                     hypothesis.poses[name] = first_hypothesis.poses[name].copy()
-                    hypothesis.com_offsets[name] = (
-                        first_hypothesis.com_offsets[name].copy()
-                    )
+                    hypothesis.com_offsets[name] = first_hypothesis.com_offsets[
+                        name
+                    ].copy()
                 for name in second_stage.plan.unit:
                     hypothesis.poses[name] = (
                         parent_transport @ second_hypothesis.poses[name]
                     )
-                    hypothesis.com_offsets[name] = (
-                        second_hypothesis.com_offsets[name].copy()
-                    )
+                    hypothesis.com_offsets[name] = second_hypothesis.com_offsets[
+                        name
+                    ].copy()
                 self.composites[composite_id] = CompositeRecord(
                     composite_id=composite_id,
                     stage_1_record_id=first_record.record_id,
@@ -574,7 +594,7 @@ class QD_Sampling:
                 flush=True,
             )
 
-    def _elite_records(self, archive: CVTArchive) -> list[EvaluationRecord]:
+    def _elite_records(self, archive: GridArchive) -> list[EvaluationRecord]:
         if archive.empty:
             return []
         data = archive.data(fields=["record_id", "objective"], return_type="dict")
@@ -597,7 +617,20 @@ class QD_Sampling:
 
     @staticmethod
     def _descriptor_for_stage(plan: StagePlan) -> tuple[DescriptorEntry, ...]:
+        # Once objects in a joint unit touch, their poses are coupled. Using one
+        # deterministic representative avoids spending archive dimensions on
+        # effectively redundant object poses.
+        if len(plan.unit) > 1:
+            return (DescriptorEntry(plan.unit[0]),)
         return tuple(DescriptorEntry(name) for name in plan.unit)
+
+    @staticmethod
+    def _diversity_for_stage(
+        plan: StagePlan, configured: DiversityConfig
+    ) -> DiversityConfig:
+        # Joint-node diversity is deliberately fixed to xyz translation. The
+        # user-configured axes continue to apply to single-object stages.
+        return DiversityConfig() if len(plan.unit) > 1 else configured
 
     def _load_bounds(self, search_config: Mapping[str, Any]) -> dict[str, SearchBounds]:
         default = search_config.get("default", {})
@@ -624,8 +657,28 @@ def _hypothesis_to_dict(hypothesis: WorldHypothesis) -> dict[str, Any]:
     }
 
 
+def _balanced_grid_dims(cell_count: int, measure_dim: int) -> tuple[int, ...]:
+    """Distribute a target number of cells evenly across measure dimensions."""
+    factors = []
+    remaining = cell_count
+    divisor = 2
+    while divisor * divisor <= remaining:
+        while remaining % divisor == 0:
+            factors.append(divisor)
+            remaining //= divisor
+        divisor += 1
+    if remaining > 1:
+        factors.append(remaining)
+
+    dims = [1] * measure_dim
+    for factor in reversed(factors):
+        index = min(range(measure_dim), key=dims.__getitem__)
+        dims[index] *= factor
+    return tuple(dims)
+
+
 def _make_es_emitter(**kwargs) -> EvolutionStrategyEmitter:
-    """Construct pyribs 0.12 on the project's NumPy 1.26 environment."""
+    """Construct pyribs 0.12 with the project's NumPy 1.26 environment."""
     original_asarray = np.asarray
 
     def compatible_asarray(value, dtype=None, order=None, *, copy=None, like=None):

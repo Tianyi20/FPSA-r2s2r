@@ -162,12 +162,11 @@ $$
 
 where $\mathcal C_l$ is exactly `StagePlan.unit`; conditioned kinematic objects
 do not contribute drift. The default scales are $s_p=0.02$ m and $s_R=10$
-degrees. The maximum penetration is reduced on the GPU over every native
-MuJoCo-Warp contact at the initial state and every simulated substep, covering
-$t=0$ through $T-\Delta t$. This avoids a second full collision pass after the
-CUDA Graph. The contacts include optimized objects, conditioned kinematic
-objects, and the ground plane. Since pyribs maximizes quality, the reported
-objective is
+degrees. Initial penetration is reduced on the GPU from the contacts generated
+by the first normal MuJoCo-Warp solver step. This adds no separate collision
+pass or temporary physics batch. Contacts involving a dynamic object are
+included, while fixed--fixed contacts are ignored. Since pyribs maximizes
+quality, the reported objective is
 
 $$
 Q(x)=
@@ -182,9 +181,8 @@ Penetration is a hard constraint and is not added as a continuous loss.
 
 ### Diversity descriptor
 
-Diversity is invariantly computed from the pre-simulation sampled pose of
-every object in the current optimization unit. Conditioned kinematic objects,
-COM, and settled poses are not measures. For each optimized object,
+Diversity is computed from pre-simulation sampled poses. Conditioned kinematic
+objects, COM, and settled poses are not measures. For each descriptor object,
 
 $$
 \Delta T_{descriptor}=
@@ -201,17 +199,24 @@ diversity:
   rotation: []
 ```
 
-Thus the descriptor dimensionality is enforced as
+For a single-object stage, the configured axes are used as-is. For a joint-node
+stage, object poses are coupled after contact, so only the first object in the
+optimization unit is used as a deterministic representative. Joint-node
+diversity is always that object's normalized xyz translation, giving a 3D
+descriptor regardless of the configured axes.
+
+Thus the descriptor dimensionality is
 
 $$
-D_{measure}=N_{optimized}\,D_{per-object}.
+D_{measure}=\begin{cases}
+D_{configured}, & N_{optimized}=1,\\
+3, & N_{optimized}>1.
+\end{cases}
 $$
 
-Stage 1 therefore has a 3D descriptor for `mug_tree`, while Stage 2 has a 6D
-descriptor containing the three translation coordinates of each
-cup's own local perturbation. Rotation remains in the optimization solution and physics objective; it
-only does not select the QD cell. A `CVTArchive`,
-`EvolutionStrategyEmitter`, and `Scheduler` implement CMA-ME.
+With the default configuration, both Stage 1 and Stage 2 have a 3D descriptor.
+Rotation remains in the optimization solution and physics objective; it only
+does not select the QD cell.
 
 Each stage independently monitors the sum of its top-$K$ archive objectives
 after `scheduler.tell()`. Early stopping is allowed only after `min_iterations`

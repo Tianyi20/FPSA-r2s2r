@@ -195,15 +195,38 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         )
         self.assertEqual(descriptor.dimension, 2 * 3)
 
-    def test_stage_descriptor_contains_every_optimized_object(self) -> None:
+    def test_joint_stage_descriptor_uses_first_optimized_object(self) -> None:
         plan = StagePlan(
             index=1,
             unit=("first", "second"),
             conditioned_on=("parent",),
         )
         entries = QD_Sampling._descriptor_for_stage(plan)
+        self.assertEqual([entry.object_name for entry in entries], ["first"])
+
+    def test_joint_stage_diversity_is_xyz_translation_only(self) -> None:
+        plan = StagePlan(
+            index=1,
+            unit=("first", "second"),
+            conditioned_on=("parent",),
+        )
+        configured = DiversityConfig.from_mapping(
+            {"translation": ["x"], "rotation": ["y", "z"]}
+        )
+        diversity = QD_Sampling._diversity_for_stage(plan, configured)
+        self.assertEqual(diversity.translation_axes, (0, 1, 2))
+        self.assertEqual(diversity.rotation_axes, ())
+        self.assertEqual(diversity.dimensions_per_object, 3)
+
+    def test_single_object_stage_keeps_configured_diversity(self) -> None:
+        configured = DiversityConfig.from_mapping(
+            {"translation": ["x"], "rotation": ["z"]}
+        )
+        diversity = QD_Sampling._diversity_for_stage(self.plan, configured)
+        self.assertIs(diversity, configured)
+        entries = QD_Sampling._descriptor_for_stage(self.plan)
         self.assertEqual(
-            [entry.object_name for entry in entries], ["first", "second"]
+            [entry.object_name for entry in entries], ["object"]
         )
 
     def test_diversity_source_is_not_configurable(self) -> None:
@@ -219,8 +242,8 @@ class ObjectLocalSamplingTests(unittest.TestCase):
     def test_qd_early_stop_config(self) -> None:
         config = QDConfig.from_mapping(
             {
-                "base_emitters": 128,
-                "hard_emitters": 64,
+                "single_object_emitters": 128,
+                "multi_object_emitters": 64,
                 "early_stop": {
                     "enabled": True,
                     "top_k": 16,
@@ -231,14 +254,18 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                 }
             }
         )
-        self.assertEqual(config.base_emitters, 128)
-        self.assertEqual(config.hard_emitters, 64)
+        self.assertEqual(config.single_object_emitters, 128)
+        self.assertEqual(config.multi_object_emitters, 64)
         self.assertTrue(config.early_stop.enabled)
         self.assertEqual(config.early_stop.top_k, 16)
         self.assertEqual(config.early_stop.min_iterations, 30)
         self.assertEqual(config.early_stop.patience, 5)
         self.assertEqual(config.early_stop.min_delta, 0.05)
         self.assertEqual(config.early_stop.min_best_quality, 0.8)
+
+    def test_qd_config_rejects_legacy_fields(self) -> None:
+        with self.assertRaisesRegex(ValueError, "centroids"):
+            QDConfig.from_mapping({"centroids": 256})
 
     def test_com_offset_is_an_optional_solution_dimension(self) -> None:
         solution = np.asarray(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 import warnings
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
@@ -52,18 +53,34 @@ def accumulate_normalized_motion(
 
 
 @wp.kernel(enable_backward=False)
-def accumulate_max_penetration(
+def accumulate_initial_penetration(
     contact_count: wp.array(dtype=wp.int32),
     contact_distances: wp.array(dtype=wp.float32),
     contact_world_ids: wp.array(dtype=wp.int32),
+    contact_geoms: wp.array(dtype=wp.vec2i),
+    dynamic_geoms: wp.array2d(dtype=wp.int32),
     max_penetrations: wp.array(dtype=wp.float32),
-    world_count: int,
 ):
     contact_id = wp.tid()
     if contact_id < contact_count[0]:
         world_id = contact_world_ids[contact_id]
-        if world_id >= 0 and world_id < world_count:
-            penetration = wp.max(0.0, -contact_distances[contact_id])
+        geoms = contact_geoms[contact_id]
+        if (
+            world_id >= 0
+            and world_id < dynamic_geoms.shape[0]
+            and geoms[0] >= 0
+            and geoms[0] < dynamic_geoms.shape[1]
+            and geoms[1] >= 0
+            and geoms[1] < dynamic_geoms.shape[1]
+            and (
+                dynamic_geoms[world_id, geoms[0]] != 0
+                or dynamic_geoms[world_id, geoms[1]] != 0
+            )
+        ):
+            distance = contact_distances[contact_id]
+            penetration = wp.max(0.0, -distance)
+            if not wp.isfinite(distance):
+                penetration = 3.402823e38
             wp.atomic_max(max_penetrations, world_id, penetration)
 
 
@@ -99,8 +116,7 @@ def compute_pose_drift(
     position_term = position_drift / position_scale
     rotation_term = rotation_drift / rotation_scale
     drift_term = (
-        position_term * position_term
-        + rotation_weight * rotation_term * rotation_term
+        position_term * position_term + rotation_weight * rotation_term * rotation_term
     )
 
     position_drifts[world_id, object_id] = position_drift
@@ -208,6 +224,8 @@ class NewtonBatchEvaluator:
         batch = self._build_batch(
             hypotheses, names, kinematic_objects=kinematic_objects
         )
+        dynamic_objects = tuple(name for name in names if name not in kinematic_objects)
+
         objective_indices = np.asarray([names.index(name) for name in objective_names])
         objective_body_ids = batch.body_ids[:, objective_indices]
         world_count, object_count = objective_body_ids.shape
@@ -237,10 +255,14 @@ class NewtonBatchEvaluator:
         max_penetrations_wp = wp.zeros(
             world_count, dtype=wp.float32, device=self.device
         )
-
         contact_data = batch.solver.mjw_data
         if contact_data is None:
             raise RuntimeError("MuJoCo Warp contact data is unavailable")
+        dynamic_geoms = wp.array(
+            self._dynamic_geom_mask(batch, dynamic_objects),
+            dtype=wp.int32,
+            device=self.device,
+        )
 
         def accumulate_motion() -> None:
             wp.launch(
@@ -262,49 +284,44 @@ class NewtonBatchEvaluator:
 
         def accumulate_penetration() -> None:
             wp.launch(
-                accumulate_max_penetration,
+                accumulate_initial_penetration,
                 dim=contact_data.naconmax,
                 inputs=[
                     contact_data.nacon,
                     contact_data.contact.dist,
                     contact_data.contact.worldid,
+                    contact_data.contact.geom,
+                    dynamic_geoms,
                     max_penetrations_wp,
-                    world_count,
                 ],
                 device=self.device,
             )
 
-        def accumulate_initial_metrics() -> None:
-            accumulate_motion()
-            accumulate_penetration()
-
-        # The solver constructor has already generated contacts for the sampled
-        # state. Record them before graph capture so t=0 is always included.
-        accumulate_penetration()
         steps = max(1, math.ceil(self.solver_config.duration / self.solver_config.dt))
         if steps % self.solver_config.sim_substeps != 0:
             raise ValueError(
                 "Simulation steps must be divisible by sim_substeps when tail steps are disabled"
             )
         frames = steps // self.solver_config.sim_substeps
-        penetration_frames = min(10, frames)
-        initial_graph = self.capture_sim(batch, accumulate_initial_metrics)
+        rollout_start = time.perf_counter()
+        initial_graph = self.capture_sim(
+            batch,
+            accumulate_motion,
+            after_first_step=accumulate_penetration,
+        )
         motion_graph = (
-            self.capture_sim(batch, accumulate_motion)
-            if frames > penetration_frames
-            else initial_graph
+            self.capture_sim(batch, accumulate_motion) if frames > 1 else initial_graph
         )
         completed_steps = 0
         frame_duration = self.solver_config.sim_substeps * self.solver_config.dt
         for frame in range(frames):
-            if frame < penetration_frames:
-                graph = initial_graph
-                after_step = accumulate_initial_metrics
-            else:
-                graph = motion_graph
-                after_step = accumulate_motion
+            graph = initial_graph if frame == 0 else motion_graph
             if graph is None:
-                self.simulate(batch, after_step)
+                self.simulate(
+                    batch,
+                    accumulate_motion,
+                    after_first_step=(accumulate_penetration if frame == 0 else None),
+                )
             else:
                 wp.capture_launch(graph)
             completed_steps += self.solver_config.sim_substeps
@@ -312,6 +329,14 @@ class NewtonBatchEvaluator:
             self._render(batch, completed_steps - 1)
 
         duration = steps * self.solver_config.dt
+        wp.synchronize_device(self.device)
+        rollout_elapsed = time.perf_counter() - rollout_start
+        print(
+            f"\n[physics_rollout] worlds={world_count}, "
+            f"sim_time={duration:.2f}s, wall_time={rollout_elapsed:.2f}s, "
+            f"RT factor: {world_count * duration / rollout_elapsed:.2f}",
+            flush=True,
+        )
         linear_terms = linear_integrals.numpy().astype(np.float64) / duration
         angular_terms = angular_integrals.numpy().astype(np.float64) / duration
         motion_costs = np.sum(
@@ -358,26 +383,22 @@ class NewtonBatchEvaluator:
             device=self.device,
         )
         drift_costs = drift_costs_wp.numpy().astype(np.float64)
-        max_penetrations = max_penetrations_wp.numpy().astype(np.float64)
+        initial_penetrations = max_penetrations_wp.numpy().astype(np.float64)
         total_costs = motion_costs + self.objective_config.drift_weight * drift_costs
         qualities = 1.0 / (1.0 + total_costs)
-        penetration_feasible = (
-            np.isfinite(max_penetrations)
-            & (max_penetrations <= self.objective_config.max_penetration)
+        penetration_feasible = np.isfinite(initial_penetrations) & (
+            initial_penetrations <= self.objective_config.max_penetration
         )
         qualities = np.where(
             penetration_feasible & np.isfinite(qualities), qualities, 0.0
         )
         motion_costs = np.where(np.isfinite(motion_costs), motion_costs, np.inf)
         drift_costs = np.where(np.isfinite(drift_costs), drift_costs, np.inf)
-        max_penetrations = np.where(
-            np.isfinite(max_penetrations), max_penetrations, np.inf
-        )
-        return BatchEvaluation(
+        evaluation = BatchEvaluation(
             qualities=qualities,
             motion_costs=motion_costs,
             drift_costs=drift_costs,
-            max_penetrations=max_penetrations,
+            max_penetrations=initial_penetrations,
             linear_terms=linear_terms,
             angular_terms=angular_terms,
             position_drifts=position_drifts_wp.numpy().astype(np.float64),
@@ -387,6 +408,30 @@ class NewtonBatchEvaluator:
             drift_terms=drift_terms_wp.numpy().astype(np.float64),
             settled_poses=self._extract_poses(batch, names),
         )
+        motion_graph = None
+        batch = None
+        return evaluation
+
+    @staticmethod
+    def _dynamic_geom_mask(
+        batch: _SimulationBatch,
+        dynamic_objects: Sequence[str],
+    ) -> np.ndarray:
+        solver = batch.solver
+        shape_mapping = solver.mjc_geom_to_newton_shape
+        if shape_mapping is None:
+            raise RuntimeError("MuJoCo Warp geometry mapping is unavailable")
+        geom_to_shape = shape_mapping.numpy()
+        dynamic_shape_ids = np.fromiter(
+            (
+                shape_id
+                for world_shapes in batch.shape_ids
+                for name in dynamic_objects
+                for shape_id in world_shapes[name]
+            ),
+            dtype=np.int64,
+        )
+        return np.isin(geom_to_shape, dynamic_shape_ids).astype(np.int32)
 
     def validate(
         self,
@@ -631,10 +676,10 @@ class NewtonBatchEvaluator:
                 )
                 builder.add_shape_mesh(
                     body_id,
-                        mesh=asset.mesh,
-                        cfg=self._shape_config(
-                            has_shape_collision=False,
-                            is_visible=not asset.render_collision_proxies,
+                    mesh=asset.mesh,
+                    cfg=self._shape_config(
+                        has_shape_collision=False,
+                        is_visible=not asset.render_collision_proxies,
                     ),
                     label=f"world_{world_id}/{name}/visual",
                 )
@@ -645,6 +690,9 @@ class NewtonBatchEvaluator:
                         cfg=self._shape_config(
                             is_visible=asset.render_collision_proxies,
                         ),
+                        custom_attributes={
+                            "mujoco:condim": 6,
+                        },
                         label=f"world_{world_id}/{name}/coacd_{part_id:03d}",
                     )
                     for part_id, part in enumerate(asset.convex_parts)
@@ -714,6 +762,8 @@ class NewtonBatchEvaluator:
     ) -> newton.ModelBuilder.ShapeConfig:
         return newton.ModelBuilder.ShapeConfig(
             density=0.0,
+            ke = self.shape_config.ke,
+            kd = self.shape_config.kd,
             mu=self.shape_config.friction,
             restitution=self.shape_config.restitution,
             margin=self.shape_config.margin,
@@ -741,16 +791,20 @@ class NewtonBatchEvaluator:
         self,
         batch: _SimulationBatch,
         after_step: Callable[[], None] | None = None,
+        after_first_step: Callable[[], None] | None = None,
     ) -> None:
-        for _ in range(self.solver_config.sim_substeps):
+        for step in range(self.solver_config.sim_substeps):
             self._device_step(batch)
             if after_step is not None:
                 after_step()
+            if step == 0 and after_first_step is not None:
+                after_first_step()
 
     def capture_sim(
         self,
         batch: _SimulationBatch,
         after_step: Callable[[], None] | None = None,
+        after_first_step: Callable[[], None] | None = None,
     ) -> wp.Graph | None:
         if not self._cuda_graph_enabled:
             return None
@@ -759,7 +813,7 @@ class NewtonBatchEvaluator:
         state_out = batch.state_out
         try:
             with wp.ScopedCapture(device=self.device) as capture:
-                self.simulate(batch, after_step)
+                self.simulate(batch, after_step, after_first_step)
         except Exception as exc:
             batch.state_in = state_in
             batch.state_out = state_out
@@ -773,9 +827,7 @@ class NewtonBatchEvaluator:
         if batch.state_in is not state_in or batch.state_out is not state_out:
             batch.state_in = state_in
             batch.state_out = state_out
-            raise RuntimeError(
-                "CUDA Graph requires an even simulation.sim_substeps"
-            )
+            raise RuntimeError("CUDA Graph requires an even simulation.sim_substeps")
         return capture.graph
 
     def _render(self, batch: _SimulationBatch, step: int) -> None:
