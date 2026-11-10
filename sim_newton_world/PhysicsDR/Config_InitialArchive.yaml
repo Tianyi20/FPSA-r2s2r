@@ -86,15 +86,6 @@ qd:
 validation:
   enabled: true
   duration: 1.0
-  tail_duration: 0.25
-  sample_stride: 10
   batch_size: 512
   top_k_per_stage: 64
-  max_penetration: 0.002
-  max_linear_speed: 0.01
-  max_angular_speed: 0.1
-  max_position_drift: 0.005
-  max_rotation_drift_deg: 2.0
-  min_contact_persistence: 0.8
-  contact_distance: 0.002
-  required_relation_types: [stack, hanging]
+  quality_threshold: 0.8

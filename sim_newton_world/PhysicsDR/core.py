@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import newton
 import numpy as np
@@ -374,39 +374,28 @@ def _descriptor_axes(value: Any, *, name: str) -> tuple[int, ...]:
 class ValidationConfig:
     enabled: bool = True
     duration: float = 1.0
-    tail_duration: float = 0.25
-    sample_stride: int = 10
     batch_size: int = 16
     top_k_per_stage: int = 64
-    max_penetration: float = 0.005
-    max_linear_speed: float = 0.01
-    max_angular_speed: float = 0.1
-    max_position_drift: float = 0.005
-    max_rotation_drift_deg: float = 2.0
-    min_contact_persistence: float = 0.8
-    contact_distance: float = 0.002
-    required_relation_types: tuple[str, ...] = ("stack", "hanging")
+    quality_threshold: float = 0.8
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "ValidationConfig":
-        return cls(
+        config = cls(
             enabled=bool(data.get("enabled", True)),
             duration=float(data.get("duration", 1.0)),
-            tail_duration=float(data.get("tail_duration", 0.25)),
-            sample_stride=max(1, int(data.get("sample_stride", 10))),
             batch_size=max(1, int(data.get("batch_size", 16))),
             top_k_per_stage=max(1, int(data.get("top_k_per_stage", 64))),
-            max_penetration=float(data.get("max_penetration", 0.005)),
-            max_linear_speed=float(data.get("max_linear_speed", 0.01)),
-            max_angular_speed=float(data.get("max_angular_speed", 0.1)),
-            max_position_drift=float(data.get("max_position_drift", 0.005)),
-            max_rotation_drift_deg=float(data.get("max_rotation_drift_deg", 2.0)),
-            min_contact_persistence=float(data.get("min_contact_persistence", 0.8)),
-            contact_distance=float(data.get("contact_distance", 0.002)),
-            required_relation_types=tuple(
-                data.get("required_relation_types", ("stack", "hanging"))
-            ),
+            quality_threshold=float(data.get("quality_threshold", 0.8)),
         )
+        if not np.isfinite(config.duration) or config.duration <= 0.0:
+            raise ValueError("validation.duration must be finite and positive")
+        if not np.isfinite(config.quality_threshold) or not (
+            0.0 < config.quality_threshold <= 1.0
+        ):
+            raise ValueError(
+                "validation.quality_threshold must be greater than 0 and at most 1"
+            )
+        return config
 
 
 @dataclass(frozen=True)
@@ -445,6 +434,9 @@ class ObjectAsset:
     name: str
     mesh: newton.Mesh
     convex_parts: tuple[newton.Mesh, ...]
+    mass: float
+    com: np.ndarray
+    inertia: np.ndarray
     render_collision_proxies: bool
     nominal_pose: np.ndarray
     extents: np.ndarray
@@ -614,11 +606,13 @@ class MeshCatalog:
             vertices=local_vertices,
             indices=np.asarray(mesh.faces, dtype=np.int32).reshape(-1),
             normals=normals,
-            compute_inertia=True,
+            compute_inertia=False,
             is_solid=True,
             color=OBJECT_COLORS[name],
         )
-        coacd_path, convex_parts = self._build_coacd_meshes(name, source_path, scale)
+        coacd_path, convex_parts, mass, com, inertia = self._build_coacd_meshes(
+            name, source_path, scale
+        )
         nominal_pose = newton_world_pose(translation, rotation_wxyz)
         reconstruction_error = self._world_reconstruction_error(
             name, local_vertices, nominal_pose
@@ -627,6 +621,9 @@ class MeshCatalog:
             name=name,
             mesh=newton_mesh,
             convex_parts=convex_parts,
+            mass=mass,
+            com=com,
+            inertia=inertia,
             render_collision_proxies=self.config.render_collision_proxies,
             nominal_pose=nominal_pose,
             extents=extents.astype(np.float64),
@@ -643,7 +640,7 @@ class MeshCatalog:
 
     def _build_coacd_meshes(
         self, name: str, input_path: Path, scale: np.ndarray
-    ) -> tuple[str, tuple[newton.Mesh, ...]]:
+    ) -> tuple[str, tuple[newton.Mesh, ...], float, np.ndarray, np.ndarray]:
         from sim_newton_world.src.mesh_utils import coacd_convex_decomposition
 
         output_hint = input_path.with_name(f"{input_path.stem}_coacd.obj")
@@ -664,23 +661,43 @@ class MeshCatalog:
             json.dumps(signature, indent=2, sort_keys=True), encoding="utf-8"
         )
         parts = self._load_coacd_parts(output_path)
+        local_parts = tuple(
+            trimesh.Trimesh(
+                vertices=sam3d_local_vertices(part.vertices, scale),
+                faces=part.faces,
+                process=False,
+            )
+            for part in parts
+        )
+        inertial_mesh = trimesh.util.concatenate(local_parts)
+        if not inertial_mesh.is_watertight or not inertial_mesh.is_volume:
+            raise ValueError(
+                f"CoACD inertial mesh is not a watertight volume: {output_path}"
+            )
+        properties = inertial_mesh.mass_properties
         convex_parts = tuple(
             newton.Mesh(
-                vertices=sam3d_local_vertices(part.vertices, scale).astype(np.float32),
+                vertices=np.asarray(part.vertices, dtype=np.float32),
                 indices=np.asarray(part.faces, dtype=np.int32).reshape(-1),
                 compute_inertia=False,
                 is_solid=True,
                 maxhullvert=self.config.coacd_max_hull_vertices,
                 color=OBJECT_COLORS[name],
             )
-            for part in parts
+            for part in local_parts
         )
         print(
             f"[coacd] object={name}, parts={len(convex_parts)}, "
             f"proxy={output_path}",
             flush=True,
         )
-        return str(output_path), convex_parts
+        return (
+            str(output_path),
+            convex_parts,
+            float(properties["mass"]),
+            np.asarray(properties["center_mass"], dtype=np.float64),
+            np.asarray(properties["inertia"], dtype=np.float64),
+        )
 
     def _world_reconstruction_error(
         self, name: str, local_vertices: np.ndarray, nominal_pose: np.ndarray
@@ -762,17 +779,6 @@ class SceneGraphPlan:
         unit = tuple(step["unit"])
         conditioned = tuple(step.get("conditioned_on", ()))
         return StagePlan(index, unit, conditioned)
-
-    def required_edges(
-        self, relation_types: Iterable[str]
-    ) -> tuple[tuple[str, str], ...]:
-        accepted = set(relation_types)
-        return tuple(
-            (relation["source"], relation["target"])
-            for relation in self.relations
-            if relation["relation"] in accepted
-        )
-
 
 class HypothesisCodec:
     """Apply an object-local perturbation: T_WO' = T_WO^0 @ Delta_T_O."""

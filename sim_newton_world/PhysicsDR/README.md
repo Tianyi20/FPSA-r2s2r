@@ -162,11 +162,11 @@ $$
 
 where $\mathcal C_l$ is exactly `StagePlan.unit`; conditioned kinematic objects
 do not contribute drift. The default scales are $s_p=0.02$ m and $s_R=10$
-degrees. Initial penetration is reduced on the GPU from the contacts generated
-by the first normal MuJoCo-Warp solver step. This adds no separate collision
-pass or temporary physics batch. Contacts involving a dynamic object are
-included, while fixed--fixed contacts are ignored. Since pyribs maximizes
-quality, the reported objective is
+degrees. Maximum penetration is reduced on the GPU from contacts at every
+MuJoCo-Warp solver step, so the hard constraint covers the complete rollout
+without a separate collision pass or temporary physics batch. Contacts
+involving a dynamic object are included, while fixed--fixed contacts are
+ignored. Since pyribs maximizes quality, the reported objective is
 
 $$
 Q(x)=
@@ -244,17 +244,22 @@ T_{tree\rightarrow cup}^{(2)}.
 $$
 
 The resulting Cartesian product contains at most 4096 hypotheses. Validation
-replays all three objects as dynamic bodies and checks penetration, tail
-velocity, pose drift, finite state, and required scene-graph contact
-persistence. It never feeds results back into CMA-ME. Every passing composite
-is retained for later geometry reshaping.
+replays all three objects as dynamic bodies for the configured validation
+duration by calling the same `evaluate()` path used by QD. The same motion,
+drift, full-rollout penetration gate, and quality definition therefore apply;
+there is no second set of stability metrics or relation-contact filters. A
+composite is retained when its full-world quality is at least
+`validation.quality_threshold`. Validation never feeds results back into
+CMA-ME.
 
 ### Outputs
 
 Each run writes both raw QD archives, the candidate ledger, a composite ledger,
 the independent validation report, and all validated composite hypotheses.
 Candidate records include motion cost, drift cost, per-object position and
-rotation drift, per-object drift terms, and maximum penetration.
+rotation drift, per-object drift terms, and maximum full-rollout penetration.
+Validation records contain the reused full-world quality and its component
+costs rather than a separate metric suite.
 The mesh manifest records scale, Newton-world translation and rotation,
 nominal world transform, frame conventions, and the world-OBJ reconstruction
 error when that oracle is available.
@@ -299,10 +304,10 @@ conda run --no-capture-output -n newton \
 Useful debug views include:
 
 ```bash
-# Only hypotheses rejected for contact persistence.
+# Only hypotheses rejected by the shared quality threshold.
 conda run --no-capture-output -n newton \
   python sim_newton_world/view_initial_archive.py \
-  --status failed --failure-reason contact_persistence
+  --status failed --failure-reason quality_below_threshold
 
 # Inspect exact composite IDs and render CoACD proxies.
 conda run --no-capture-output -n newton \

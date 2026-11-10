@@ -162,7 +162,7 @@ class QD_Sampling:
         base_assets = MeshCatalog(self.mesh_config).load()
         print(
             "[mesh_preprocessing] source=params.npz (newton_world), "
-            "collision=mujoco/coacd, "
+            "collision=mujoco/coacd, inertia=watertight/coacd, "
             f"objects={len(base_assets)}, elapsed="
             f"{time.perf_counter() - mesh_start:.3f}s",
             flush=True,
@@ -244,6 +244,7 @@ class QD_Sampling:
 
         validation_payload = {
             "enabled": self.validation_config.enabled,
+            "quality_threshold": self.validation_config.quality_threshold,
             "stage_elite_counts": [
                 len(self._elite_records(stage.archive)) for stage in self.stage_results
             ],
@@ -288,6 +289,9 @@ class QD_Sampling:
                     "local_frame_convention": asset.local_frame_convention,
                     "world_reconstruction_error": asset.world_reconstruction_error,
                     "extents": asset.extents.tolist(),
+                    "mass": asset.mass * self.shape_config.density,
+                    "com": asset.com.tolist(),
+                    "inertia": (asset.inertia * self.shape_config.density).tolist(),
                 }
                 for name, asset in self.assets.items()
             },
@@ -411,6 +415,7 @@ class QD_Sampling:
                 simulated_objects=simulated_objects,
                 objective_objects=objective_objects,
                 kinematic_objects=kinematic_objects,
+                penetration_steps=10,
             )
             physics_elapsed = time.perf_counter() - physics_start
             record_ids = np.empty(len(solutions), dtype=np.int64)
@@ -571,20 +576,22 @@ class QD_Sampling:
                 composite_id += 1
 
     def _validate_composites(self) -> None:
-        required_edges = self.scene_graph.required_edges(
-            self.validation_config.required_relation_types
-        )
         records = list(self.composites.values())
         batch_size = self.validation_config.batch_size
         for start in range(0, len(records), batch_size):
             batch_records = records[start : start + batch_size]
-            results, _ = self.evaluator.validate(
+            evaluation = self.evaluator.evaluate(
                 [record.hypothesis for record in batch_records],
                 simulated_objects=OBJECT_NAMES,
-                required_edges=required_edges,
-                config=self.validation_config,
+                duration=self.validation_config.duration,
+                penetration_steps=None,
             )
-            for record, result in zip(batch_records, results):
+            for index, record in enumerate(batch_records):
+                result = ValidationResult.from_evaluation(
+                    evaluation,
+                    index,
+                    self.validation_config.quality_threshold,
+                )
                 self.validation_results[record.composite_id] = result
                 if result.passed:
                     self.validated_composite_ids.append(record.composite_id)

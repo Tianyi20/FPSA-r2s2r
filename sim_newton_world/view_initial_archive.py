@@ -26,23 +26,13 @@ DEFAULT_ARCHIVE = REPOSITORY / "outputs/initial_archive/ExtractCupOnRack"
 if str(REPOSITORY) not in sys.path:
     sys.path.insert(0, str(REPOSITORY))
 
-FAILURE_REASONS = (
-    "non_finite_state",
-    "penetration",
-    "tail_linear_speed",
-    "tail_angular_speed",
-    "position_drift",
-    "rotation_drift",
-    "contact_persistence",
-)
+FAILURE_REASONS = ("quality_below_threshold",)
 SORT_FIELDS = (
     "composite_id",
+    "quality",
+    "motion_cost",
+    "drift_cost",
     "max_penetration",
-    "max_linear_speed",
-    "max_angular_speed",
-    "max_position_drift",
-    "max_rotation_drift_deg",
-    "min_contact_persistence",
 )
 
 
@@ -71,9 +61,6 @@ class ArchiveRecord:
             return float(self.composite_id)
         if self.validation is None:
             return math.nan
-        if name == "min_contact_persistence":
-            values = self.validation.get("contact_persistence", {}).values()
-            return min(map(float, values), default=math.nan)
         value = self.validation.get(name)
         return math.nan if value is None else float(value)
 
@@ -212,25 +199,22 @@ def summarize(records: Sequence[ArchiveRecord]) -> str:
 
 def format_table(records: Sequence[ArchiveRecord]) -> str:
     header = (
-        "slot  composite  status       pen(mm)  v(cm/s)  omega  "
-        "drift(mm)  drift(deg)  min_contact  failures"
+        "slot  composite  status       quality  motion_cost  drift_cost  "
+        "pen(mm)  failures"
     )
     lines = [header, "-" * len(header)]
     for slot, record in enumerate(records):
         values = {
+            "quality": _display_metric(record, "quality"),
+            "motion": _display_metric(record, "motion_cost"),
+            "drift": _display_metric(record, "drift_cost"),
             "pen": _display_metric(record, "max_penetration", 1000.0),
-            "linear": _display_metric(record, "max_linear_speed", 100.0),
-            "angular": _display_metric(record, "max_angular_speed"),
-            "drift": _display_metric(record, "max_position_drift", 1000.0),
-            "rotation": _display_metric(record, "max_rotation_drift_deg"),
-            "contact": _display_metric(record, "min_contact_persistence"),
         }
         failures = ",".join(record.failure_reasons) or "-"
         lines.append(
             f"{slot:>4}  {record.composite_id:>9}  {record.status:<11}  "
-            f"{values['pen']:>7}  {values['linear']:>7}  "
-            f"{values['angular']:>5}  {values['drift']:>9}  "
-            f"{values['rotation']:>10}  {values['contact']:>11}  {failures}"
+            f"{values['quality']:>7}  {values['motion']:>11}  "
+            f"{values['drift']:>10}  {values['pen']:>7}  {failures}"
         )
     return "\n".join(lines)
 

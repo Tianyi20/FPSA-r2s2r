@@ -13,7 +13,7 @@ from sim_newton_world.view_initial_archive import (
 )
 
 
-def _record(composite_id: int, *, passed: bool, penetration: float):
+def _record(composite_id: int, *, passed: bool, quality: float):
     return ArchiveRecord(
         composite_id=composite_id,
         stage_1_record_id=10 + composite_id,
@@ -21,9 +21,8 @@ def _record(composite_id: int, *, passed: bool, penetration: float):
         hypothesis={"poses": {}, "com_offsets": {}},
         validation={
             "passed": passed,
-            "max_penetration": penetration,
-            "contact_persistence": {"a->b": 0.5},
-            "failure_reasons": [] if passed else ["penetration"],
+            "quality": quality,
+            "failure_reasons": [] if passed else ["quality_below_threshold"],
         },
     )
 
@@ -31,16 +30,16 @@ def _record(composite_id: int, *, passed: bool, penetration: float):
 class ArchiveViewerTests(unittest.TestCase):
     def test_filters_sorts_and_pages(self):
         records = [
-            _record(0, passed=True, penetration=0.001),
-            _record(1, passed=False, penetration=0.010),
-            _record(2, passed=False, penetration=0.020),
+            _record(0, passed=True, quality=0.9),
+            _record(1, passed=False, quality=0.7),
+            _record(2, passed=False, quality=0.1),
         ]
         selected = select_records(
             records,
             status="failed",
-            failure_reasons=["penetration"],
-            sort_by="max_penetration",
-            descending=True,
+            failure_reasons=["quality_below_threshold"],
+            sort_by="quality",
+            descending=False,
             start=0,
             count=1,
         )
@@ -48,8 +47,8 @@ class ArchiveViewerTests(unittest.TestCase):
 
     def test_explicit_ids_preserve_order(self):
         records = [
-            _record(0, passed=True, penetration=0.0),
-            _record(1, passed=False, penetration=1.0),
+            _record(0, passed=True, quality=1.0),
+            _record(1, passed=False, quality=0.0),
         ]
         selected = select_records(
             records,
@@ -82,7 +81,7 @@ class ArchiveViewerTests(unittest.TestCase):
                             "7": {
                                 "passed": True,
                                 "failure_reasons": [],
-                                "contact_persistence": {},
+                                "quality": 0.9,
                             }
                         }
                     }
@@ -115,7 +114,7 @@ class ArchiveViewerTests(unittest.TestCase):
                             "17": {
                                 "passed": True,
                                 "failure_reasons": [],
-                                "contact_persistence": {},
+                                "quality": 0.9,
                             }
                         }
                     }

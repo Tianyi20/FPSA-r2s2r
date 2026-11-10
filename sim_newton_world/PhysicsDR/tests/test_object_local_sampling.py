@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import trimesh
@@ -14,10 +15,13 @@ from sim_newton_world.PhysicsDR.core import (
     DescriptorEntry,
     DiversityConfig,
     HypothesisCodec,
+    MeshCatalog,
+    MeshConfig,
     PoseDescriptor,
     QDConfig,
     SearchBounds,
     StagePlan,
+    ValidationConfig,
     WorldHypothesis,
     newton_world_pose,
     sam3d_local_vertices,
@@ -34,6 +38,15 @@ OBJECT_NAMES = ("mug_tree", "manipulated_cup", "static_cup")
 
 
 class Sam3DAssetTests(unittest.TestCase):
+    def test_inertial_properties_use_watertight_coacd_parts(self) -> None:
+        assets = MeshCatalog(
+            MeshConfig(reconstruction_dir=RECONSTRUCTION)
+        ).load()
+        for asset in assets.values():
+            self.assertGreater(asset.mass, 0.0)
+            self.assertTrue(np.all(np.isfinite(asset.com)))
+            self.assertTrue(np.all(np.linalg.eigvalsh(asset.inertia) > 0.0))
+
     def test_canonical_assets_reconstruct_world_meshes(self) -> None:
         for name in OBJECT_NAMES:
             object_dir = RECONSTRUCTION / name
@@ -266,6 +279,56 @@ class ObjectLocalSamplingTests(unittest.TestCase):
     def test_qd_config_rejects_legacy_fields(self) -> None:
         with self.assertRaisesRegex(ValueError, "centroids"):
             QDConfig.from_mapping({"centroids": 256})
+
+    def test_validation_uses_one_quality_threshold(self) -> None:
+        config = ValidationConfig.from_mapping(
+            {
+                "duration": 1.5,
+                "batch_size": 32,
+                "top_k_per_stage": 8,
+                "quality_threshold": 0.75,
+            }
+        )
+        self.assertEqual(config.duration, 1.5)
+        self.assertEqual(config.quality_threshold, 0.75)
+
+    def test_post_hoc_validation_reuses_full_world_evaluation(self) -> None:
+        evaluation = SimpleNamespace(
+            qualities=np.asarray([0.8, 0.79]),
+            motion_costs=np.asarray([0.1, 0.2]),
+            drift_costs=np.asarray([0.05, 0.1]),
+            max_penetrations=np.asarray([0.0, 0.003]),
+        )
+        sampler = object.__new__(QD_Sampling)
+        sampler.composites = {
+            10: SimpleNamespace(composite_id=10, hypothesis=object()),
+            11: SimpleNamespace(composite_id=11, hypothesis=object()),
+        }
+        sampler.validation_config = SimpleNamespace(
+            batch_size=16,
+            duration=1.0,
+            quality_threshold=0.8,
+        )
+        sampler.evaluator = SimpleNamespace(
+            evaluate=mock.Mock(return_value=evaluation)
+        )
+        sampler.validation_results = {}
+        sampler.validated_composite_ids = []
+
+        sampler._validate_composites()
+
+        sampler.evaluator.evaluate.assert_called_once_with(
+            [record.hypothesis for record in sampler.composites.values()],
+            simulated_objects=OBJECT_NAMES,
+            duration=1.0,
+            penetration_steps=None,
+        )
+        self.assertEqual(sampler.validated_composite_ids, [10])
+        self.assertTrue(sampler.validation_results[10].passed)
+        self.assertEqual(
+            sampler.validation_results[11].failure_reasons,
+            ("quality_below_threshold",),
+        )
 
     def test_com_offset_is_an_optional_solution_dimension(self) -> None:
         solution = np.asarray(

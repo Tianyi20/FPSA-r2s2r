@@ -12,7 +12,11 @@ from scipy.spatial.transform import Rotation
 
 from sim_newton_world.PhysicsDR.QD_Sampling import QD_Sampling
 from sim_newton_world.PhysicsDR.core import WorldHypothesis
-from sim_newton_world.PhysicsDR.simulation import NewtonBatchEvaluator
+from sim_newton_world.PhysicsDR.simulation import (
+    NewtonBatchEvaluator,
+    ValidationResult,
+    accumulate_max_penetration,
+)
 from sim_newton_world.src.config import load_config
 
 
@@ -259,7 +263,24 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
         self.assertEqual(gated.qualities[0], 0.0)
         self.assertGreater(gated_evaluator.sim_time, 0.0)
 
-    def test_initial_penetration_gates_mixed_batch_after_rollout(self) -> None:
+    def test_penetration_can_be_limited_to_initial_steps(self) -> None:
+        evaluator = self.evaluator(False)
+        with mock.patch(
+            "sim_newton_world.PhysicsDR.simulation.wp.launch",
+            wraps=wp.launch,
+        ) as launch:
+            evaluator.evaluate(
+                [self.hypothesis.copy()], ("mug_tree",), penetration_steps=10
+            )
+
+        penetration_launches = [
+            call
+            for call in launch.call_args_list
+            if call.args and call.args[0] is accumulate_max_penetration
+        ]
+        self.assertEqual(len(penetration_launches), 10)
+
+    def test_penetration_gates_mixed_batch_after_rollout(self) -> None:
         penetrating = self.hypothesis.copy()
         feasible = self.hypothesis.copy()
         feasible.poses["mug_tree"][2, 3] += 0.1
@@ -288,7 +309,7 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             all(call.args[0].model.world_count == 2 for call in step.call_args_list)
         )
 
-    def test_initial_penetration_ignores_fixed_fixed_contacts(self) -> None:
+    def test_penetration_ignores_fixed_fixed_contacts(self) -> None:
         evaluator = NewtonBatchEvaluator(
             self.sampler.assets,
             self.sampler.shape_config,
@@ -309,7 +330,7 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
         self.assertGreater(evaluation.qualities[0], 0.0)
         self.assertGreater(evaluator.sim_time, 0.0)
 
-    def test_initial_penetration_keeps_dynamic_fixed_contacts(self) -> None:
+    def test_penetration_keeps_dynamic_fixed_contacts(self) -> None:
         hypothesis = self.hypothesis.copy()
         hypothesis.poses["manipulated_cup"] = hypothesis.poses["mug_tree"].copy()
         evaluator = NewtonBatchEvaluator(
@@ -332,52 +353,44 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
         self.assertEqual(evaluation.qualities[0], 0.0)
         self.assertGreater(evaluator.sim_time, 0.0)
 
-    def test_validate_matches_eager_execution(self) -> None:
-        config = replace(
-            self.sampler.validation_config,
-            duration=1.0 / self.sampler.solver_config.fps,
-            tail_duration=1.0 / self.sampler.solver_config.fps,
-            sample_stride=10,
-        )
-        eager_results, eager_poses = self.evaluator(False).validate(
-            [self.hypothesis.copy()], ("mug_tree",), (), config
+    def test_post_hoc_evaluation_matches_eager_execution(self) -> None:
+        duration = 1.0 / self.sampler.solver_config.fps
+        eager_evaluation = self.evaluator(False).evaluate(
+            [self.hypothesis.copy()], ("mug_tree",), duration=duration
         )
         with mock.patch(
             "sim_newton_world.PhysicsDR.simulation.wp.capture_launch",
             wraps=wp.capture_launch,
         ) as launch:
-            graph_results, graph_poses = self.evaluator(True).validate(
-                [self.hypothesis.copy()], ("mug_tree",), (), config
+            graph_evaluation = self.evaluator(True).evaluate(
+                [self.hypothesis.copy()], ("mug_tree",), duration=duration
             )
         self.assertGreater(launch.call_count, 0)
 
-        eager = eager_results[0]
-        graph = graph_results[0]
+        threshold = self.sampler.validation_config.quality_threshold
+        eager = ValidationResult.from_evaluation(eager_evaluation, 0, threshold)
+        graph = ValidationResult.from_evaluation(graph_evaluation, 0, threshold)
         self.assertEqual(eager.passed, graph.passed)
-        self.assertEqual(eager.non_finite_state, graph.non_finite_state)
-        self.assertEqual(eager.contact_persistence, graph.contact_persistence)
         self.assertEqual(eager.failure_reasons, graph.failure_reasons)
         np.testing.assert_allclose(
             [
+                eager.quality,
+                eager.motion_cost,
+                eager.drift_cost,
                 eager.max_penetration,
-                eager.max_linear_speed,
-                eager.max_angular_speed,
-                eager.max_position_drift,
-                eager.max_rotation_drift_deg,
             ],
             [
+                graph.quality,
+                graph.motion_cost,
+                graph.drift_cost,
                 graph.max_penetration,
-                graph.max_linear_speed,
-                graph.max_angular_speed,
-                graph.max_position_drift,
-                graph.max_rotation_drift_deg,
             ],
             rtol=1e-5,
             atol=1e-6,
         )
         np.testing.assert_allclose(
-            eager_poses[0]["mug_tree"],
-            graph_poses[0]["mug_tree"],
+            eager_evaluation.settled_poses[0]["mug_tree"],
+            graph_evaluation.settled_poses[0]["mug_tree"],
             rtol=1e-5,
             atol=1e-6,
         )

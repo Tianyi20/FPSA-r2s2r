@@ -27,7 +27,12 @@ def coacd_convex_decomposition(obj_filename,threshold = 0.03, preprocess_resolut
     mesh = trimesh.load(obj_filename, force="mesh")
     mesh = coacd.Mesh(mesh.vertices, mesh.faces)
     #result = coacd.run_coacd(mesh, threshold= 0.02, mcts_max_depth= 5, mcts_nodes= 30, preprocess_mode= "False") # a list of convex hulls.
-    result = coacd.run_coacd(mesh, threshold = threshold, preprocess_resolution =preprocess_resolution) # a list of convex hulls.
+    result = coacd.run_coacd(
+        mesh,
+        threshold=threshold,
+        preprocess_mode="auto",
+        preprocess_resolution=preprocess_resolution,
+    )
 
     mesh_parts = []
     for vs, fs in result:
