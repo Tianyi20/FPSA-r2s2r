@@ -255,10 +255,7 @@ class QDEarlyStopConfig:
 @dataclass(frozen=True)
 class PhysicsFeedbackConfig:
     enabled: bool = False
-    batch_size: int = 32
     sigma: float = 0.05
-    direct_seed_fraction: float = 0.25
-    max_pool_size: int = 2048
     max_linear_speed: float = 0.03
     max_angular_speed: float = 0.2
 
@@ -266,10 +263,7 @@ class PhysicsFeedbackConfig:
     def from_mapping(cls, data: Mapping[str, Any]) -> "PhysicsFeedbackConfig":
         allowed = {
             "enabled",
-            "batch_size",
             "sigma",
-            "direct_seed_fraction",
-            "max_pool_size",
             "max_linear_speed",
             "max_angular_speed",
         }
@@ -278,17 +272,10 @@ class PhysicsFeedbackConfig:
             raise ValueError(f"Unknown qd.physics_feedback fields: {sorted(unknown)}")
         config = cls(
             enabled=bool(data.get("enabled", False)),
-            batch_size=int(data.get("batch_size", 32)),
             sigma=float(data.get("sigma", 0.05)),
-            direct_seed_fraction=float(data.get("direct_seed_fraction", 0.25)),
-            max_pool_size=int(data.get("max_pool_size", 2048)),
             max_linear_speed=float(data.get("max_linear_speed", 0.03)),
             max_angular_speed=float(data.get("max_angular_speed", 0.2)),
         )
-        if min(config.batch_size, config.max_pool_size) < 1:
-            raise ValueError(
-                "qd.physics_feedback batch_size and max_pool_size must be positive"
-            )
         positive = {
             "sigma": config.sigma,
             "max_linear_speed": config.max_linear_speed,
@@ -299,12 +286,6 @@ class PhysicsFeedbackConfig:
                 raise ValueError(
                     f"qd.physics_feedback.{name} must be finite and positive"
                 )
-        if not np.isfinite(config.direct_seed_fraction) or not (
-            0.0 <= config.direct_seed_fraction <= 1.0
-        ):
-            raise ValueError(
-                "qd.physics_feedback.direct_seed_fraction must be in [0, 1]"
-            )
         return config
 
 

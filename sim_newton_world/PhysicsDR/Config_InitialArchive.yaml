@@ -76,10 +76,7 @@ qd:
   x0_spread: 1.0
   physics_feedback:
     enabled: true
-    batch_size: 32
     sigma: 0.05
-    direct_seed_fraction: 0.25
-    max_pool_size: 2048
     # speed threshold for physics feedback emitter
     max_linear_speed: 0.1
     max_angular_speed: 0.8

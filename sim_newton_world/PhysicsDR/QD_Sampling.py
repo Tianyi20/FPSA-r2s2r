@@ -16,6 +16,7 @@ from ribs.emitters import EvolutionStrategyEmitter, IsoLineEmitter
 from ribs.schedulers import BanditScheduler
 
 from .PhysicsFeedbackEmitter import PhysicsFeedbackEmitter
+from .PhysicsFeedbackManager import PhysicsFeedbackManager
 from .core import (
     OBJECT_NAMES,
     PLANE,
@@ -367,6 +368,7 @@ class QD_Sampling:
         )
         emitters = []
         physics_emitters: list[PhysicsFeedbackEmitter] = []
+        feedback_manager = PhysicsFeedbackManager(codec.solution_dim)
         bounds = [(-1.0, 1.0)] * codec.solution_dim
         strategies = ["obj", "2imp", "2rd", "iso_line"]
         if self.qd_config.physics_feedback.enabled:
@@ -391,12 +393,9 @@ class QD_Sampling:
                 feedback = self.qd_config.physics_feedback
                 emitter = PhysicsFeedbackEmitter(
                     archive,
-                    solution_dim=codec.solution_dim,
+                    manager=feedback_manager,
                     bounds=bounds,
-                    batch_size=feedback.batch_size,
                     sigma=feedback.sigma,
-                    direct_seed_fraction=feedback.direct_seed_fraction,
-                    max_pool_size=feedback.max_pool_size,
                     seed=self.qd_config.seed + plan.index * 1000 + emitter_id,
                 )
                 physics_emitters.append(emitter)
@@ -559,15 +558,10 @@ class QD_Sampling:
                 feedback_solutions, feedback_objectives, feedback_stats = (
                     self._collect_physics_feedback(codec, plan, hypotheses, evaluation)
                 )
-                prefer_top = (
-                    feedback_stats["accepted"] * 2 > feedback_stats["collected"]
+                feedback_manager.update_feedback(
+                    feedback_solutions,
+                    feedback_objectives,
                 )
-                for emitter in physics_emitters:
-                    emitter.add_feedback(
-                        feedback_solutions,
-                        feedback_objectives,
-                        prefer_top=prefer_top,
-                    )
                 print(
                     "[physics_feedback] "
                     f"collected={feedback_stats['collected']} "
@@ -581,7 +575,7 @@ class QD_Sampling:
                     f"rejected_velocity={feedback_stats['rejected_velocity']} "
                     f"rejected_bounds={feedback_stats['rejected_bounds']} "
                     f"rejected_nonfinite={feedback_stats['rejected_nonfinite']} "
-                    f"pool_size={physics_emitters[0].pool_size}",
+                    f"pool_size={feedback_manager.pool_size}",
                     flush=True,
                 )
             elite_qualities = archive.data("objective")

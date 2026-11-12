@@ -366,18 +366,14 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                 "multi_object_emitters": 5,
                 "physics_feedback": {
                     "enabled": True,
-                    "batch_size": 7,
                     "sigma": 0.04,
-                    "direct_seed_fraction": 0.5,
-                    "max_pool_size": 12,
                     "max_linear_speed": 0.02,
                     "max_angular_speed": 0.1,
                 },
             }
         )
         self.assertTrue(config.physics_feedback.enabled)
-        self.assertEqual(config.physics_feedback.batch_size, 7)
-        self.assertEqual(config.physics_feedback.max_pool_size, 12)
+        self.assertEqual(config.physics_feedback.sigma, 0.04)
 
     def test_feedback_admission_uses_terminal_metrics_without_quality_gate(
         self,
