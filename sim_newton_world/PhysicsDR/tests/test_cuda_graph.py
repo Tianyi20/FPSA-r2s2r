@@ -11,11 +11,12 @@ import warp as wp
 from scipy.spatial.transform import Rotation
 
 from sim_newton_world.PhysicsDR.QD_Sampling import QD_Sampling
-from sim_newton_world.PhysicsDR.core import WorldHypothesis
+from sim_newton_world.PhysicsDR.core import PLANE, WorldHypothesis
 from sim_newton_world.PhysicsDR.simulation import (
     NewtonBatchEvaluator,
     ValidationResult,
     accumulate_max_penetration,
+    sample_terminal_contacts,
 )
 from sim_newton_world.src.config import load_config
 
@@ -203,6 +204,12 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             rtol=1e-5,
             atol=1e-6,
         )
+        np.testing.assert_array_equal(
+            eager.terminal_required_contacts, graph.terminal_required_contacts
+        )
+        np.testing.assert_array_equal(
+            eager.forbidden_contact_detected, graph.forbidden_contact_detected
+        )
         np.testing.assert_allclose(
             eager.position_drifts, graph.position_drifts, rtol=1e-5, atol=1e-6
         )
@@ -281,14 +288,125 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
         self.assertEqual(gated.qualities[0], 0.0)
         self.assertGreater(gated_evaluator.sim_time, 0.0)
 
-    def test_penetration_can_be_limited_to_initial_steps(self) -> None:
+    def test_missing_final_parent_contact_sets_quality_to_zero(self) -> None:
+        objective_config = replace(self.sampler.objective_config, max_penetration=1.0)
+        evaluator = NewtonBatchEvaluator(
+            self.sampler.assets,
+            self.sampler.shape_config,
+            self.sampler.solver_config,
+            objective_config,
+            device=self.sampler.device,
+            use_cuda_graph=False,
+        )
+        contacting = self.hypothesis.copy()
+        floating = self.hypothesis.copy()
+        floating.poses["mug_tree"][2, 3] += 0.1
+
+        evaluation = evaluator.evaluate(
+            [contacting, floating],
+            ("mug_tree",),
+            objective_objects=("mug_tree",),
+            required_contact_pairs=(("mug_tree", PLANE),),
+        )
+
+        np.testing.assert_array_equal(
+            evaluation.terminal_required_contacts[:, 0], (True, False)
+        )
+        self.assertGreater(evaluation.qualities[0], 0.0)
+        self.assertEqual(evaluation.qualities[1], 0.0)
+
+    def test_every_optimized_object_requires_its_parent_contact(self) -> None:
+        hypothesis = self.hypothesis.copy()
+        hypothesis.poses["manipulated_cup"] = hypothesis.poses["mug_tree"].copy()
+        hypothesis.poses["static_cup"][2, 3] += 2.0
+        evaluator = NewtonBatchEvaluator(
+            self.sampler.assets,
+            self.sampler.shape_config,
+            self.sampler.solver_config,
+            replace(self.sampler.objective_config, max_penetration=1.0),
+            device=self.sampler.device,
+            use_cuda_graph=False,
+        )
+
+        evaluation = evaluator.evaluate(
+            [hypothesis],
+            ("mug_tree", "manipulated_cup", "static_cup"),
+            objective_objects=("manipulated_cup", "static_cup"),
+            kinematic_objects=("mug_tree",),
+            required_contact_pairs=(
+                ("manipulated_cup", "mug_tree"),
+                ("static_cup", "mug_tree"),
+            ),
+        )
+
+        np.testing.assert_array_equal(
+            evaluation.terminal_required_contacts[0], (True, False)
+        )
+        self.assertEqual(evaluation.qualities[0], 0.0)
+
+    def test_forbidden_terminal_contact_sets_quality_to_zero(self) -> None:
+        def evaluate(use_cuda_graph: bool):
+            evaluator = NewtonBatchEvaluator(
+                self.sampler.assets,
+                self.sampler.shape_config,
+                self.sampler.solver_config,
+                replace(self.sampler.objective_config, max_penetration=1.0),
+                device=self.sampler.device,
+                use_cuda_graph=use_cuda_graph,
+            )
+            return evaluator.evaluate(
+                [self.hypothesis.copy()],
+                ("mug_tree",),
+                objective_objects=("mug_tree",),
+                forbidden_contact_pairs=(("mug_tree", PLANE),),
+            )
+
+        evaluation = evaluate(False)
+        graph_evaluation = evaluate(True)
+
+        np.testing.assert_array_equal(evaluation.forbidden_contact_detected, (True,))
+        np.testing.assert_array_equal(
+            graph_evaluation.forbidden_contact_detected,
+            evaluation.forbidden_contact_detected,
+        )
+        np.testing.assert_allclose(graph_evaluation.qualities, evaluation.qualities)
+        np.testing.assert_allclose(
+            graph_evaluation.max_penetrations,
+            evaluation.max_penetrations,
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
+            graph_evaluation.end_penetrations,
+            evaluation.end_penetrations,
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        self.assertEqual(evaluation.qualities[0], 0.0)
+
+    def test_contact_mapping_includes_every_collision_object_and_plane(self) -> None:
+        evaluator = self.evaluator(False)
+        batch = evaluator._build_batch([self.hypothesis.copy()], ("mug_tree",))
+
+        geom_object_ids, _, _ = evaluator._contact_ids(
+            batch, (("mug_tree", PLANE),), ()
+        )
+        geom_to_shape = batch.solver.mjc_geom_to_newton_shape.numpy()[0]
+        for object_id, (name, shape_ids) in enumerate(batch.shape_ids[0].items()):
+            geom_mask = np.isin(geom_to_shape, shape_ids)
+            self.assertTrue(np.any(geom_mask), msg=name)
+            np.testing.assert_array_equal(geom_object_ids[0, geom_mask], object_id)
+
+    def test_penetration_is_accumulated_for_every_rollout_substep(self) -> None:
         evaluator = self.evaluator(False)
         with mock.patch(
             "sim_newton_world.PhysicsDR.simulation.wp.launch",
             wraps=wp.launch,
         ) as launch:
             evaluator.evaluate(
-                [self.hypothesis.copy()], ("mug_tree",), penetration_steps=10
+                [self.hypothesis.copy()],
+                ("mug_tree",),
+                duration=2.0 / self.sampler.solver_config.fps,
             )
 
         penetration_launches = [
@@ -296,9 +414,46 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             for call in launch.call_args_list
             if call.args and call.args[0] is accumulate_max_penetration
         ]
-        # Ten launches update the original objective metric. The final launch
-        # records rollout-end penetration exclusively for feedback admission.
-        self.assertEqual(len(penetration_launches), 11)
+        rollout_steps = 2 * self.sampler.solver_config.sim_substeps
+        # One launch per rollout substep updates the constraint metric. The final
+        # launch records rollout-end penetration exclusively for feedback admission.
+        self.assertEqual(len(penetration_launches), rollout_steps + 1)
+
+    def test_contacts_are_sampled_only_for_last_ten_substeps(self) -> None:
+        evaluator = self.evaluator(False)
+        with mock.patch(
+            "sim_newton_world.PhysicsDR.simulation.wp.launch",
+            wraps=wp.launch,
+        ) as launch:
+            evaluator.evaluate(
+                [self.hypothesis.copy()],
+                ("mug_tree",),
+                forbidden_contact_pairs=(("mug_tree", PLANE),),
+                duration=2.0 / self.sampler.solver_config.fps,
+            )
+
+        contact_launches = [
+            call
+            for call in launch.call_args_list
+            if call.args and call.args[0] is sample_terminal_contacts
+        ]
+        self.assertEqual(len(contact_launches), 10)
+
+    def test_contact_rollout_captures_only_rollout_and_terminal_graphs(self) -> None:
+        evaluator = self.evaluator(True)
+        with mock.patch.object(
+            evaluator,
+            "capture_sim",
+            wraps=evaluator.capture_sim,
+        ) as capture:
+            evaluator.evaluate(
+                [self.hypothesis.copy()],
+                ("mug_tree",),
+                forbidden_contact_pairs=(("mug_tree", PLANE),),
+                duration=2.0 / self.sampler.solver_config.fps,
+            )
+
+        self.assertEqual(capture.call_count, 2)
 
     def test_penetration_gates_mixed_batch_after_rollout(self) -> None:
         penetrating = self.hypothesis.copy()

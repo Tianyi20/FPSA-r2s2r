@@ -18,6 +18,7 @@ from ribs.schedulers import BanditScheduler
 from .PhysicsFeedbackEmitter import PhysicsFeedbackEmitter
 from .core import (
     OBJECT_NAMES,
+    PLANE,
     DescriptorEntry,
     DiversityConfig,
     GeometryProvider,
@@ -39,6 +40,20 @@ from .core import (
 from .simulation import BatchEvaluation, NewtonBatchEvaluator, ValidationResult
 
 
+def _array_stats(values: np.ndarray) -> str:
+    array = np.asarray(values, dtype=np.float64)
+    finite = array[np.isfinite(array)]
+    shape = "x".join(map(str, array.shape)) or "scalar"
+    if finite.size == 0:
+        return f"shape={shape}, finite=0/{array.size}, range=[nan,nan]"
+    return (
+        f"shape={shape}, finite={finite.size}/{array.size}, "
+        f"range=[{finite.min():.6g},{finite.max():.6g}], "
+        f"p50={np.percentile(finite, 50):.6g}, "
+        f"p90={np.percentile(finite, 90):.6g}"
+    )
+
+
 @dataclass
 class EvaluationRecord:
     record_id: int
@@ -54,6 +69,8 @@ class EvaluationRecord:
     angular_terms: dict[str, float]
     end_linear_speeds: dict[str, float]
     end_angular_speeds: dict[str, float]
+    terminal_required_contacts: dict[str, bool]
+    forbidden_contact_detected: bool
     position_drifts: dict[str, float]
     rotation_drifts_deg: dict[str, float]
     drift_terms: dict[str, float]
@@ -82,6 +99,8 @@ class EvaluationRecord:
             "angular_terms": self.angular_terms,
             "end_linear_speeds": self.end_linear_speeds,
             "end_angular_speeds": self.end_angular_speeds,
+            "terminal_required_contacts": self.terminal_required_contacts,
+            "forbidden_contact_detected": self.forbidden_contact_detected,
             "position_drifts": self.position_drifts,
             "rotation_drifts_deg": self.rotation_drifts_deg,
             "drift_terms": self.drift_terms,
@@ -154,7 +173,6 @@ class QD_Sampling:
 
         graph_config = config["scene_graph"]
         self.scene_graph = SceneGraphPlan(
-            self._repository_path(graph_config["graph_path"]),
             self._repository_path(graph_config["optimization_plan_path"]),
         )
         search_config = config.get("search", {})
@@ -319,9 +337,7 @@ class QD_Sampling:
             optimize_com_offset=self.optimize_com_offset,
         )
         descriptor_entries = self._descriptor_for_stage(plan)
-        descriptor_diversity = self._diversity_for_stage(
-            plan, self.diversity_config
-        )
+        descriptor_diversity = self._diversity_for_stage(plan, self.diversity_config)
         descriptor = PoseDescriptor(
             descriptor_entries,
             self.assets,
@@ -405,6 +421,7 @@ class QD_Sampling:
         )
         stage_record_ids = []
         simulated_objects = self._simulated_objects(plan)
+        contact_constraints = plan.contact_constraints((*simulated_objects, PLANE))
         objective_objects = tuple(plan.unit)
         kinematic_objects = self._kinematic_objects(plan)
         print(
@@ -438,9 +455,11 @@ class QD_Sampling:
                 simulated_objects=simulated_objects,
                 objective_objects=objective_objects,
                 kinematic_objects=kinematic_objects,
-                penetration_steps=10,
+                required_contact_pairs=contact_constraints.required,
+                forbidden_contact_pairs=contact_constraints.forbidden,
             )
             physics_elapsed = time.perf_counter() - physics_start
+            self._print_objective_diagnostics(evaluation, objective_objects)
             record_ids = np.empty(len(solutions), dtype=np.int64)
             for index, (solution, hypothesis) in enumerate(zip(solutions, hypotheses)):
                 record_id = self._next_record_id
@@ -480,6 +499,16 @@ class QD_Sampling:
                             objective_objects, evaluation.end_angular_speeds[index]
                         )
                     },
+                    terminal_required_contacts={
+                        f"{child}->{parent}": bool(value)
+                        for (child, parent), value in zip(
+                            contact_constraints.required,
+                            evaluation.terminal_required_contacts[index],
+                        )
+                    },
+                    forbidden_contact_detected=bool(
+                        evaluation.forbidden_contact_detected[index]
+                    ),
                     position_drifts={
                         name: float(value)
                         for name, value in zip(
@@ -526,15 +555,12 @@ class QD_Sampling:
                             f"p90={np.percentile(values, 90):.4f}"
                         )
                 # debug only
-                        
+
                 feedback_solutions, feedback_objectives, feedback_stats = (
-                    self._collect_physics_feedback(
-                        codec, plan, hypotheses, evaluation
-                    )
+                    self._collect_physics_feedback(codec, plan, hypotheses, evaluation)
                 )
                 prefer_top = (
-                    feedback_stats["accepted"] * 2
-                    > feedback_stats["collected"]
+                    feedback_stats["accepted"] * 2 > feedback_stats["collected"]
                 )
                 for emitter in physics_emitters:
                     emitter.add_feedback(
@@ -548,6 +574,10 @@ class QD_Sampling:
                     f"accepted={feedback_stats['accepted']} "
                     f"rejected_penetration="
                     f"{feedback_stats['rejected_penetration']} "
+                    f"rejected_required_contact="
+                    f"{feedback_stats['rejected_required_contact']} "
+                    f"rejected_forbidden_contact="
+                    f"{feedback_stats['rejected_forbidden_contact']} "
                     f"rejected_velocity={feedback_stats['rejected_velocity']} "
                     f"rejected_bounds={feedback_stats['rejected_bounds']} "
                     f"rejected_nonfinite={feedback_stats['rejected_nonfinite']} "
@@ -616,6 +646,8 @@ class QD_Sampling:
             "collected": len(hypotheses),
             "accepted": 0,
             "rejected_penetration": 0,
+            "rejected_required_contact": 0,
+            "rejected_forbidden_contact": 0,
             "rejected_velocity": 0,
             "rejected_bounds": 0,
             "rejected_nonfinite": 0,
@@ -628,9 +660,7 @@ class QD_Sampling:
             end_penetration = evaluation.end_penetrations[index]
             linear_speeds = evaluation.end_linear_speeds[index]
             angular_speeds = evaluation.end_angular_speeds[index]
-            settled = [
-                evaluation.settled_poses[index][name] for name in plan.unit
-            ]
+            settled = [evaluation.settled_poses[index][name] for name in plan.unit]
             if not (
                 np.isfinite(end_penetration)
                 and np.all(np.isfinite(linear_speeds))
@@ -641,6 +671,12 @@ class QD_Sampling:
                 continue
             if end_penetration > self.objective_config.max_penetration:
                 stats["rejected_penetration"] += 1
+                continue
+            if not np.all(evaluation.terminal_required_contacts[index]):
+                stats["rejected_required_contact"] += 1
+                continue
+            if evaluation.forbidden_contact_detected[index]:
+                stats["rejected_forbidden_contact"] += 1
                 continue
             if np.any(linear_speeds > feedback.max_linear_speed) or np.any(
                 angular_speeds > feedback.max_angular_speed
@@ -674,6 +710,49 @@ class QD_Sampling:
         )
         objectives = np.asarray(accepted_objectives, dtype=np.float64)
         return solutions, objectives, stats
+
+    def _print_objective_diagnostics(
+        self,
+        evaluation: BatchEvaluation,
+        objective_objects: tuple[str, ...],
+    ) -> None:
+        """Print per-iteration objective losses and their physical inputs."""
+        linear_scales = np.asarray(
+            [self.objective_config.linear_scale(name) for name in objective_objects]
+        )
+        angular_scales = np.asarray(
+            [self.objective_config.angular_scale(name) for name in objective_objects]
+        )
+        mean_linear_speeds = evaluation.linear_terms * linear_scales[None, :]
+        mean_angular_speeds = evaluation.angular_terms * angular_scales[None, :]
+        total_losses = (
+            evaluation.motion_costs
+            + self.objective_config.drift_weight * evaluation.drift_costs
+        )
+
+        print(
+            "[objective_loss] "
+            f"total({_array_stats(total_losses)}) "
+            f"formula=motion+{self.objective_config.drift_weight:g}*pose_drift",
+            flush=True,
+        )
+        print(
+            "[objective_motion] "
+            f"cost({_array_stats(evaluation.motion_costs)}) "
+            f"mean_linear_m_s({_array_stats(mean_linear_speeds)}) "
+            f"mean_angular_rad_s({_array_stats(mean_angular_speeds)}) "
+            f"linear_term({_array_stats(evaluation.linear_terms)}) "
+            f"angular_term({_array_stats(evaluation.angular_terms)})",
+            flush=True,
+        )
+        print(
+            "[objective_pose_drift] "
+            f"cost({_array_stats(evaluation.drift_costs)}) "
+            f"position_m({_array_stats(evaluation.position_drifts)}) "
+            f"rotation_deg({_array_stats(evaluation.rotation_drifts_deg)}) "
+            f"term({_array_stats(evaluation.drift_terms)})",
+            flush=True,
+        )
 
     def _compose_stage_elites(self) -> None:
         if len(self.stage_results) != 2:
@@ -731,13 +810,17 @@ class QD_Sampling:
     def _validate_composites(self) -> None:
         records = list(self.composites.values())
         batch_size = self.validation_config.batch_size
+        contact_constraints = self.scene_graph.contact_constraints(
+            (*OBJECT_NAMES, PLANE)
+        )
         for start in range(0, len(records), batch_size):
             batch_records = records[start : start + batch_size]
             evaluation = self.evaluator.evaluate(
                 [record.hypothesis for record in batch_records],
                 simulated_objects=OBJECT_NAMES,
+                required_contact_pairs=contact_constraints.required,
+                forbidden_contact_pairs=contact_constraints.forbidden,
                 duration=self.validation_config.duration,
-                penetration_steps=None,
             )
             for index, record in enumerate(batch_records):
                 result = ValidationResult.from_evaluation(

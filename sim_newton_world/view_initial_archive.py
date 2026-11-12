@@ -396,7 +396,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sort", choices=SORT_FIELDS, default="composite_id")
     parser.add_argument("--descending", action="store_true")
     parser.add_argument("--start", type=int, default=0)
-    parser.add_argument("--count", type=int, default=64)
+    parser.add_argument("--count", type=int, default=256)
     parser.add_argument(
         "--ids", help="Comma-separated composite IDs; bypass filtering and paging."
     )

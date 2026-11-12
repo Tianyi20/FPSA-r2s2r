@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import newton
 import numpy as np
@@ -275,9 +275,7 @@ class PhysicsFeedbackConfig:
         }
         unknown = set(data) - allowed
         if unknown:
-            raise ValueError(
-                f"Unknown qd.physics_feedback fields: {sorted(unknown)}"
-            )
+            raise ValueError(f"Unknown qd.physics_feedback fields: {sorted(unknown)}")
         config = cls(
             enabled=bool(data.get("enabled", False)),
             batch_size=int(data.get("batch_size", 32)),
@@ -372,9 +370,10 @@ class QDConfig:
             raise ValueError("QD iteration, batch, and grid counts must be positive")
         if min(config.single_object_emitters, config.multi_object_emitters) < 4:
             raise ValueError("QD stages require at least four emitters")
-        if config.physics_feedback.enabled and min(
-            config.single_object_emitters, config.multi_object_emitters
-        ) < 5:
+        if (
+            config.physics_feedback.enabled
+            and min(config.single_object_emitters, config.multi_object_emitters) < 5
+        ):
             raise ValueError(
                 "Physics feedback requires at least five emitters per QD stage"
             )
@@ -550,6 +549,54 @@ class StagePlan:
     @property
     def name(self) -> str:
         return f"stage_{self.index + 1}_{'_'.join(self.unit)}"
+
+    @property
+    def required_contact_pairs(self) -> tuple[tuple[str, str], ...]:
+        return tuple(
+            (object_name, parent_name)
+            for object_name in self.unit
+            for parent_name in self.conditioned_on
+        )
+
+    @property
+    def allowed_contact_pairs(self) -> tuple[tuple[str, str], ...]:
+        return tuple(
+            (self.unit[first], self.unit[second])
+            for first in range(len(self.unit))
+            for second in range(first + 1, len(self.unit))
+        )
+
+    def contact_constraints(
+        self, collision_objects: Sequence[str]
+    ) -> "ContactConstraints":
+        """Classify contacts involving this stage's optimized objects."""
+        objects = tuple(dict.fromkeys(collision_objects))
+        missing = (set(self.unit) | set(self.conditioned_on)) - set(objects)
+        if missing:
+            raise ValueError(
+                f"{self.name}: contact objects are not simulated: {sorted(missing)}"
+            )
+
+        required = self.required_contact_pairs
+        allowed = self.allowed_contact_pairs
+        classified = {frozenset(pair) for pair in (*required, *allowed)}
+        forbidden = []
+        seen = set()
+        for unit_name in self.unit:
+            for other_name in objects:
+                key = frozenset((unit_name, other_name))
+                if unit_name == other_name or key in classified or key in seen:
+                    continue
+                forbidden.append((unit_name, other_name))
+                seen.add(key)
+        return ContactConstraints(required, allowed, tuple(forbidden))
+
+
+@dataclass(frozen=True)
+class ContactConstraints:
+    required: tuple[tuple[str, str], ...]
+    allowed: tuple[tuple[str, str], ...]
+    forbidden: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -838,18 +885,69 @@ class MeshCatalog:
 
 
 class SceneGraphPlan:
-    def __init__(self, graph_path: Path, plan_path: Path):
-        graph_data = json.loads(graph_path.read_text(encoding="utf-8"))
-        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
-        self.relations = tuple(graph_data.get("relations", ()))
+    def __init__(self, optimization_plan_path: Path):
+        plan_data = json.loads(optimization_plan_path.read_text(encoding="utf-8"))
         self.stages = tuple(
             self._stage(index, step) for index, step in enumerate(plan_data["steps"])
         )
+
+    def contact_constraints(
+        self, collision_objects: Sequence[str]
+    ) -> ContactConstraints:
+        """Classify full-scene pairs, with Required/Allowed taking precedence."""
+        objects = tuple(dict.fromkeys(collision_objects))
+        object_set = set(objects)
+        plan_objects = {
+            name
+            for stage in self.stages
+            for name in (*stage.unit, *stage.conditioned_on)
+        }
+        missing = plan_objects - object_set
+        if missing:
+            raise ValueError(
+                f"Optimization-plan contact objects are not simulated: {sorted(missing)}"
+            )
+        required = self._unique_pairs(
+            pair for stage in self.stages for pair in stage.required_contact_pairs
+        )
+        required_keys = {frozenset(pair) for pair in required}
+        allowed = self._unique_pairs(
+            pair
+            for stage in self.stages
+            for pair in stage.allowed_contact_pairs
+            if frozenset(pair) not in required_keys
+        )
+        classified = required_keys | {frozenset(pair) for pair in allowed}
+        optimized = {name for stage in self.stages for name in stage.unit}
+        forbidden = self._unique_pairs(
+            (objects[first], objects[second])
+            for first in range(len(objects))
+            for second in range(first + 1, len(objects))
+            if (objects[first] in optimized or objects[second] in optimized)
+            and frozenset((objects[first], objects[second])) not in classified
+        )
+        return ContactConstraints(required, allowed, forbidden)
 
     def _stage(self, index: int, step: Mapping[str, Any]) -> StagePlan:
         unit = tuple(step["unit"])
         conditioned = tuple(step.get("conditioned_on", ()))
         return StagePlan(index, unit, conditioned)
+
+    @staticmethod
+    def _unique_pairs(
+        pairs: Iterable[tuple[str, str]],
+    ) -> tuple[tuple[str, str], ...]:
+        unique = []
+        seen = set()
+        for pair in pairs:
+            key = frozenset(pair)
+            if len(key) != 2:
+                raise ValueError(f"Contact pair must contain two objects: {pair}")
+            if key not in seen:
+                unique.append(pair)
+                seen.add(key)
+        return tuple(unique)
+
 
 class HypothesisCodec:
     """Apply an object-local perturbation: T_WO' = T_WO^0 @ Delta_T_O."""
@@ -917,28 +1015,23 @@ class HypothesisCodec:
                 raise ValueError(f"Hypothesis has no pose for {name}")
             start = object_index * self.parameters_per_object
             bounds = self.bounds[name]
-            local_delta = (
-                np.linalg.inv(self.assets[name].nominal_pose)
-                @ np.asarray(hypothesis.poses[name], dtype=np.float64)
+            local_delta = np.linalg.inv(self.assets[name].nominal_pose) @ np.asarray(
+                hypothesis.poses[name], dtype=np.float64
             )
             if local_delta.shape != (4, 4) or not np.all(np.isfinite(local_delta)):
                 raise ValueError(
                     f"Hypothesis pose for {name} must be a finite 4x4 matrix"
                 )
-            solution[start : start + 3] = (
-                local_delta[:3, 3] / bounds.translation
-            )
+            solution[start : start + 3] = local_delta[:3, 3] / bounds.translation
             solution[start + 3 : start + 6] = (
-                Rotation.from_matrix(local_delta[:3, :3]).as_rotvec()
-                / bounds.rotation
+                Rotation.from_matrix(local_delta[:3, :3]).as_rotvec() / bounds.rotation
             )
             if self.optimize_com_offset:
                 if name not in hypothesis.com_offsets:
                     raise ValueError(f"Hypothesis has no COM offset for {name}")
-                solution[start + 6 : start + 9] = (
-                    np.asarray(hypothesis.com_offsets[name], dtype=np.float64)
-                    / (bounds.com_fraction * self.assets[name].extents)
-                )
+                solution[start + 6 : start + 9] = np.asarray(
+                    hypothesis.com_offsets[name], dtype=np.float64
+                ) / (bounds.com_fraction * self.assets[name].extents)
         return solution
 
 

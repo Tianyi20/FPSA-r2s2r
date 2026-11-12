@@ -19,6 +19,7 @@ from sim_newton_world.PhysicsDR.core import (
     MeshConfig,
     PoseDescriptor,
     QDConfig,
+    SceneGraphPlan,
     SearchBounds,
     StagePlan,
     ValidationConfig,
@@ -26,6 +27,7 @@ from sim_newton_world.PhysicsDR.core import (
     newton_world_pose,
     sam3d_local_vertices,
 )
+from sim_newton_world.PhysicsDR.simulation import confirmed_terminal_contacts
 
 
 REPOSITORY = Path(__file__).resolve().parents[3]
@@ -39,9 +41,7 @@ OBJECT_NAMES = ("mug_tree", "manipulated_cup", "static_cup")
 
 class Sam3DAssetTests(unittest.TestCase):
     def test_inertial_properties_use_watertight_coacd_parts(self) -> None:
-        assets = MeshCatalog(
-            MeshConfig(reconstruction_dir=RECONSTRUCTION)
-        ).load()
+        assets = MeshCatalog(MeshConfig(reconstruction_dir=RECONSTRUCTION)).load()
         for asset in assets.values():
             self.assertGreater(asset.mass, 0.0)
             self.assertTrue(np.all(np.isfinite(asset.com)))
@@ -101,17 +101,17 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         )
 
     def test_identity_solution_returns_nominal_pose(self) -> None:
-        hypothesis = HypothesisCodec(
-            self.plan, self.assets, self.bounds
-        ).decode(np.zeros(6))
+        hypothesis = HypothesisCodec(self.plan, self.assets, self.bounds).decode(
+            np.zeros(6)
+        )
         np.testing.assert_allclose(hypothesis.poses["object"], self.nominal)
         np.testing.assert_allclose(hypothesis.com_offsets["object"], np.zeros(3))
 
     def test_pose_perturbation_is_right_multiplied(self) -> None:
         solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
-        hypothesis = HypothesisCodec(
-            self.plan, self.assets, self.bounds
-        ).decode(solution)
+        hypothesis = HypothesisCodec(self.plan, self.assets, self.bounds).decode(
+            solution
+        )
         delta = np.eye(4)
         delta[:3, 3] = solution[:3] * self.bounds["object"].translation
         delta[:3, :3] = Rotation.from_rotvec(
@@ -147,9 +147,9 @@ class ObjectLocalSamplingTests(unittest.TestCase):
 
     def test_descriptor_recovers_local_pose_coordinates(self) -> None:
         solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
-        hypothesis = HypothesisCodec(
-            self.plan, self.assets, self.bounds
-        ).decode(solution)
+        hypothesis = HypothesisCodec(self.plan, self.assets, self.bounds).decode(
+            solution
+        )
         descriptor = PoseDescriptor(
             (DescriptorEntry("object"),), self.assets, self.bounds
         )
@@ -160,9 +160,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
 
     def test_conditioned_parent_is_not_used_for_object_perturbation(self) -> None:
         parent = np.eye(4)
-        parent[:3, :3] = Rotation.from_euler(
-            "z", 60.0, degrees=True
-        ).as_matrix()
+        parent[:3, :3] = Rotation.from_euler("z", 60.0, degrees=True).as_matrix()
         parent[:3, 3] = (0.2, 0.1, 0.05)
         child = self.nominal.copy()
         assets = {
@@ -179,9 +177,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         )
         solution = np.asarray((0.4, 0.2, -0.3, -0.2, 0.1, 0.3))
         hypothesis = HypothesisCodec(plan, assets, self.bounds).decode(solution)
-        descriptor = PoseDescriptor(
-            (DescriptorEntry("object"),), assets, self.bounds
-        )
+        descriptor = PoseDescriptor((DescriptorEntry("object"),), assets, self.bounds)
         expected_delta = np.eye(4)
         expected_delta[:3, 3] = solution[:3] * self.bounds["object"].translation
         expected_delta[:3, :3] = Rotation.from_rotvec(
@@ -196,9 +192,9 @@ class ObjectLocalSamplingTests(unittest.TestCase):
 
     def test_rotation_is_only_included_when_configured(self) -> None:
         solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
-        hypothesis = HypothesisCodec(
-            self.plan, self.assets, self.bounds
-        ).decode(solution)
+        hypothesis = HypothesisCodec(self.plan, self.assets, self.bounds).decode(
+            solution
+        )
         descriptor = PoseDescriptor(
             (DescriptorEntry("object"),),
             self.assets,
@@ -255,6 +251,71 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         self.assertEqual(diversity.rotation_axes, ())
         self.assertEqual(diversity.dimensions_per_object, 3)
 
+    def test_stage_contact_pairs_expand_all_optimized_objects(self) -> None:
+        plan = StagePlan(
+            index=1,
+            unit=("manipulated_cup", "static_cup"),
+            conditioned_on=("mug_tree",),
+        )
+        self.assertEqual(
+            plan.required_contact_pairs,
+            (
+                ("manipulated_cup", "mug_tree"),
+                ("static_cup", "mug_tree"),
+            ),
+        )
+        constraints = plan.contact_constraints(
+            ("mug_tree", "manipulated_cup", "static_cup", PLANE)
+        )
+        self.assertEqual(
+            constraints.allowed,
+            (("manipulated_cup", "static_cup"),),
+        )
+        self.assertEqual(
+            constraints.forbidden,
+            (
+                ("manipulated_cup", PLANE),
+                ("static_cup", PLANE),
+            ),
+        )
+
+    def test_terminal_contact_confirmation_filters_one_step_jitter(self) -> None:
+        samples = np.zeros((3, 10, 1), dtype=np.int32)
+        samples[0, -1, 0] = 1
+        samples[1, -2:, 0] = 1
+        samples[2, (-3, -1), 0] = 1
+
+        confirmed = confirmed_terminal_contacts(samples, 1, 10)
+
+        np.testing.assert_array_equal(confirmed[:, 0], (False, True, False))
+
+    def test_optimization_plan_derives_full_scene_contact_constraints(self) -> None:
+        scene_graph = SceneGraphPlan(
+            DATASET / "scene_graph_artifacts/optimization_plan.json"
+        )
+
+        constraints = scene_graph.contact_constraints((*OBJECT_NAMES, PLANE))
+
+        self.assertEqual(
+            constraints.required,
+            (
+                ("mug_tree", PLANE),
+                ("manipulated_cup", "mug_tree"),
+                ("static_cup", "mug_tree"),
+            ),
+        )
+        self.assertEqual(
+            constraints.allowed,
+            (("manipulated_cup", "static_cup"),),
+        )
+        self.assertEqual(
+            constraints.forbidden,
+            (
+                ("manipulated_cup", PLANE),
+                ("static_cup", PLANE),
+            ),
+        )
+
     def test_single_object_stage_keeps_configured_diversity(self) -> None:
         configured = DiversityConfig.from_mapping(
             {"translation": ["x"], "rotation": ["z"]}
@@ -262,9 +323,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         diversity = QD_Sampling._diversity_for_stage(self.plan, configured)
         self.assertIs(diversity, configured)
         entries = QD_Sampling._descriptor_for_stage(self.plan)
-        self.assertEqual(
-            [entry.object_name for entry in entries], ["object"]
-        )
+        self.assertEqual([entry.object_name for entry in entries], ["object"])
 
     def test_diversity_source_is_not_configurable(self) -> None:
         with self.assertRaisesRegex(ValueError, "unknown fields"):
@@ -288,7 +347,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                     "patience": 5,
                     "min_delta": 0.05,
                     "min_best_quality": 0.8,
-                }
+                },
             }
         )
         self.assertEqual(config.single_object_emitters, 128)
@@ -320,7 +379,9 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         self.assertEqual(config.physics_feedback.batch_size, 7)
         self.assertEqual(config.physics_feedback.max_pool_size, 12)
 
-    def test_feedback_admission_uses_terminal_metrics_without_quality_gate(self) -> None:
+    def test_feedback_admission_uses_terminal_metrics_without_quality_gate(
+        self,
+    ) -> None:
         codec = HypothesisCodec(self.plan, self.assets, self.bounds)
         sampler = object.__new__(QD_Sampling)
         sampler.objective_config = SimpleNamespace(max_penetration=0.002)
@@ -330,24 +391,31 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                 max_angular_speed=0.2,
             )
         )
-        hypotheses = [codec.decode(np.zeros(6)) for _ in range(5)]
+        hypotheses = [codec.decode(np.zeros(6)) for _ in range(7)]
         settled = []
-        normalized_x = (0.2, 0.2, 0.2, 1.2, 0.2)
+        normalized_x = (0.2, 0.2, 0.2, 1.2, 0.2, 0.2, 0.2)
         for value in normalized_x:
             pose = self.nominal.copy()
-            pose[:3, 3] += (
-                self.nominal[:3, :3]
-                @ np.asarray(
-                    (value * self.bounds["object"].translation[0], 0.0, 0.0)
-                )
+            pose[:3, 3] += self.nominal[:3, :3] @ np.asarray(
+                (value * self.bounds["object"].translation[0], 0.0, 0.0)
             )
             settled.append({"object": pose})
         settled[4]["object"] = np.full((4, 4), np.nan)
         evaluation = SimpleNamespace(
-            qualities=np.asarray([0.0, 0.9, 0.8, 0.7, 0.6]),
-            end_penetrations=np.asarray([0.001, 0.003, 0.001, 0.001, 0.001]),
-            end_linear_speeds=np.asarray([[0.01], [0.01], [0.04], [0.01], [0.01]]),
-            end_angular_speeds=np.asarray([[0.1]] * 5),
+            qualities=np.asarray([0.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4]),
+            end_penetrations=np.asarray(
+                [0.001, 0.003, 0.001, 0.001, 0.001, 0.001, 0.001]
+            ),
+            end_linear_speeds=np.asarray(
+                [[0.01], [0.01], [0.04], [0.01], [0.01], [0.01], [0.01]]
+            ),
+            end_angular_speeds=np.asarray([[0.1]] * 7),
+            terminal_required_contacts=np.asarray(
+                [[True], [True], [True], [True], [True], [False], [True]]
+            ),
+            forbidden_contact_detected=np.asarray(
+                [False, False, False, False, False, False, True]
+            ),
             settled_poses=tuple(settled),
         )
 
@@ -357,14 +425,48 @@ class ObjectLocalSamplingTests(unittest.TestCase):
 
         self.assertEqual(stats["accepted"], 1)
         self.assertEqual(stats["rejected_penetration"], 1)
+        self.assertEqual(stats["rejected_required_contact"], 1)
+        self.assertEqual(stats["rejected_forbidden_contact"], 1)
         self.assertEqual(stats["rejected_velocity"], 1)
         self.assertEqual(stats["rejected_bounds"], 1)
         self.assertEqual(stats["rejected_nonfinite"], 1)
-        np.testing.assert_allclose(
-            solutions[0], (0.2, 0, 0, 0, 0, 0), atol=1.0e-12
-        )
+        np.testing.assert_allclose(solutions[0], (0.2, 0, 0, 0, 0, 0), atol=1.0e-12)
         # A zero objective remains admissible; objective is only seed-ranking data.
         np.testing.assert_array_equal(objectives, np.asarray([0.0]))
+
+    def test_objective_diagnostics_report_shapes_and_physical_ranges(self) -> None:
+        sampler = object.__new__(QD_Sampling)
+        sampler.objective_config = SimpleNamespace(
+            drift_weight=2.0,
+            linear_scale=lambda _name: 0.05,
+            angular_scale=lambda _name: 0.5,
+        )
+        evaluation = SimpleNamespace(
+            motion_costs=np.asarray([1.0, 3.0]),
+            drift_costs=np.asarray([0.5, 1.0]),
+            linear_terms=np.asarray([[1.0], [3.0]]),
+            angular_terms=np.asarray([[1.0], [3.0]]),
+            position_drifts=np.asarray([[0.01], [0.03]]),
+            rotation_drifts_deg=np.asarray([[2.0], [6.0]]),
+            drift_terms=np.asarray([[0.5], [1.0]]),
+        )
+
+        with mock.patch("builtins.print") as print_mock:
+            sampler._print_objective_diagnostics(evaluation, ("object",))
+
+        loss_line, motion_line, drift_line = [
+            call.args[0] for call in print_mock.call_args_list
+        ]
+        self.assertIn("[objective_loss]", loss_line)
+        self.assertIn("shape=2", loss_line)
+        self.assertIn("range=[2,5]", loss_line)
+        self.assertIn("mean_linear_m_s(shape=2x1", motion_line)
+        self.assertIn("range=[0.05,0.15]", motion_line)
+        self.assertIn("mean_angular_rad_s(shape=2x1", motion_line)
+        self.assertIn("range=[0.5,1.5]", motion_line)
+        self.assertIn("[objective_pose_drift]", drift_line)
+        self.assertIn("position_m(shape=2x1", drift_line)
+        self.assertIn("rotation_deg(shape=2x1", drift_line)
 
     def test_qd_config_rejects_legacy_fields(self) -> None:
         with self.assertRaisesRegex(ValueError, "centroids"):
@@ -399,8 +501,21 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             duration=1.0,
             quality_threshold=0.8,
         )
-        sampler.evaluator = SimpleNamespace(
-            evaluate=mock.Mock(return_value=evaluation)
+        sampler.evaluator = SimpleNamespace(evaluate=mock.Mock(return_value=evaluation))
+        sampler.scene_graph = SimpleNamespace(
+            contact_constraints=mock.Mock(
+                return_value=SimpleNamespace(
+                    required=(
+                        ("mug_tree", PLANE),
+                        ("manipulated_cup", "mug_tree"),
+                        ("static_cup", "mug_tree"),
+                    ),
+                    forbidden=(
+                        ("manipulated_cup", PLANE),
+                        ("static_cup", PLANE),
+                    ),
+                )
+            )
         )
         sampler.validation_results = {}
         sampler.validated_composite_ids = []
@@ -410,8 +525,16 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         sampler.evaluator.evaluate.assert_called_once_with(
             [record.hypothesis for record in sampler.composites.values()],
             simulated_objects=OBJECT_NAMES,
+            required_contact_pairs=(
+                ("mug_tree", PLANE),
+                ("manipulated_cup", "mug_tree"),
+                ("static_cup", "mug_tree"),
+            ),
+            forbidden_contact_pairs=(
+                ("manipulated_cup", PLANE),
+                ("static_cup", PLANE),
+            ),
             duration=1.0,
-            penetration_steps=None,
         )
         self.assertEqual(sampler.validated_composite_ids, [10])
         self.assertTrue(sampler.validation_results[10].passed)
@@ -421,9 +544,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         )
 
     def test_com_offset_is_an_optional_solution_dimension(self) -> None:
-        solution = np.asarray(
-            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -0.25, 0.75)
-        )
+        solution = np.asarray((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -0.25, 0.75))
         codec = HypothesisCodec(
             self.plan,
             self.assets,

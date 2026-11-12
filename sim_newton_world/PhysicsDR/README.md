@@ -325,3 +325,34 @@ python sim_newton_world/view_initial_archive.py --list --status passed
 The viewer starts a looped physics replay by default. Use `--paused` to start
 paused, `--static` to inspect only the optimized initial poses, and the
 viewer's Play/Pause, Step, and Reset controls for close inspection.
+
+
+[objective_motion] cost(shape=2048, finite=2048/2048, range=[0.237985,28.0152], p50=3.10191, p90=13.7577) 
+
+mean_linear_m_s(shape=2048x2, finite=4096/4096, range=[0.00131538,0.481674], p50=0.0343463, p90=0.18141) 
+
+mean_angular_rad_s(shape=2048x2, finite=4096/4096, range=[0.00783552,5.87221], p50=0.355897, p90=2.15084) 
+
+linear_term(shape=2048x2, finite=4096/4096, range=[0.0263075,9.63347], p50=0.686926, p90=3.6282) 
+
+angular_term(shape=2048x2, finite=4096/4096, range=[0.015671,11.7444], p50=0.711794, p90=4.30168)
+
+
+[objective_pose_drift] cost(shape=2048, finite=2048/2048, range=[0.0037061,331.978], p50=3.08237, p90=74.192) 
+
+position_m(shape=2048x2, finite=4096/4096, range=[9.18895e-05,0.216185], p50=0.0113414, p90=0.0708522) 
+
+rotation_deg(shape=2048x2, finite=4096/4096, range=[0.102993,139.585], p50=8.16382, p90=47.2558) term(shape=2048x2, finite=4096/4096, range=[0.000127185,302.927], p50=1.03297, p90=38.0812)
+
+
+明确并统一 QD / Validation penetration 策略
+
+现在有 penetration 的两种执行策略、多套 CUDA Graph callback
+
+修改任务：
+
+让两个阶段统一使用 rollout penetration。以删除 evaluate() 中用于区分前段、后段 penetration 检测的大量逻辑，减少 CUDA Graph 的执行分支。
+
+evaluate 和 最终 validation 都使用全部 rollout 时候的 max penetration 
+
+修改就是删除 QD 中的 penetration_steps=10。

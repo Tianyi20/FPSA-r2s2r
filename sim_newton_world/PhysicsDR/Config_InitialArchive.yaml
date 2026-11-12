@@ -8,7 +8,6 @@ meshes:
   render_collision_proxies: false
 
 scene_graph:
-  graph_path: source_worlds/WorldSampler/dataset/ExtractCupOnRack/scene_graph_artifacts/scene_graph_vlm.json
   optimization_plan_path: source_worlds/WorldSampler/dataset/ExtractCupOnRack/scene_graph_artifacts/optimization_plan.json
 
 search:
@@ -16,23 +15,23 @@ search:
   default:
     # Bounds define each object's local Delta_T_O in T_WO' = T_WO^0 @ Delta_T_O.
     translation: [0.03, 0.03, 0.03]
-    rotation_deg: [45.0, 45.0, 45.0]
+    rotation_deg: [40.0, 40.0, 40.0]
     com_fraction: [0.12, 0.12, 0.12]
 
 
 shape:
   density: 500.0
   ke: 2500.0
-  kd: 200.0
+  kd: 400.0
   restitution: 0.0
   margin: 0.0
   gap: 0.001
   # COACD collision geoms use MuJoCo condim=6, so both rotational friction
   # coefficients participate in the contact constraints.
-  mu_torsional: 0.008
+  mu_torsional: 0.005
   # Keep this slightly above MuJoCo Warp's MJ_MINMU=1e-5 after float32 conversion.
-  mu_rolling: 0.008
-  friction: 1.2  # Fixed lateral friction for objects and ground.
+  mu_rolling: 0.0005
+  friction: 2.0  # Fixed lateral friction for objects and ground.
 
 simulation:
   fps: 120
@@ -46,13 +45,13 @@ simulation:
   impratio: 10.0
 
 objective:
-  linear_scale_default: 0.05 # 线速度归一化尺度
-  angular_scale_default: 0.5 # 角速度归一化尺度
-  rotation_weight: 2.0 # 旋转惩罚权重
+  linear_scale_default: 0.1 # 线速度归一化尺度
+  angular_scale_default: 1.0 # 角速度归一化尺度
+  rotation_weight: 1.0 # 旋转惩罚权重
   max_penetration: 0.002 # 硬约束：最大穿透超过 2 mm 时 quality 置零
   drift_weight: 1.0
-  position_drift_scale: 0.02 # 2 cm
-  rotation_drift_scale_deg: 10.0
+  position_drift_scale: 0.02 # 2 cm translation 归一化尺度
+  rotation_drift_scale_deg: 10.0 # 10 degrees rotation 归一化尺度
   drift_rotation_weight: 1.0
 
 diversity:
@@ -81,6 +80,7 @@ qd:
     sigma: 0.05
     direct_seed_fraction: 0.25
     max_pool_size: 2048
+    # speed threshold for physics feedback emitter
     max_linear_speed: 0.1
     max_angular_speed: 0.8
   early_stop:

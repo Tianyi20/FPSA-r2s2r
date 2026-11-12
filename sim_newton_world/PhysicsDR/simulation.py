@@ -25,6 +25,27 @@ from .core import (
 )
 
 
+TERMINAL_CONTACT_STEPS = 10
+CONTACT_CONFIRMATION_STEPS = 2
+MAX_CONTACT_DISTANCE = 0.0
+
+
+def confirmed_terminal_contacts(
+    samples: np.ndarray,
+    pair_count: int,
+    sampled_steps: int,
+) -> np.ndarray:
+    """Require consecutive substep samples to reject one-frame contact jitter."""
+    confirmation_steps = min(CONTACT_CONFIRMATION_STEPS, sampled_steps)
+    contacts = samples[:, :, :pair_count] != 0
+    run_lengths = np.zeros((len(samples), pair_count), dtype=np.int32)
+    confirmed = np.zeros((len(samples), pair_count), dtype=bool)
+    for step in range(samples.shape[1]):
+        run_lengths = np.where(contacts[:, step], run_lengths + 1, 0)
+        confirmed |= run_lengths >= confirmation_steps
+    return confirmed
+
+
 @wp.kernel(enable_backward=False)
 def accumulate_normalized_motion(
     body_qd: wp.array(dtype=wp.spatial_vector),
@@ -81,6 +102,66 @@ def accumulate_max_penetration(
             if not wp.isfinite(distance):
                 penetration = 3.402823e38
             wp.atomic_max(max_penetrations, world_id, penetration)
+
+
+@wp.kernel(enable_backward=False)
+def sample_terminal_contacts(
+    contact_count: wp.array(dtype=wp.int32),
+    contact_distances: wp.array(dtype=wp.float32),
+    contact_world_ids: wp.array(dtype=wp.int32),
+    contact_geoms: wp.array(dtype=wp.vec2i),
+    geom_object_ids: wp.array2d(dtype=wp.int32),
+    required_pair_ids: wp.array2d(dtype=wp.int32),
+    forbidden_pair_ids: wp.array2d(dtype=wp.int32),
+    terminal_step: wp.array(dtype=wp.int32),
+    required_stride: int,
+    forbidden_stride: int,
+    required_samples: wp.array2d(dtype=wp.int32),
+    forbidden_samples: wp.array2d(dtype=wp.int32),
+):
+    contact_id = wp.tid()
+    step = terminal_step[0]
+    if (
+        contact_id < contact_count[0]
+        and step >= 0
+        and step < TERMINAL_CONTACT_STEPS
+        and wp.isfinite(contact_distances[contact_id])
+        and contact_distances[contact_id] <= MAX_CONTACT_DISTANCE
+    ):
+        world_id = contact_world_ids[contact_id]
+        geoms = contact_geoms[contact_id]
+        if (
+            world_id >= 0
+            and world_id < required_samples.shape[0]
+            and geoms[0] >= 0
+            and geoms[0] < geom_object_ids.shape[1]
+            and geoms[1] >= 0
+            and geoms[1] < geom_object_ids.shape[1]
+        ):
+            object_a = geom_object_ids[world_id, geoms[0]]
+            object_b = geom_object_ids[world_id, geoms[1]]
+            if object_a >= 0 and object_b >= 0 and object_a != object_b:
+                required_id = required_pair_ids[object_a, object_b]
+                if required_id >= 0:
+                    wp.atomic_max(
+                        required_samples,
+                        world_id,
+                        step * required_stride + required_id,
+                        1,
+                    )
+                forbidden_id = forbidden_pair_ids[object_a, object_b]
+                if forbidden_id >= 0:
+                    wp.atomic_max(
+                        forbidden_samples,
+                        world_id,
+                        step * forbidden_stride + forbidden_id,
+                        1,
+                    )
+
+
+@wp.kernel(enable_backward=False)
+def advance_terminal_contact_step(terminal_step: wp.array(dtype=wp.int32)):
+    terminal_step[0] += 1
 
 
 @wp.kernel(enable_backward=False)
@@ -148,6 +229,8 @@ class BatchEvaluation:
     angular_terms: np.ndarray
     end_linear_speeds: np.ndarray
     end_angular_speeds: np.ndarray
+    terminal_required_contacts: np.ndarray
+    forbidden_contact_detected: np.ndarray
     position_drifts: np.ndarray
     rotation_drifts_deg: np.ndarray
     drift_terms: np.ndarray
@@ -238,10 +321,11 @@ class NewtonBatchEvaluator:
         simulated_objects: Sequence[str],
         objective_objects: Sequence[str] | None = None,
         kinematic_objects: Sequence[str] = (),
+        required_contact_pairs: Sequence[tuple[str, str]] = (),
+        forbidden_contact_pairs: Sequence[tuple[str, str]] = (),
         duration: float | None = None,
-        penetration_steps: int | None = None,
     ) -> BatchEvaluation:
-        """Compute quality, optionally checking penetration only for an initial prefix."""
+        """Compute quality and maximum penetration over the full rollout."""
         if not hypotheses:
             raise ValueError("Cannot evaluate an empty hypothesis batch")
         names = tuple(simulated_objects)
@@ -253,6 +337,24 @@ class NewtonBatchEvaluator:
         batch = self._build_batch(
             hypotheses, names, kinematic_objects=kinematic_objects
         )
+        required_pairs = self._validate_contact_pairs(
+            required_contact_pairs, batch, kind="Required"
+        )
+        forbidden_pairs = self._validate_contact_pairs(
+            forbidden_contact_pairs, batch, kind="Forbidden"
+        )
+        overlap = {frozenset(pair) for pair in required_pairs} & {
+            frozenset(pair) for pair in forbidden_pairs
+        }
+        if overlap:
+            raise ValueError("Contact pairs cannot be both required and forbidden")
+        has_contact_constraints = bool(required_pairs or forbidden_pairs)
+        if has_contact_constraints:
+            (
+                geom_object_ids,
+                required_pair_ids,
+                forbidden_pair_ids,
+            ) = self._contact_ids(batch, required_pairs, forbidden_pairs)
         dynamic_objects = tuple(name for name in names if name not in kinematic_objects)
 
         objective_indices = np.asarray([names.index(name) for name in objective_names])
@@ -338,34 +440,125 @@ class NewtonBatchEvaluator:
                 "Evaluation steps must be divisible by simulation.sim_substeps"
             )
         frames = steps // self.solver_config.sim_substeps
-        checked_steps = steps if penetration_steps is None else min(penetration_steps, steps)
-        if checked_steps < 1 or checked_steps % self.solver_config.sim_substeps != 0:
-            raise ValueError(
-                "penetration_steps must be positive and divisible by simulation.sim_substeps"
+        terminal_contact_frames = min(
+            frames,
+            math.ceil(TERMINAL_CONTACT_STEPS / self.solver_config.sim_substeps),
+        )
+        first_terminal_frame = frames - terminal_contact_frames
+        sampled_contact_steps = min(TERMINAL_CONTACT_STEPS, steps)
+        captured_contact_steps = (
+            terminal_contact_frames * self.solver_config.sim_substeps
+        )
+        initial_terminal_step = TERMINAL_CONTACT_STEPS - captured_contact_steps
+        required_stride = max(1, len(required_pairs))
+        forbidden_stride = max(1, len(forbidden_pairs))
+        required_samples_wp = (
+            wp.zeros(
+                (world_count, TERMINAL_CONTACT_STEPS * required_stride),
+                dtype=wp.int32,
+                device=self.device,
             )
-        penetration_frames = checked_steps // self.solver_config.sim_substeps
+            if has_contact_constraints
+            else None
+        )
+        forbidden_samples_wp = (
+            wp.zeros(
+                (world_count, TERMINAL_CONTACT_STEPS * forbidden_stride),
+                dtype=wp.int32,
+                device=self.device,
+            )
+            if has_contact_constraints
+            else None
+        )
+        terminal_step_wp = (
+            wp.array([initial_terminal_step], dtype=wp.int32, device=self.device)
+            if has_contact_constraints
+            else None
+        )
+        geom_object_ids_wp = (
+            wp.array(geom_object_ids, dtype=wp.int32, device=self.device)
+            if has_contact_constraints
+            else None
+        )
+        required_pair_ids_wp = (
+            wp.array(required_pair_ids, dtype=wp.int32, device=self.device)
+            if has_contact_constraints
+            else None
+        )
+        forbidden_pair_ids_wp = (
+            wp.array(forbidden_pair_ids, dtype=wp.int32, device=self.device)
+            if has_contact_constraints
+            else None
+        )
         rollout_start = time.perf_counter()
 
-        def accumulate_objective() -> None:
+        def accumulate_terminal_contacts() -> None:
+            if not has_contact_constraints:
+                return
+            assert required_samples_wp is not None
+            assert forbidden_samples_wp is not None
+            assert terminal_step_wp is not None
+            assert geom_object_ids_wp is not None
+            assert required_pair_ids_wp is not None
+            assert forbidden_pair_ids_wp is not None
+            wp.launch(
+                sample_terminal_contacts,
+                dim=contact_data.naconmax,
+                inputs=[
+                    contact_data.nacon,
+                    contact_data.contact.dist,
+                    contact_data.contact.worldid,
+                    contact_data.contact.geom,
+                    geom_object_ids_wp,
+                    required_pair_ids_wp,
+                    forbidden_pair_ids_wp,
+                    terminal_step_wp,
+                    required_stride,
+                    forbidden_stride,
+                    required_samples_wp,
+                    forbidden_samples_wp,
+                ],
+                device=self.device,
+            )
+            wp.launch(
+                advance_terminal_contact_step,
+                dim=1,
+                inputs=[terminal_step_wp],
+                device=self.device,
+            )
+
+        def accumulate_rollout() -> None:
             accumulate_motion()
             accumulate_penetration()
 
-        penetration_graph = self.capture_sim(batch, accumulate_objective)
-        motion_graph = (
-            self.capture_sim(batch, accumulate_motion)
-            if penetration_frames < frames
+        def accumulate_terminal() -> None:
+            accumulate_motion()
+            accumulate_penetration()
+            accumulate_terminal_contacts()
+
+        rollout_graph = self.capture_sim(batch, accumulate_rollout)
+        terminal_graph = (
+            self.capture_sim(batch, accumulate_terminal)
+            if has_contact_constraints
             else None
         )
+        if has_contact_constraints:
+            assert required_samples_wp is not None
+            assert forbidden_samples_wp is not None
+            assert terminal_step_wp is not None
+            required_samples_wp.zero_()
+            forbidden_samples_wp.zero_()
+            terminal_step_wp.assign(np.asarray([initial_terminal_step], dtype=np.int32))
         completed_steps = 0
         frame_duration = self.solver_config.sim_substeps * self.solver_config.dt
         for frame in range(frames):
-            checking_penetration = frame < penetration_frames
-            graph = penetration_graph if checking_penetration else motion_graph
+            checking_contacts = (
+                has_contact_constraints and frame >= first_terminal_frame
+            )
+            graph = terminal_graph if checking_contacts else rollout_graph
+            callback = accumulate_terminal if checking_contacts else accumulate_rollout
             if graph is None:
-                self.simulate(
-                    batch,
-                    accumulate_objective if checking_penetration else accumulate_motion,
-                )
+                self.simulate(batch, callback)
             else:
                 wp.capture_launch(graph)
             completed_steps += self.solver_config.sim_substeps
@@ -460,14 +653,38 @@ class NewtonBatchEvaluator:
         )
         drift_costs = drift_costs_wp.numpy().astype(np.float64)
         max_penetrations = max_penetrations_wp.numpy().astype(np.float64)
+        if has_contact_constraints:
+            assert required_samples_wp is not None
+            assert forbidden_samples_wp is not None
+            required_samples = required_samples_wp.numpy().reshape(
+                world_count, TERMINAL_CONTACT_STEPS, required_stride
+            )[:, :, : len(required_pairs)]
+            forbidden_samples = forbidden_samples_wp.numpy().reshape(
+                world_count, TERMINAL_CONTACT_STEPS, forbidden_stride
+            )[:, :, : len(forbidden_pairs)]
+            terminal_required_contacts = confirmed_terminal_contacts(
+                required_samples, len(required_pairs), sampled_contact_steps
+            )
+            terminal_forbidden_contacts = confirmed_terminal_contacts(
+                forbidden_samples, len(forbidden_pairs), sampled_contact_steps
+            )
+            forbidden_contact_detected = np.any(terminal_forbidden_contacts, axis=1)
+        else:
+            terminal_required_contacts = np.empty((world_count, 0), dtype=bool)
+            forbidden_contact_detected = np.zeros(world_count, dtype=bool)
         total_costs = motion_costs + self.objective_config.drift_weight * drift_costs
         qualities = 1.0 / (1.0 + total_costs)
+        qualities = np.where(np.isfinite(qualities), qualities, 0.0)
         penetration_feasible = np.isfinite(max_penetrations) & (
             max_penetrations <= self.objective_config.max_penetration
         )
-        qualities = np.where(
-            penetration_feasible & np.isfinite(qualities), qualities, 0.0
+        required_contact_feasible = np.all(terminal_required_contacts, axis=1)
+        feasible = (
+            penetration_feasible
+            & required_contact_feasible
+            & ~forbidden_contact_detected
         )
+        qualities = np.where(feasible, qualities, 0.0)
         motion_costs = np.where(np.isfinite(motion_costs), motion_costs, np.inf)
         drift_costs = np.where(np.isfinite(drift_costs), drift_costs, np.inf)
         evaluation = BatchEvaluation(
@@ -480,6 +697,8 @@ class NewtonBatchEvaluator:
             angular_terms=angular_terms,
             end_linear_speeds=end_linear_speeds_wp.numpy().astype(np.float64),
             end_angular_speeds=end_angular_speeds_wp.numpy().astype(np.float64),
+            terminal_required_contacts=terminal_required_contacts,
+            forbidden_contact_detected=forbidden_contact_detected,
             position_drifts=position_drifts_wp.numpy().astype(np.float64),
             rotation_drifts_deg=np.rad2deg(
                 rotation_drifts_wp.numpy().astype(np.float64)
@@ -487,8 +706,8 @@ class NewtonBatchEvaluator:
             drift_terms=drift_terms_wp.numpy().astype(np.float64),
             settled_poses=self._extract_poses(batch, names),
         )
-        penetration_graph = None
-        motion_graph = None
+        rollout_graph = None
+        terminal_graph = None
         batch = None
         return evaluation
 
@@ -512,6 +731,73 @@ class NewtonBatchEvaluator:
             dtype=np.int64,
         )
         return np.isin(geom_to_shape, dynamic_shape_ids).astype(np.int32)
+
+    @staticmethod
+    def _validate_contact_pairs(
+        pairs: Sequence[tuple[str, str]],
+        batch: _SimulationBatch,
+        *,
+        kind: str,
+    ) -> tuple[tuple[str, str], ...]:
+        collision_objects = set(batch.shape_ids[0])
+        validated = []
+        seen = set()
+        for pair in pairs:
+            if len(pair) != 2 or pair[0] == pair[1]:
+                raise ValueError(
+                    f"{kind} contact pair must contain two distinct objects: {pair}"
+                )
+            missing = set(pair) - collision_objects
+            if missing:
+                raise ValueError(
+                    f"{kind} contact objects are not simulated: {sorted(missing)}"
+                )
+            key = frozenset(pair)
+            if key not in seen:
+                validated.append(tuple(pair))
+                seen.add(key)
+        return tuple(validated)
+
+    @staticmethod
+    def _contact_ids(
+        batch: _SimulationBatch,
+        required_pairs: tuple[tuple[str, str], ...],
+        forbidden_pairs: tuple[tuple[str, str], ...],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        geom_to_shape = batch.solver.mjc_geom_to_newton_shape
+        if geom_to_shape is None:
+            raise RuntimeError("MuJoCo Warp geometry mapping is unavailable")
+        mapping = geom_to_shape.numpy()
+        object_names = tuple(batch.shape_ids[0])
+        object_ids = {name: index for index, name in enumerate(object_names)}
+        largest_shape_id = max(
+            shape_id
+            for world_shapes in batch.shape_ids
+            for shape_ids in world_shapes.values()
+            for shape_id in shape_ids
+        )
+        shape_object_ids = np.full(largest_shape_id + 1, -1, dtype=np.int32)
+        for world_shapes in batch.shape_ids:
+            for name, shape_ids in world_shapes.items():
+                shape_object_ids[np.asarray(shape_ids, dtype=np.int64)] = object_ids[
+                    name
+                ]
+        geom_object_ids = np.full(mapping.shape, -1, dtype=np.int32)
+        collision_geoms = (mapping >= 0) & (mapping < len(shape_object_ids))
+        geom_object_ids[collision_geoms] = shape_object_ids[mapping[collision_geoms]]
+
+        lookup_shape = (len(object_names), len(object_names))
+        required_pair_ids = np.full(lookup_shape, -1, dtype=np.int32)
+        forbidden_pair_ids = np.full(lookup_shape, -1, dtype=np.int32)
+        for pair_id, (first, second) in enumerate(required_pairs):
+            first_id, second_id = object_ids[first], object_ids[second]
+            required_pair_ids[first_id, second_id] = pair_id
+            required_pair_ids[second_id, first_id] = pair_id
+        for pair_id, (first, second) in enumerate(forbidden_pairs):
+            first_id, second_id = object_ids[first], object_ids[second]
+            forbidden_pair_ids[first_id, second_id] = pair_id
+            forbidden_pair_ids[second_id, first_id] = pair_id
+        return geom_object_ids, required_pair_ids, forbidden_pair_ids
 
     def _build_batch(
         self,
@@ -636,8 +922,8 @@ class NewtonBatchEvaluator:
     ) -> newton.ModelBuilder.ShapeConfig:
         return newton.ModelBuilder.ShapeConfig(
             density=0.0,
-            ke = self.shape_config.ke,
-            kd = self.shape_config.kd,
+            ke=self.shape_config.ke,
+            kd=self.shape_config.kd,
             mu=self.shape_config.friction,
             restitution=self.shape_config.restitution,
             margin=self.shape_config.margin,
