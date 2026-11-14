@@ -58,16 +58,22 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
 def main() -> None:
     args = parse_args()
     config = apply_overrides(load_config(args.config), args)
+    output_dir = args.output.expanduser().resolve()
     viewer = None
     if args.render:
         from sim_newton_world.src.viewer import LimitedWorldViewerGL
 
         viewer = LimitedWorldViewerGL(visible_world_limit=args.visible_worlds)
 
-    sampler = QD_Sampling(config, repository=REPOSITORY, viewer=viewer)
+    sampler = QD_Sampling(
+        config,
+        repository=REPOSITORY,
+        viewer=viewer,
+        visualization_output_dir=output_dir / "visualization",
+    )
     try:
         validated = sampler.sample()
-        output = sampler.save(args.output)
+        output = sampler.save(output_dir)
     finally:
         if viewer is not None:
             viewer.close()

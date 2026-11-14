@@ -186,24 +186,6 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             rtol=1e-5,
             atol=1e-6,
         )
-        np.testing.assert_allclose(
-            eager.end_penetrations,
-            graph.end_penetrations,
-            rtol=1e-5,
-            atol=1e-6,
-        )
-        np.testing.assert_allclose(
-            eager.end_linear_speeds,
-            graph.end_linear_speeds,
-            rtol=1e-5,
-            atol=1e-6,
-        )
-        np.testing.assert_allclose(
-            eager.end_angular_speeds,
-            graph.end_angular_speeds,
-            rtol=1e-5,
-            atol=1e-6,
-        )
         np.testing.assert_array_equal(
             eager.terminal_required_contacts, graph.terminal_required_contacts
         )
@@ -376,12 +358,6 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             rtol=1e-5,
             atol=1e-6,
         )
-        np.testing.assert_allclose(
-            graph_evaluation.end_penetrations,
-            evaluation.end_penetrations,
-            rtol=1e-5,
-            atol=1e-6,
-        )
         self.assertEqual(evaluation.qualities[0], 0.0)
 
     def test_contact_mapping_includes_every_collision_object_and_plane(self) -> None:
@@ -415,9 +391,8 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             if call.args and call.args[0] is accumulate_max_penetration
         ]
         rollout_steps = 2 * self.sampler.solver_config.sim_substeps
-        # One launch per rollout substep updates the constraint metric. The final
-        # launch records rollout-end penetration exclusively for feedback admission.
-        self.assertEqual(len(penetration_launches), rollout_steps + 1)
+        # One launch per rollout substep updates the quality constraint metric.
+        self.assertEqual(len(penetration_launches), rollout_steps)
 
     def test_contacts_are_sampled_only_for_last_ten_substeps(self) -> None:
         evaluator = self.evaluator(False)

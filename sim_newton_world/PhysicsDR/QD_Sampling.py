@@ -15,6 +15,7 @@ from ribs.archives import GridArchive
 from ribs.emitters import EvolutionStrategyEmitter, IsoLineEmitter
 from ribs.schedulers import BanditScheduler
 
+from .HypothesisReplayVisualizer import HypothesisReplayVisualizer
 from .PhysicsFeedbackEmitter import PhysicsFeedbackEmitter
 from .PhysicsFeedbackManager import PhysicsFeedbackManager
 from .core import (
@@ -36,6 +37,7 @@ from .core import (
     SolverConfig,
     StagePlan,
     ValidationConfig,
+    VisualizationConfig,
     WorldHypothesis,
 )
 from .simulation import BatchEvaluation, NewtonBatchEvaluator, ValidationResult
@@ -65,11 +67,8 @@ class EvaluationRecord:
     motion_cost: float
     drift_cost: float
     max_penetration: float
-    end_penetration: float
     linear_terms: dict[str, float]
     angular_terms: dict[str, float]
-    end_linear_speeds: dict[str, float]
-    end_angular_speeds: dict[str, float]
     terminal_required_contacts: dict[str, bool]
     forbidden_contact_detected: bool
     position_drifts: dict[str, float]
@@ -95,11 +94,8 @@ class EvaluationRecord:
             "motion_cost": self.motion_cost,
             "drift_cost": self.drift_cost,
             "max_penetration": self.max_penetration,
-            "end_penetration": self.end_penetration,
             "linear_terms": self.linear_terms,
             "angular_terms": self.angular_terms,
-            "end_linear_speeds": self.end_linear_speeds,
-            "end_angular_speeds": self.end_angular_speeds,
             "terminal_required_contacts": self.terminal_required_contacts,
             "forbidden_contact_detected": self.forbidden_contact_detected,
             "position_drifts": self.position_drifts,
@@ -145,6 +141,7 @@ class QD_Sampling:
         repository: str | Path | None = None,
         viewer=None,
         geometry_provider: GeometryProvider | None = None,
+        visualization_output_dir: str | Path | None = None,
     ):
         self.config = config
         self.repository = (
@@ -169,6 +166,23 @@ class QD_Sampling:
         self.qd_config = QDConfig.from_mapping(config.get("qd", {}))
         self.validation_config = ValidationConfig.from_mapping(
             config.get("validation", {})
+        )
+        self.visualization_config = VisualizationConfig.from_mapping(
+            config.get("visualization", {})
+        )
+        if (
+            self.visualization_config.enabled
+            and self.visualization_config.source == "physics_feedback_ask"
+            and not self.qd_config.physics_feedback.enabled
+        ):
+            raise ValueError(
+                "visualization.source=physics_feedback_ask requires "
+                "qd.physics_feedback.enabled"
+            )
+        self.visualization_output_dir = (
+            Path(visualization_output_dir).expanduser().resolve()
+            if visualization_output_dir is not None
+            else self.repository / "outputs/initial_archive/visualization"
         )
         self.rng = np.random.default_rng(self.qd_config.seed)
 
@@ -215,6 +229,7 @@ class QD_Sampling:
         self.validation_results: dict[int, ValidationResult] = {}
         self.validated_composite_ids: list[int] = []
         self._next_record_id = 0
+        self._visualizer: HypothesisReplayVisualizer | None = None
 
     def sample(self) -> list[WorldHypothesis]:
         """Run independent graph stages, compose elites, then validate."""
@@ -225,11 +240,22 @@ class QD_Sampling:
         self.validated_composite_ids.clear()
         self._next_record_id = 0
 
-        for plan in self.scene_graph.stages:
-            result = self._sample_stage(plan)
-            self.stage_results.append(result)
-            if not self._elite_records(result.archive):
-                raise RuntimeError(f"{plan.name} produced no archive elites")
+        try:
+            if self.visualization_config.enabled:
+                self._visualizer = HypothesisReplayVisualizer(
+                    self.evaluator,
+                    self.visualization_config,
+                    self.visualization_output_dir,
+                )
+            for plan in self.scene_graph.stages:
+                result = self._sample_stage(plan)
+                self.stage_results.append(result)
+                if not self._elite_records(result.archive):
+                    raise RuntimeError(f"{plan.name} produced no archive elites")
+        finally:
+            if self._visualizer is not None:
+                self._visualizer.close()
+                self._visualizer = None
 
         self._compose_stage_elites()
         if self.validation_config.enabled:
@@ -439,6 +465,9 @@ class QD_Sampling:
         for iteration in range(self.qd_config.iterations):
             emitter_start = time.perf_counter()
             solutions = np.asarray(scheduler.ask())
+            feedback_candidate_indices = self._physics_feedback_candidate_indices(
+                emitters, len(solutions)
+            )
             emitter_elapsed = time.perf_counter() - emitter_start
             hypotheses = []
             measures = []
@@ -473,7 +502,6 @@ class QD_Sampling:
                     motion_cost=float(evaluation.motion_costs[index]),
                     drift_cost=float(evaluation.drift_costs[index]),
                     max_penetration=float(evaluation.max_penetrations[index]),
-                    end_penetration=float(evaluation.end_penetrations[index]),
                     linear_terms={
                         name: float(value)
                         for name, value in zip(
@@ -484,18 +512,6 @@ class QD_Sampling:
                         name: float(value)
                         for name, value in zip(
                             objective_objects, evaluation.angular_terms[index]
-                        )
-                    },
-                    end_linear_speeds={
-                        name: float(value)
-                        for name, value in zip(
-                            objective_objects, evaluation.end_linear_speeds[index]
-                        )
-                    },
-                    end_angular_speeds={
-                        name: float(value)
-                        for name, value in zip(
-                            objective_objects, evaluation.end_angular_speeds[index]
                         )
                     },
                     terminal_required_contacts={
@@ -536,25 +552,22 @@ class QD_Sampling:
                 measures_array,
                 record_id=record_ids,
             )
+            if self._visualizer is not None:
+                self._visualizer.visualize_iteration(
+                    stage_name=f"stage_{plan.index + 1}",
+                    iteration=iteration + 1,
+                    archive=archive,
+                    records=self.records,
+                    feedback_hypotheses=[
+                        hypotheses[index] for index in feedback_candidate_indices
+                    ],
+                    feedback_objectives=evaluation.qualities[
+                        feedback_candidate_indices
+                    ],
+                    simulated_objects=simulated_objects,
+                    kinematic_objects=kinematic_objects,
+                )
             if physics_emitters:
-                # debug only
-                linear = np.max(evaluation.end_linear_speeds, axis=1)
-                angular = np.max(evaluation.end_angular_speeds, axis=1)
-
-                for name, values in [
-                    ("linear", linear),
-                    ("angular", angular),
-                ]:
-                    values = values[np.isfinite(values)]
-                    if len(values):
-                        print(
-                            f"[feedback_{name}] "
-                            f"p50={np.percentile(values, 50):.4f}, "
-                            f"p75={np.percentile(values, 75):.4f}, "
-                            f"p90={np.percentile(values, 90):.4f}"
-                        )
-                # debug only
-
                 feedback_solutions, feedback_objectives, feedback_stats = (
                     self._collect_physics_feedback(codec, plan, hypotheses, evaluation)
                 )
@@ -566,14 +579,6 @@ class QD_Sampling:
                     "[physics_feedback] "
                     f"collected={feedback_stats['collected']} "
                     f"accepted={feedback_stats['accepted']} "
-                    f"rejected_penetration="
-                    f"{feedback_stats['rejected_penetration']} "
-                    f"rejected_required_contact="
-                    f"{feedback_stats['rejected_required_contact']} "
-                    f"rejected_forbidden_contact="
-                    f"{feedback_stats['rejected_forbidden_contact']} "
-                    f"rejected_velocity={feedback_stats['rejected_velocity']} "
-                    f"rejected_bounds={feedback_stats['rejected_bounds']} "
                     f"rejected_nonfinite={feedback_stats['rejected_nonfinite']} "
                     f"pool_size={feedback_manager.pool_size}",
                     flush=True,
@@ -639,43 +644,19 @@ class QD_Sampling:
         stats = {
             "collected": len(hypotheses),
             "accepted": 0,
-            "rejected_penetration": 0,
-            "rejected_required_contact": 0,
-            "rejected_forbidden_contact": 0,
-            "rejected_velocity": 0,
-            "rejected_bounds": 0,
             "rejected_nonfinite": 0,
         }
         accepted_solutions = []
         accepted_objectives = []
-        feedback = self.qd_config.physics_feedback
 
         for index, sampled_hypothesis in enumerate(hypotheses):
-            end_penetration = evaluation.end_penetrations[index]
-            linear_speeds = evaluation.end_linear_speeds[index]
-            angular_speeds = evaluation.end_angular_speeds[index]
+            objective = evaluation.qualities[index]
             settled = [evaluation.settled_poses[index][name] for name in plan.unit]
             if not (
-                np.isfinite(end_penetration)
-                and np.all(np.isfinite(linear_speeds))
-                and np.all(np.isfinite(angular_speeds))
+                np.isfinite(objective)
                 and all(np.all(np.isfinite(pose)) for pose in settled)
             ):
                 stats["rejected_nonfinite"] += 1
-                continue
-            if end_penetration > self.objective_config.max_penetration:
-                stats["rejected_penetration"] += 1
-                continue
-            if not np.all(evaluation.terminal_required_contacts[index]):
-                stats["rejected_required_contact"] += 1
-                continue
-            if evaluation.forbidden_contact_detected[index]:
-                stats["rejected_forbidden_contact"] += 1
-                continue
-            if np.any(linear_speeds > feedback.max_linear_speed) or np.any(
-                angular_speeds > feedback.max_angular_speed
-            ):
-                stats["rejected_velocity"] += 1
                 continue
 
             # Preserve all conditioned objects exactly as sampled and replace only
@@ -691,12 +672,9 @@ class QD_Sampling:
             if not np.all(np.isfinite(solution)):
                 stats["rejected_nonfinite"] += 1
                 continue
-            if np.any(solution < -1.0) or np.any(solution > 1.0):
-                stats["rejected_bounds"] += 1
-                continue
 
             accepted_solutions.append(solution)
-            accepted_objectives.append(float(evaluation.qualities[index]))
+            accepted_objectives.append(float(objective))
             stats["accepted"] += 1
 
         solutions = np.asarray(accepted_solutions, dtype=np.float64).reshape(
@@ -841,6 +819,24 @@ class QD_Sampling:
             reverse=True,
         )
         return [self.records[int(record_id)] for record_id, _ in pairs]
+
+    @staticmethod
+    def _physics_feedback_candidate_indices(
+        emitters: list[Any], solution_count: int
+    ) -> np.ndarray:
+        """Map scheduler output rows back to PhysicsFeedbackEmitter.ask()."""
+        indices = []
+        offset = 0
+        for emitter in emitters:
+            emitted = int(emitter.batch_size)
+            if isinstance(emitter, PhysicsFeedbackEmitter):
+                indices.extend(range(offset, offset + emitted))
+            offset += emitted
+        if offset != solution_count:
+            raise RuntimeError(
+                "Emitter batch sizes do not match BanditScheduler.ask() output"
+            )
+        return np.asarray(indices, dtype=np.int64)
 
     def _simulated_objects(self, plan: StagePlan) -> tuple[str, ...]:
         active = set(plan.unit) | {

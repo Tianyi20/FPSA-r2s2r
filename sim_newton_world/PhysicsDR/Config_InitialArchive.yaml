@@ -23,6 +23,7 @@ shape:
   density: 500.0
   ke: 2500.0
   kd: 400.0
+  kf: 1.0e3
   restitution: 0.0
   margin: 0.0
   gap: 0.001
@@ -38,11 +39,11 @@ simulation:
   sim_substeps: 10
   duration: 0.5
   gravity: [0.0, 0.0, -9.81]
-  iterations: 40
+  iterations: 60
   line_search_iterations: 100
   nconmax: 1000
   njmax: 2000
-  impratio: 10.0
+  impratio: 50.0
 
 objective:
   linear_scale_default: 0.1 # 线速度归一化尺度
@@ -77,9 +78,6 @@ qd:
   physics_feedback:
     enabled: true
     sigma: 0.05
-    # speed threshold for physics feedback emitter
-    max_linear_speed: 0.1
-    max_angular_speed: 0.8
   early_stop:
     enabled: true
     top_k: 16
@@ -94,3 +92,11 @@ validation:
   batch_size: 512
   top_k_per_stage: 64
   quality_threshold: 0.8
+
+visualization:
+  enabled: true
+  source: archive_top_elites  # archive_top_elites | physics_feedback_ask
+  top_k: 10
+  headless: true
+  video_fps: 60
+  save_video: true

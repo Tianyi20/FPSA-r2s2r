@@ -100,6 +100,7 @@ class ShapeConfig:
     density: float = 500.0
     ke: float = 2500.0
     kd: float = 100.0
+    kf: float = 1000.0
     restitution: float = 0.0
     margin: float = 0.0
     gap: float = 0.001
@@ -113,6 +114,7 @@ class ShapeConfig:
             density=float(data.get("density", 500.0)),
             ke=float(data.get("ke", 2500.0)),
             kd=float(data.get("kd", 100.0)),
+            kf=float(data.get("kf", 1000.0)),
             restitution=float(data.get("restitution", 0.0)),
             margin=float(data.get("margin", 0.0)),
             gap=float(data.get("gap", 0.001)),
@@ -256,36 +258,19 @@ class QDEarlyStopConfig:
 class PhysicsFeedbackConfig:
     enabled: bool = False
     sigma: float = 0.05
-    max_linear_speed: float = 0.03
-    max_angular_speed: float = 0.2
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "PhysicsFeedbackConfig":
-        allowed = {
-            "enabled",
-            "sigma",
-            "max_linear_speed",
-            "max_angular_speed",
-        }
+        allowed = {"enabled", "sigma"}
         unknown = set(data) - allowed
         if unknown:
             raise ValueError(f"Unknown qd.physics_feedback fields: {sorted(unknown)}")
         config = cls(
             enabled=bool(data.get("enabled", False)),
             sigma=float(data.get("sigma", 0.05)),
-            max_linear_speed=float(data.get("max_linear_speed", 0.03)),
-            max_angular_speed=float(data.get("max_angular_speed", 0.2)),
         )
-        positive = {
-            "sigma": config.sigma,
-            "max_linear_speed": config.max_linear_speed,
-            "max_angular_speed": config.max_angular_speed,
-        }
-        for name, value in positive.items():
-            if not np.isfinite(value) or value <= 0.0:
-                raise ValueError(
-                    f"qd.physics_feedback.{name} must be finite and positive"
-                )
+        if not np.isfinite(config.sigma) or config.sigma <= 0.0:
+            raise ValueError("qd.physics_feedback.sigma must be finite and positive")
         return config
 
 
@@ -446,6 +431,57 @@ class ValidationConfig:
             raise ValueError(
                 "validation.quality_threshold must be greater than 0 and at most 1"
             )
+        return config
+
+
+@dataclass(frozen=True)
+class VisualizationConfig:
+    enabled: bool = False
+    source: str = "archive_top_elites"
+    top_k: int = 10
+    headless: bool = True
+    video_fps: int = 30
+    save_video: bool = True
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "VisualizationConfig":
+        allowed = {
+            "enabled",
+            "source",
+            "top_k",
+            "headless",
+            "video_fps",
+            "save_video",
+        }
+        unknown = set(data) - allowed
+        if unknown:
+            raise ValueError(f"Unknown visualization fields: {sorted(unknown)}")
+
+        source = str(data.get("source", "archive_top_elites"))
+        source_aliases = {
+            "archive_top": "archive_top_elites",
+            "archive_top10": "archive_top_elites",
+            "archive_top_elites": "archive_top_elites",
+            "physics_feedback_ask": "physics_feedback_ask",
+        }
+        if source not in source_aliases:
+            raise ValueError(
+                "visualization.source must be archive_top_elites or "
+                "physics_feedback_ask"
+            )
+
+        config = cls(
+            enabled=bool(data.get("enabled", False)),
+            source=source_aliases[source],
+            top_k=int(data.get("top_k", 10)),
+            headless=bool(data.get("headless", True)),
+            video_fps=int(data.get("video_fps", 30)),
+            save_video=bool(data.get("save_video", True)),
+        )
+        if config.top_k < 1:
+            raise ValueError("visualization.top_k must be positive")
+        if config.video_fps < 1:
+            raise ValueError("visualization.video_fps must be positive")
         return config
 
 

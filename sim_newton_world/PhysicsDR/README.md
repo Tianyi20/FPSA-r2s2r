@@ -226,6 +226,45 @@ stage stops after `patience` consecutive rounds. This changes only the number
 of CMA-ME iterations executed and does not alter archive insertion, descriptor
 calculation, stage composition, or physics validation.
 
+### Per-iteration hypothesis replay visualization
+
+QD evaluation does not attach a renderer unless the existing `--render` debug
+flag is explicitly supplied. After each `scheduler.tell()`, the independent
+`HypothesisReplayVisualizer` can select a small replay batch from either the
+updated archive or the current iteration's `PhysicsFeedbackEmitter.ask()`
+candidates:
+
+```yaml
+visualization:
+  enabled: true
+  source: archive_top_elites  # archive_top_elites | physics_feedback_ask
+  top_k: 10
+  headless: true
+  video_fps: 30
+  save_video: true
+```
+
+`archive_top_elites` selects the highest-objective current archive records.
+`physics_feedback_ask` ranks only the candidates emitted by physics-feedback
+emitters in the current iteration by their just-computed objective. The replay
+starts again from each selected sampled pose, uses a separate Newton batch and
+the same mesh, solver, and body construction as evaluation, and never feeds
+its state back into the scheduler, archive, feedback manager, or validation.
+
+One ViewerGL instance lays out the selected worlds in a square grid. Frames are
+sampled over the complete settling rollout, captured at `video_fps`, and saved
+under the run output directory:
+
+```text
+visualization/
+├── stage_1/
+│   ├── iteration_0001.mp4
+│   └── ...
+└── stage_2/
+    ├── iteration_0001.mp4
+    └── ...
+```
+
 ### Physics validation boundary
 
 Physics validation is a separate post-hoc pass. It never changes QD quality,

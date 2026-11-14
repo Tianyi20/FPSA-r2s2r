@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 from ribs.archives import GridArchive
@@ -12,6 +13,7 @@ from sim_newton_world.PhysicsDR.PhysicsFeedbackEmitter import (
 from sim_newton_world.PhysicsDR.PhysicsFeedbackManager import (
     PhysicsFeedbackManager,
 )
+from sim_newton_world.PhysicsDR.QD_Sampling import QD_Sampling
 
 
 class PhysicsFeedbackTests(unittest.TestCase):
@@ -84,7 +86,9 @@ class PhysicsFeedbackTests(unittest.TestCase):
         feedback = np.arange(120, dtype=np.float64).reshape(20, 6) / 100.0 - 0.6
         manager.update_feedback(feedback, np.arange(20, dtype=np.float64))
         emitter = self._emitter(manager)
-        emitter._mutate_with_rejection = lambda center: center + 0.001
+        emitter._mutate_with_rejection = (
+            lambda center, _objective: center + 0.001
+        )
 
         candidates = emitter.ask()
         expected_direct = feedback[::-1][:16]
@@ -97,7 +101,9 @@ class PhysicsFeedbackTests(unittest.TestCase):
         feedback = np.asarray([[-0.5] * 6, [0.0] * 6, [0.5] * 6])
         manager.update_feedback(feedback, np.asarray([1.0, 3.0, 2.0]))
         emitter = self._emitter(manager)
-        emitter._mutate_with_rejection = lambda center: center + 0.001
+        emitter._mutate_with_rejection = (
+            lambda center, _objective: center + 0.001
+        )
 
         candidates = emitter.ask()
         expected_direct = feedback[[1, 2, 0]]
@@ -119,8 +125,12 @@ class PhysicsFeedbackTests(unittest.TestCase):
         manager.update_feedback(feedback, np.arange(16, dtype=np.float64))
         first = self._emitter(manager, seed=1)
         second = self._emitter(manager, seed=2)
-        first._mutate_with_rejection = lambda center: center + 0.001
-        second._mutate_with_rejection = lambda center: center + 0.001
+        first._mutate_with_rejection = (
+            lambda center, _objective: center + 0.001
+        )
+        second._mutate_with_rejection = (
+            lambda center, _objective: center + 0.001
+        )
 
         first_candidates = first.ask()
         second_candidates = second.ask()
@@ -151,6 +161,63 @@ class PhysicsFeedbackTests(unittest.TestCase):
         np.testing.assert_array_equal(first_candidates, second_candidates)
         self.assertTrue(np.all(first_candidates >= -1.0))
         self.assertTrue(np.all(first_candidates <= 1.0))
+
+    def test_out_of_bounds_seed_is_only_emitted_as_bounded_mutation(self) -> None:
+        manager = PhysicsFeedbackManager(6)
+        seed = np.asarray([[1.2] * 6])
+        manager.update_feedback(seed, np.asarray([0.8]))
+        emitter = self._emitter(manager)
+        mutations = []
+
+        def bounded_mutation(center: np.ndarray, objective: float) -> np.ndarray:
+            mutations.append((center.copy(), objective))
+            return np.zeros(6)
+
+        emitter._mutate_with_rejection = bounded_mutation
+
+        candidates = emitter.ask()
+
+        np.testing.assert_array_equal(candidates, np.zeros((32, 6)))
+        self.assertEqual(len(mutations), 32)
+        for center, objective in mutations:
+            np.testing.assert_array_equal(center, seed[0])
+            self.assertEqual(objective, 0.8)
+
+    def test_nonzero_objective_expands_sigma_after_rejection_misses(self) -> None:
+        emitter = self._emitter()
+        scales = []
+
+        def normal(*, loc: float, scale: float, size: int) -> np.ndarray:
+            scales.append(scale)
+            if scale == emitter._sigma:
+                return np.zeros(size)
+            return np.full(size, -0.3)
+
+        emitter._rng = SimpleNamespace(
+            normal=normal,
+            uniform=lambda lower, upper: np.zeros(6),
+        )
+
+        candidate = emitter._mutate_with_rejection(np.full(6, 1.2), 0.8)
+
+        np.testing.assert_allclose(candidate, 0.9)
+        self.assertEqual(scales[: emitter.MUTATION_ATTEMPTS_PER_SCALE], [0.05] * 128)
+        self.assertGreater(scales[-1], emitter._sigma)
+
+    def test_zero_objective_uses_uniform_candidate_without_gaussian_retry(self) -> None:
+        emitter = self._emitter()
+
+        def unexpected_normal(**_kwargs) -> np.ndarray:
+            self.fail("zero-objective seed should not use Gaussian mutation")
+
+        emitter._rng = SimpleNamespace(
+            normal=unexpected_normal,
+            uniform=lambda lower, upper: (lower + upper) / 2.0,
+        )
+
+        candidate = emitter._mutate_with_rejection(np.full(6, 1.2), 0.0)
+
+        np.testing.assert_array_equal(candidate, np.zeros(6))
 
     def test_supports_pose_dimensions(self) -> None:
         for solution_dim in (6, 12, 18):
@@ -206,6 +273,18 @@ class PhysicsFeedbackTests(unittest.TestCase):
 
         np.testing.assert_array_equal(candidates[:16], feedback[::-1][:16])
         np.testing.assert_array_equal(candidates[32:48], feedback[::-1][16:32])
+
+    def test_scheduler_rows_map_to_physics_feedback_ask_batches(self) -> None:
+        feedback = object.__new__(PhysicsFeedbackEmitter)
+        emitters = [
+            SimpleNamespace(batch_size=3),
+            feedback,
+            SimpleNamespace(batch_size=2),
+        ]
+
+        indices = QD_Sampling._physics_feedback_candidate_indices(emitters, 37)
+
+        np.testing.assert_array_equal(indices, np.arange(3, 35))
 
 
 if __name__ == "__main__":

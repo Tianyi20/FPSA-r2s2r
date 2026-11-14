@@ -367,29 +367,20 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                 "physics_feedback": {
                     "enabled": True,
                     "sigma": 0.04,
-                    "max_linear_speed": 0.02,
-                    "max_angular_speed": 0.1,
                 },
             }
         )
         self.assertTrue(config.physics_feedback.enabled)
         self.assertEqual(config.physics_feedback.sigma, 0.04)
 
-    def test_feedback_admission_uses_terminal_metrics_without_quality_gate(
+    def test_feedback_admission_rejects_only_nonfinite(
         self,
     ) -> None:
         codec = HypothesisCodec(self.plan, self.assets, self.bounds)
         sampler = object.__new__(QD_Sampling)
-        sampler.objective_config = SimpleNamespace(max_penetration=0.002)
-        sampler.qd_config = SimpleNamespace(
-            physics_feedback=SimpleNamespace(
-                max_linear_speed=0.03,
-                max_angular_speed=0.2,
-            )
-        )
-        hypotheses = [codec.decode(np.zeros(6)) for _ in range(7)]
+        hypotheses = [codec.decode(np.zeros(6)) for _ in range(8)]
         settled = []
-        normalized_x = (0.2, 0.2, 0.2, 1.2, 0.2, 0.2, 0.2)
+        normalized_x = (0.2, 0.2, 0.2, 1.2, 0.2, 0.2, 0.2, 0.2)
         for value in normalized_x:
             pose = self.nominal.copy()
             pose[:3, 3] += self.nominal[:3, :3] @ np.asarray(
@@ -398,19 +389,14 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             settled.append({"object": pose})
         settled[4]["object"] = np.full((4, 4), np.nan)
         evaluation = SimpleNamespace(
-            qualities=np.asarray([0.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4]),
-            end_penetrations=np.asarray(
-                [0.001, 0.003, 0.001, 0.001, 0.001, 0.001, 0.001]
+            qualities=np.asarray(
+                [0.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, np.inf]
             ),
-            end_linear_speeds=np.asarray(
-                [[0.01], [0.01], [0.04], [0.01], [0.01], [0.01], [0.01]]
-            ),
-            end_angular_speeds=np.asarray([[0.1]] * 7),
             terminal_required_contacts=np.asarray(
-                [[True], [True], [True], [True], [True], [False], [True]]
+                [[True], [True], [True], [True], [True], [False], [True], [True]]
             ),
             forbidden_contact_detected=np.asarray(
-                [False, False, False, False, False, False, True]
+                [False, False, False, False, False, False, True, False]
             ),
             settled_poses=tuple(settled),
         )
@@ -419,16 +405,20 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             codec, self.plan, hypotheses, evaluation
         )
 
-        self.assertEqual(stats["accepted"], 1)
-        self.assertEqual(stats["rejected_penetration"], 1)
-        self.assertEqual(stats["rejected_required_contact"], 1)
-        self.assertEqual(stats["rejected_forbidden_contact"], 1)
-        self.assertEqual(stats["rejected_velocity"], 1)
-        self.assertEqual(stats["rejected_bounds"], 1)
-        self.assertEqual(stats["rejected_nonfinite"], 1)
-        np.testing.assert_allclose(solutions[0], (0.2, 0, 0, 0, 0, 0), atol=1.0e-12)
+        self.assertEqual(
+            stats,
+            {
+                "collected": 8,
+                "accepted": 6,
+                "rejected_nonfinite": 2,
+            },
+        )
+        np.testing.assert_allclose(solutions[:, 0], (0.2, 0.2, 0.2, 1.2, 0.2, 0.2))
+        np.testing.assert_allclose(solutions[:, 1:], 0.0, atol=1.0e-12)
         # A zero objective remains admissible; objective is only seed-ranking data.
-        np.testing.assert_array_equal(objectives, np.asarray([0.0]))
+        np.testing.assert_array_equal(
+            objectives, np.asarray([0.0, 0.9, 0.8, 0.7, 0.5, 0.4])
+        )
 
     def test_objective_diagnostics_report_shapes_and_physical_ranges(self) -> None:
         sampler = object.__new__(QD_Sampling)
