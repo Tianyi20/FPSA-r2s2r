@@ -26,12 +26,24 @@ class PhysicsFeedbackEmitter(EmitterBase):
         manager: PhysicsFeedbackManager,
         bounds: Collection[tuple[float, float]],
         sigma: float = 0.05,
+        bound_slack: float = 0.0,
         seed: int | None = None,
     ) -> None:
+        nominal_bounds = np.asarray(tuple(bounds), dtype=np.float64)
+        if nominal_bounds.shape != (manager.solution_dim, 2):
+            raise ValueError(
+                f"Expected {manager.solution_dim} bounds, got {nominal_bounds.shape}"
+            )
+        if not np.isfinite(bound_slack) or bound_slack < 0.0:
+            raise ValueError("bound_slack must be finite and non-negative")
+        half_width = 0.5 * (nominal_bounds[:, 1] - nominal_bounds[:, 0])
+        expanded_bounds = nominal_bounds.copy()
+        expanded_bounds[:, 0] -= bound_slack * half_width
+        expanded_bounds[:, 1] += bound_slack * half_width
         super().__init__(
             archive,
             solution_dim=manager.solution_dim,
-            bounds=bounds,
+            bounds=expanded_bounds,
             lower_bounds=None,
             upper_bounds=None,
         )
@@ -45,6 +57,8 @@ class PhysicsFeedbackEmitter(EmitterBase):
 
         self._manager = manager
         self._sigma = float(sigma)
+        self._nominal_lower_bounds = nominal_bounds[:, 0].copy()
+        self._nominal_upper_bounds = nominal_bounds[:, 1].copy()
         self._rng = np.random.default_rng(seed)
 
     @property
@@ -56,8 +70,8 @@ class PhysicsFeedbackEmitter(EmitterBase):
         mutation_pool = self._manager.mutation_pool
         if not len(mutation_pool):
             return self._rng.uniform(
-                self.lower_bounds,
-                self.upper_bounds,
+                self._nominal_lower_bounds,
+                self._nominal_upper_bounds,
                 size=(self.batch_size, self.solution_dim),
             ).astype(dtype, copy=False)
 
@@ -139,4 +153,6 @@ class PhysicsFeedbackEmitter(EmitterBase):
         return self._uniform_candidate()
 
     def _uniform_candidate(self) -> np.ndarray:
-        return self._rng.uniform(self.lower_bounds, self.upper_bounds)
+        return self._rng.uniform(
+            self._nominal_lower_bounds, self._nominal_upper_bounds
+        )

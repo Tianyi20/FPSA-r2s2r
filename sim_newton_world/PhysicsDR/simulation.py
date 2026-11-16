@@ -25,7 +25,6 @@ from .core import (
 )
 
 
-TERMINAL_CONTACT_STEPS = 10
 CONTACT_CONFIRMATION_STEPS = 2
 MAX_CONTACT_DISTANCE = 0.0
 
@@ -114,6 +113,7 @@ def sample_terminal_contacts(
     required_pair_ids: wp.array2d(dtype=wp.int32),
     forbidden_pair_ids: wp.array2d(dtype=wp.int32),
     terminal_step: wp.array(dtype=wp.int32),
+    terminal_sample_steps: int,
     required_stride: int,
     forbidden_stride: int,
     required_samples: wp.array2d(dtype=wp.int32),
@@ -124,7 +124,7 @@ def sample_terminal_contacts(
     if (
         contact_id < contact_count[0]
         and step >= 0
-        and step < TERMINAL_CONTACT_STEPS
+        and step < terminal_sample_steps
         and wp.isfinite(contact_distances[contact_id])
         and contact_distances[contact_id] <= MAX_CONTACT_DISTANCE
     ):
@@ -309,7 +309,7 @@ class NewtonBatchEvaluator:
         forbidden_contact_pairs: Sequence[tuple[str, str]] = (),
         duration: float | None = None,
     ) -> BatchEvaluation:
-        """Compute quality and maximum penetration over the full rollout."""
+        """Compute full-rollout quality with initial-window penetration checks."""
         if not hypotheses:
             raise ValueError("Cannot evaluate an empty hypothesis batch")
         names = tuple(simulated_objects)
@@ -421,21 +421,35 @@ class NewtonBatchEvaluator:
                 "Evaluation steps must be divisible by simulation.sim_substeps"
             )
         frames = steps // self.solver_config.sim_substeps
+        frame_duration = self.solver_config.sim_substeps * self.solver_config.dt
+        penetration_frames = min(
+            frames,
+            max(
+                1,
+                math.ceil(
+                    self.objective_config.initial_penetration_window
+                    / frame_duration
+                ),
+            ),
+        )
         terminal_contact_frames = min(
             frames,
-            math.ceil(TERMINAL_CONTACT_STEPS / self.solver_config.sim_substeps),
+            max(
+                1,
+                math.ceil(
+                    self.objective_config.terminal_contact_window / frame_duration
+                ),
+            ),
         )
         first_terminal_frame = frames - terminal_contact_frames
-        sampled_contact_steps = min(TERMINAL_CONTACT_STEPS, steps)
-        captured_contact_steps = (
+        terminal_sample_steps = (
             terminal_contact_frames * self.solver_config.sim_substeps
         )
-        initial_terminal_step = TERMINAL_CONTACT_STEPS - captured_contact_steps
         required_stride = max(1, len(required_pairs))
         forbidden_stride = max(1, len(forbidden_pairs))
         required_samples_wp = (
             wp.zeros(
-                (world_count, TERMINAL_CONTACT_STEPS * required_stride),
+                (world_count, terminal_sample_steps * required_stride),
                 dtype=wp.int32,
                 device=self.device,
             )
@@ -444,7 +458,7 @@ class NewtonBatchEvaluator:
         )
         forbidden_samples_wp = (
             wp.zeros(
-                (world_count, TERMINAL_CONTACT_STEPS * forbidden_stride),
+                (world_count, terminal_sample_steps * forbidden_stride),
                 dtype=wp.int32,
                 device=self.device,
             )
@@ -452,7 +466,7 @@ class NewtonBatchEvaluator:
             else None
         )
         terminal_step_wp = (
-            wp.array([initial_terminal_step], dtype=wp.int32, device=self.device)
+            wp.zeros(1, dtype=wp.int32, device=self.device)
             if has_contact_constraints
             else None
         )
@@ -472,6 +486,16 @@ class NewtonBatchEvaluator:
             else None
         )
         rollout_start = time.perf_counter()
+
+        initial_positions = np.empty((world_count, object_count, 3), dtype=np.float32)
+        initial_rotations = np.empty((world_count, object_count, 4), dtype=np.float32)
+        for world_id, hypothesis in enumerate(hypotheses):
+            for object_id, name in enumerate(objective_names):
+                pose = hypothesis.poses[name]
+                initial_positions[world_id, object_id] = pose[:3, 3]
+                initial_rotations[world_id, object_id] = Rotation.from_matrix(
+                    pose[:3, :3]
+                ).as_quat()
 
         def accumulate_terminal_contacts() -> None:
             if not has_contact_constraints:
@@ -494,6 +518,7 @@ class NewtonBatchEvaluator:
                     required_pair_ids_wp,
                     forbidden_pair_ids_wp,
                     terminal_step_wp,
+                    terminal_sample_steps,
                     required_stride,
                     forbidden_stride,
                     required_samples_wp,
@@ -510,17 +535,32 @@ class NewtonBatchEvaluator:
 
         def accumulate_rollout() -> None:
             accumulate_motion()
+
+        def accumulate_initial_penetration() -> None:
+            accumulate_motion()
             accumulate_penetration()
 
         def accumulate_terminal() -> None:
+            accumulate_motion()
+            accumulate_terminal_contacts()
+
+        def accumulate_initial_penetration_terminal() -> None:
             accumulate_motion()
             accumulate_penetration()
             accumulate_terminal_contacts()
 
         rollout_graph = self.capture_sim(batch, accumulate_rollout)
+        initial_penetration_graph = self.capture_sim(
+            batch, accumulate_initial_penetration
+        )
         terminal_graph = (
             self.capture_sim(batch, accumulate_terminal)
             if has_contact_constraints
+            else None
+        )
+        initial_penetration_terminal_graph = (
+            self.capture_sim(batch, accumulate_initial_penetration_terminal)
+            if has_contact_constraints and first_terminal_frame < penetration_frames
             else None
         )
         if has_contact_constraints:
@@ -529,15 +569,25 @@ class NewtonBatchEvaluator:
             assert terminal_step_wp is not None
             required_samples_wp.zero_()
             forbidden_samples_wp.zero_()
-            terminal_step_wp.assign(np.asarray([initial_terminal_step], dtype=np.int32))
+            terminal_step_wp.zero_()
         completed_steps = 0
-        frame_duration = self.solver_config.sim_substeps * self.solver_config.dt
         for frame in range(frames):
+            checking_penetration = frame < penetration_frames
             checking_contacts = (
                 has_contact_constraints and frame >= first_terminal_frame
             )
-            graph = terminal_graph if checking_contacts else rollout_graph
-            callback = accumulate_terminal if checking_contacts else accumulate_rollout
+            if checking_penetration and checking_contacts:
+                graph = initial_penetration_terminal_graph
+                callback = accumulate_initial_penetration_terminal
+            elif checking_penetration:
+                graph = initial_penetration_graph
+                callback = accumulate_initial_penetration
+            elif checking_contacts:
+                graph = terminal_graph
+                callback = accumulate_terminal
+            else:
+                graph = rollout_graph
+                callback = accumulate_rollout
             if graph is None:
                 self.simulate(batch, callback)
             else:
@@ -547,11 +597,16 @@ class NewtonBatchEvaluator:
             self._render(batch, completed_steps - 1)
 
         simulated_duration = steps * self.solver_config.dt
+        penetration_duration = penetration_frames * frame_duration
+        terminal_contact_duration = terminal_contact_frames * frame_duration
         wp.synchronize_device(self.device)
         rollout_elapsed = time.perf_counter() - rollout_start
         print(
             f"\n[physics_rollout] worlds={world_count}, "
             f"sim_time={simulated_duration:.2f}s, wall_time={rollout_elapsed:.2f}s, "
+            f"motion_window={simulated_duration:.3f}s, "
+            f"penetration_window={penetration_duration:.3f}s, "
+            f"contact_window={terminal_contact_duration:.3f}s, "
             f"RT factor: {world_count * simulated_duration / rollout_elapsed:.2f}",
             flush=True,
         )
@@ -559,20 +614,10 @@ class NewtonBatchEvaluator:
         angular_terms = (
             angular_integrals.numpy().astype(np.float64) / simulated_duration
         )
-        motion_costs = np.sum(
+        motion_costs = np.mean(
             linear_terms + self.objective_config.rotation_weight * angular_terms,
             axis=1,
         )
-
-        initial_positions = np.empty((world_count, object_count, 3), dtype=np.float32)
-        initial_rotations = np.empty((world_count, object_count, 4), dtype=np.float32)
-        for world_id, hypothesis in enumerate(hypotheses):
-            for object_id, name in enumerate(objective_names):
-                pose = hypothesis.poses[name]
-                initial_positions[world_id, object_id] = pose[:3, 3]
-                initial_rotations[world_id, object_id] = Rotation.from_matrix(
-                    pose[:3, :3]
-                ).as_quat()
 
         position_drifts_wp = wp.zeros(
             (world_count, object_count), dtype=wp.float32, device=self.device
@@ -602,22 +647,22 @@ class NewtonBatchEvaluator:
             ],
             device=self.device,
         )
-        drift_costs = drift_costs_wp.numpy().astype(np.float64)
+        drift_costs = drift_costs_wp.numpy().astype(np.float64) / object_count
         max_penetrations = max_penetrations_wp.numpy().astype(np.float64)
         if has_contact_constraints:
             assert required_samples_wp is not None
             assert forbidden_samples_wp is not None
             required_samples = required_samples_wp.numpy().reshape(
-                world_count, TERMINAL_CONTACT_STEPS, required_stride
+                world_count, terminal_sample_steps, required_stride
             )[:, :, : len(required_pairs)]
             forbidden_samples = forbidden_samples_wp.numpy().reshape(
-                world_count, TERMINAL_CONTACT_STEPS, forbidden_stride
+                world_count, terminal_sample_steps, forbidden_stride
             )[:, :, : len(forbidden_pairs)]
             terminal_required_contacts = confirmed_terminal_contacts(
-                required_samples, len(required_pairs), sampled_contact_steps
+                required_samples, len(required_pairs), terminal_sample_steps
             )
             terminal_forbidden_contacts = confirmed_terminal_contacts(
-                forbidden_samples, len(forbidden_pairs), sampled_contact_steps
+                forbidden_samples, len(forbidden_pairs), terminal_sample_steps
             )
             forbidden_contact_detected = np.any(terminal_forbidden_contacts, axis=1)
         else:
@@ -634,6 +679,32 @@ class NewtonBatchEvaluator:
             penetration_feasible
             & required_contact_feasible
             & ~forbidden_contact_detected
+        )
+        raw_qualities = qualities.copy()
+        penetration_raw_best = (
+            float(np.max(raw_qualities[penetration_feasible]))
+            if np.any(penetration_feasible)
+            else 0.0
+        )
+        contacts_raw_best = (
+            float(np.max(raw_qualities[required_contact_feasible]))
+            if np.any(required_contact_feasible)
+            else 0.0
+        )
+        feasible_raw_best = (
+            float(np.max(raw_qualities[feasible])) if np.any(feasible) else 0.0
+        )
+        print(
+            "[objective_feasibility] "
+            f"penetration={np.count_nonzero(penetration_feasible)}/{world_count}, "
+            f"required_contacts={np.count_nonzero(required_contact_feasible)}/{world_count}, "
+            f"forbidden_clear={np.count_nonzero(~forbidden_contact_detected)}/{world_count}, "
+            f"combined={np.count_nonzero(feasible)}/{world_count}, "
+            f"raw_best={np.max(raw_qualities):.6f}, "
+            f"penetration_raw_best={penetration_raw_best:.6f}, "
+            f"contacts_raw_best={contacts_raw_best:.6f}, "
+            f"feasible_raw_best={feasible_raw_best:.6f}",
+            flush=True,
         )
         qualities = np.where(feasible, qualities, 0.0)
         motion_costs = np.where(np.isfinite(motion_costs), motion_costs, np.inf)
@@ -655,7 +726,9 @@ class NewtonBatchEvaluator:
             settled_poses=self._extract_poses(batch, names),
         )
         rollout_graph = None
+        initial_penetration_graph = None
         terminal_graph = None
+        initial_penetration_terminal_graph = None
         batch = None
         return evaluation
 
@@ -838,6 +911,10 @@ class NewtonBatchEvaluator:
             impratio=self.solver_config.impratio,
             use_mujoco_contacts=True,
         )
+        if self.solver_config.dof_damping:
+            damping = solver.mjw_model.dof_damping.numpy()
+            damping.fill(self.solver_config.dof_damping)
+            solver.mjw_model.dof_damping.assign(damping)
         # Overflow is reflected in state validation; avoid repeated console warnings.
         solver.mjw_model.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS
         state_in = model.state()

@@ -17,10 +17,12 @@ from sim_newton_world.PhysicsDR.core import (
     HypothesisCodec,
     MeshCatalog,
     MeshConfig,
+    MotionObjectiveConfig,
     PoseDescriptor,
     QDConfig,
     SceneGraphPlan,
     SearchBounds,
+    SolverConfig,
     StagePlan,
     ValidationConfig,
     WorldHypothesis,
@@ -144,6 +146,48 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         encoded = codec.encode(hypothesis)
 
         self.assertAlmostEqual(encoded[0], 1.25)
+
+    def test_codec_decodes_coordinates_beyond_nominal_bounds(self) -> None:
+        solution = np.full(6, 1.05)
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+
+        replayed = codec.decode(solution)
+
+        np.testing.assert_allclose(codec.encode(replayed), solution, atol=1.0e-12)
+
+    def test_codec_rejects_nonfinite_solution(self) -> None:
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+        solution = np.zeros(6)
+        solution[0] = np.nan
+
+        with self.assertRaisesRegex(ValueError, "finite"):
+            codec.decode(solution)
+
+    def test_codec_and_descriptor_use_stage_reference_pose(self) -> None:
+        reference = self.nominal.copy()
+        reference[:3, 3] += (0.04, -0.02, 0.01)
+        references = {"object": reference}
+        codec = HypothesisCodec(
+            self.plan,
+            self.assets,
+            self.bounds,
+            reference_poses=references,
+        )
+        descriptor = PoseDescriptor(
+            (DescriptorEntry("object"),),
+            self.assets,
+            self.bounds,
+            reference_poses=references,
+        )
+        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
+
+        hypothesis = codec.decode(solution)
+
+        np.testing.assert_allclose(codec.decode(np.zeros(6)).poses["object"], reference)
+        np.testing.assert_allclose(codec.encode(hypothesis), solution, atol=1.0e-12)
+        np.testing.assert_allclose(
+            descriptor.measure(hypothesis), solution[:3], atol=1.0e-12
+        )
 
     def test_descriptor_recovers_local_pose_coordinates(self) -> None:
         solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
@@ -372,6 +416,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         )
         self.assertTrue(config.physics_feedback.enabled)
         self.assertEqual(config.physics_feedback.sigma, 0.04)
+        self.assertEqual(config.physics_feedback.bound_slack, 0.0)
 
     def test_feedback_admission_rejects_only_nonfinite(
         self,
@@ -470,6 +515,26 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         self.assertEqual(config.duration, 1.5)
         self.assertEqual(config.quality_threshold, 0.75)
 
+    def test_motion_objective_accepts_positive_constraint_windows(self) -> None:
+        config = MotionObjectiveConfig.from_mapping(
+            {
+                "initial_penetration_window": 0.1,
+                "terminal_contact_window": 0.2,
+            }
+        )
+        self.assertEqual(config.initial_penetration_window, 0.1)
+        self.assertEqual(config.terminal_contact_window, 0.2)
+        with self.assertRaisesRegex(ValueError, "initial_penetration_window"):
+            MotionObjectiveConfig.from_mapping({"initial_penetration_window": 0.0})
+        with self.assertRaisesRegex(ValueError, "terminal_contact_window"):
+            MotionObjectiveConfig.from_mapping({"terminal_contact_window": -1.0})
+
+    def test_solver_config_accepts_nonnegative_dof_damping(self) -> None:
+        config = SolverConfig.from_mapping({"dof_damping": 2000.0})
+        self.assertEqual(config.dof_damping, 2000.0)
+        with self.assertRaisesRegex(ValueError, "dof_damping"):
+            SolverConfig.from_mapping({"dof_damping": -1.0})
+
     def test_post_hoc_validation_reuses_full_world_evaluation(self) -> None:
         evaluation = SimpleNamespace(
             qualities=np.asarray([0.8, 0.79]),
@@ -505,12 +570,22 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         )
         sampler.validation_results = {}
         sampler.validated_composite_ids = []
+        sampler.stage_results = (
+            SimpleNamespace(
+                plan=StagePlan(
+                    1,
+                    ("manipulated_cup", "static_cup"),
+                    ("mug_tree",),
+                )
+            ),
+        )
 
         sampler._validate_composites()
 
         sampler.evaluator.evaluate.assert_called_once_with(
             [record.hypothesis for record in sampler.composites.values()],
             simulated_objects=OBJECT_NAMES,
+            objective_objects=("manipulated_cup", "static_cup"),
             required_contact_pairs=(
                 ("mug_tree", PLANE),
                 ("manipulated_cup", "mug_tree"),
@@ -552,6 +627,11 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         parent_nominal = np.eye(4)
         child_nominal = np.eye(4)
         child_nominal[:3, 3] = (0.1, 0.2, 0.3)
+        reference_parent = parent_nominal.copy()
+        reference_parent[:3, :3] = Rotation.from_euler(
+            "z", 15.0, degrees=True
+        ).as_matrix()
+        reference_parent[:3, 3] = (0.02, -0.01, 0.005)
         parent_settled = parent_nominal.copy()
         parent_settled[:3, :3] = Rotation.from_euler(
             "z", 30.0, degrees=True
@@ -572,7 +652,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         )
         second_record = SimpleNamespace(
             record_id=2,
-            settled_hypothesis=lambda: hypothesis(parent_nominal, child_settled),
+            settled_hypothesis=lambda: hypothesis(reference_parent, child_settled),
         )
         first_archive = object()
         second_archive = object()
@@ -584,6 +664,10 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             SimpleNamespace(
                 plan=StagePlan(1, ("child",), ("parent",)),
                 archive=second_archive,
+                reference_poses={
+                    "parent": reference_parent,
+                    "child": child_nominal,
+                },
             ),
         )
         sampler.validation_config = SimpleNamespace(top_k_per_stage=1)
@@ -602,8 +686,47 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         np.testing.assert_allclose(composite.poses["parent"], parent_settled)
         np.testing.assert_allclose(
             composite.poses["child"],
-            parent_settled @ np.linalg.inv(parent_nominal) @ child_settled,
+            parent_settled @ np.linalg.inv(reference_parent) @ child_settled,
         )
+
+    def test_next_stage_references_previous_best_settled_parent(self) -> None:
+        parent_nominal = np.eye(4)
+        child_nominal = np.eye(4)
+        child_nominal[:3, 3] = (0.1, 0.2, 0.3)
+        parent_settled = parent_nominal.copy()
+        parent_settled[:3, :3] = Rotation.from_euler(
+            "xyz", (2.0, -3.0, 20.0), degrees=True
+        ).as_matrix()
+        parent_settled[:3, 3] = (0.03, -0.02, 0.01)
+        archive = object()
+        source = SimpleNamespace(
+            record_id=7,
+            quality=0.9,
+            settled_hypothesis=lambda: WorldHypothesis(
+                poses={"parent": parent_settled, "child": child_nominal},
+                com_offsets={"parent": np.zeros(3), "child": np.zeros(3)},
+            ),
+        )
+        sampler = object.__new__(QD_Sampling)
+        sampler.assets = {
+            "parent": SimpleNamespace(nominal_pose=parent_nominal),
+            "child": SimpleNamespace(nominal_pose=child_nominal),
+        }
+        sampler.stage_results = (
+            SimpleNamespace(
+                plan=StagePlan(0, ("parent",), (PLANE,)), archive=archive
+            ),
+        )
+        sampler._elite_records = lambda value: [source]
+
+        references, record_id = sampler._stage_reference_poses(
+            StagePlan(1, ("child",), ("parent",))
+        )
+
+        transport = parent_settled @ np.linalg.inv(parent_nominal)
+        self.assertEqual(record_id, 7)
+        np.testing.assert_allclose(references["parent"], parent_settled)
+        np.testing.assert_allclose(references["child"], transport @ child_nominal)
 
 
 if __name__ == "__main__":

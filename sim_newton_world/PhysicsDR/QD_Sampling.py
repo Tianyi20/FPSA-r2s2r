@@ -113,6 +113,8 @@ class StageResult:
     plan: StagePlan
     archive: GridArchive
     record_ids: tuple[int, ...]
+    reference_poses: dict[str, np.ndarray]
+    reference_record_id: int | None
 
 
 @dataclass(frozen=True)
@@ -132,7 +134,7 @@ class CompositeRecord:
 
 
 class QD_Sampling:
-    """Build independent stage archives, compose elites, then validate."""
+    """Build sequentially referenced stage archives, compose, then validate."""
 
     def __init__(
         self,
@@ -232,7 +234,7 @@ class QD_Sampling:
         self._visualizer: HypothesisReplayVisualizer | None = None
 
     def sample(self) -> list[WorldHypothesis]:
-        """Run independent graph stages, compose elites, then validate."""
+        """Run graph stages, carrying the best settled parent into the next stage."""
         self.records.clear()
         self.stage_results.clear()
         self.composites.clear()
@@ -248,7 +250,12 @@ class QD_Sampling:
                     self.visualization_output_dir,
                 )
             for plan in self.scene_graph.stages:
-                result = self._sample_stage(plan)
+                reference_poses, reference_record_id = self._stage_reference_poses(plan)
+                result = self._sample_stage(
+                    plan,
+                    reference_poses,
+                    reference_record_id,
+                )
                 self.stage_results.append(result)
                 if not self._elite_records(result.archive):
                     raise RuntimeError(f"{plan.name} produced no archive elites")
@@ -354,13 +361,32 @@ class QD_Sampling:
         (output / "run_config.json").write_text(
             json.dumps(self.config, indent=2, default=str), encoding="utf-8"
         )
+        stage_references = [
+            {
+                "stage": stage.plan.name,
+                "source_record_id": stage.reference_record_id,
+                "poses": {
+                    name: pose.tolist() for name, pose in stage.reference_poses.items()
+                },
+            }
+            for stage in self.stage_results
+        ]
+        (output / "stage_references.json").write_text(
+            json.dumps(stage_references, indent=2), encoding="utf-8"
+        )
         return output
 
-    def _sample_stage(self, plan: StagePlan) -> StageResult:
+    def _sample_stage(
+        self,
+        plan: StagePlan,
+        reference_poses: Mapping[str, np.ndarray],
+        reference_record_id: int | None,
+    ) -> StageResult:
         codec = HypothesisCodec(
             plan,
             self.assets,
             self.bounds,
+            reference_poses=reference_poses,
             optimize_com_offset=self.optimize_com_offset,
         )
         descriptor_entries = self._descriptor_for_stage(plan)
@@ -370,6 +396,7 @@ class QD_Sampling:
             self.assets,
             self.bounds,
             descriptor_diversity,
+            reference_poses=reference_poses,
         )
         expected_measure_dim = (
             len(descriptor_entries) * descriptor_diversity.dimensions_per_object
@@ -422,6 +449,7 @@ class QD_Sampling:
                     manager=feedback_manager,
                     bounds=bounds,
                     sigma=feedback.sigma,
+                    bound_slack=feedback.bound_slack,
                     seed=self.qd_config.seed + plan.index * 1000 + emitter_id,
                 )
                 physics_emitters.append(emitter)
@@ -454,6 +482,7 @@ class QD_Sampling:
             f"diversity_objects="
             f"{','.join(entry.object_name for entry in descriptor_entries)}, "
             f"solution_dim={codec.solution_dim}, measure_dim={descriptor.dimension}, "
+            f"reference_record={reference_record_id}, "
             f"worlds_per_iteration="
             f"{sum(emitter.batch_size for emitter in emitters)}",
             flush=True,
@@ -472,6 +501,7 @@ class QD_Sampling:
             hypotheses = []
             measures = []
             for solution in solutions:
+                # decode solutions to hypotheses
                 hypothesis = codec.decode(solution)
                 hypotheses.append(hypothesis)
                 measures.append(descriptor.measure(hypothesis))
@@ -631,7 +661,13 @@ class QD_Sampling:
                 )
                 break
 
-        return StageResult(plan, archive, tuple(stage_record_ids))
+        return StageResult(
+            plan,
+            archive,
+            tuple(stage_record_ids),
+            {name: pose.copy() for name, pose in reference_poses.items()},
+            reference_record_id,
+        )
 
     def _collect_physics_feedback(
         self,
@@ -742,13 +778,15 @@ class QD_Sampling:
             for name in second_stage.plan.conditioned_on
             if name in first_stage.plan.unit
         )
-        parent_nominal_inverse = np.linalg.inv(self.assets[parent_name].nominal_pose)
+        reference_parent_inverse = np.linalg.inv(
+            second_stage.reference_poses[parent_name]
+        )
         # Then do a Cartesian product of two stages Top K candidates
         composite_id = 0
         for first_record in first_elites:
             first_hypothesis = first_record.settled_hypothesis()
             parent_transport = (
-                first_hypothesis.poses[parent_name] @ parent_nominal_inverse
+                first_hypothesis.poses[parent_name] @ reference_parent_inverse
             )
             for second_record in second_elites:
                 second_hypothesis = second_record.settled_hypothesis()
@@ -785,11 +823,13 @@ class QD_Sampling:
         contact_constraints = self.scene_graph.contact_constraints(
             (*OBJECT_NAMES, PLANE)
         )
+        objective_objects = self.stage_results[-1].plan.unit
         for start in range(0, len(records), batch_size):
             batch_records = records[start : start + batch_size]
             evaluation = self.evaluator.evaluate(
                 [record.hypothesis for record in batch_records],
                 simulated_objects=OBJECT_NAMES,
+                objective_objects=objective_objects,
                 required_contact_pairs=contact_constraints.required,
                 forbidden_contact_pairs=contact_constraints.forbidden,
                 duration=self.validation_config.duration,
@@ -819,6 +859,41 @@ class QD_Sampling:
             reverse=True,
         )
         return [self.records[int(record_id)] for record_id, _ in pairs]
+
+    def _stage_reference_poses(
+        self, plan: StagePlan
+    ) -> tuple[dict[str, np.ndarray], int | None]:
+        references = {
+            name: asset.nominal_pose.copy() for name, asset in self.assets.items()
+        }
+        if not self.stage_results:
+            return references, None
+
+        previous = self.stage_results[-1]
+        parents = [
+            name for name in plan.conditioned_on if name in previous.plan.unit
+        ]
+        if not parents:
+            return references, None
+        if len(parents) != 1:
+            raise ValueError(
+                f"{plan.name} requires exactly one parent from {previous.plan.name}"
+            )
+
+        source = self._elite_records(previous.archive)[0]
+        if source.quality <= 0.0:
+            raise RuntimeError(
+                f"{previous.plan.name} has no feasible elite for {plan.name}"
+            )
+        parent = parents[0]
+        settled = source.settled_hypothesis()
+        parent_transport = settled.poses[parent] @ np.linalg.inv(
+            self.assets[parent].nominal_pose
+        )
+        references[parent] = settled.poses[parent].copy()
+        for name in plan.unit:
+            references[name] = parent_transport @ self.assets[name].nominal_pose
+        return references, source.record_id
 
     @staticmethod
     def _physics_feedback_candidate_indices(

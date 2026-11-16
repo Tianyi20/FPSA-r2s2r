@@ -68,7 +68,7 @@ This reconstruction matches the provided world-frame OBJ vertices to numerical
 precision. Scale and the fixed axis correction are baked into local geometry;
 nominal rotation and translation remain in the rigid-body transform.
 
-Each QD pose variable is a local rigid transform
+Each QD pose variable is a local rigid transform around a stage reference pose
 
 $$
 \Delta T_i=
@@ -77,12 +77,14 @@ $$
 0&1
 \end{bmatrix},
 \qquad
-T_i^{\mathrm{sample}}=T_i^0\Delta T_i.
+T_i^{\mathrm{sample}}=T_i^{\mathrm{ref},l}\Delta T_i.
 $$
 
 Right multiplication makes both translation and rotation follow that object's
-local axes. There is no parent-relative pose conversion: every object uses
-$T_i^{\mathrm{sample}}=T_i^0\Delta T_i$ independently.
+local axes. Stage 1 uses the SAM3D pose directly,
+$T_i^{\mathrm{ref},1}=T_i^0$. Later stages derive their reference poses from
+the previous stage's best feasible settled elite, as described below. The
+SAM3D poses stored in each asset remain immutable.
 
 ### Scene-graph factorization
 
@@ -93,12 +95,30 @@ ExtractCupOnRack the graph produces two ordered optimization units:
 2. Jointly optimize `manipulated_cup` and `static_cup` conditioned on
    `mug_tree`.
 
-The stages maintain independent CMA-ME archives. Stage 1 simulates a dynamic
-mug tree against the plane. Stage 2 simulates both dynamic cups while the mug
-tree remains at its nominal world pose as a kinematic collision body. It does
-not inherit a Stage 1 elite during optimization. When stage elites are combined,
-the cups are transported by the selected mug-tree transform from its nominal
-pose to its settled Stage 1 pose, as defined in the validation section below.
+The stages keep separate CMA-ME archives but their reference frames are
+sequential. Stage 1 simulates a dynamic mug tree against the plane. After it
+finishes, let $T_P^\star$ be the settled pose of the highest-quality feasible
+elite for parent $P$, and let $T_P^0$ be its SAM3D pose. The Stage 2 reference
+transport is
+
+$$
+A=T_P^\star(T_P^0)^{-1}.
+$$
+
+Stage 2 fixes the mug tree at $T_P^{\mathrm{ref},2}=T_P^\star$ as a kinematic
+collision body and transports each optimized child's SAM3D pose into the same
+frame:
+
+$$
+T_C^{\mathrm{ref},2}=A T_C^0,
+\qquad
+T_C^{\mathrm{sample},2}=T_C^{\mathrm{ref},2}\Delta T_C.
+$$
+
+The Stage 2 codec, diversity descriptor, search bounds, and physics-feedback
+encode/decode loop all use these exact reference poses. Thus a settled feedback
+seed is replayed in the same parent, gravity, and ground context in which it was
+generated.
 
 For a unit containing $n$ objects, the default pose-only solution is
 $6n$-dimensional:
@@ -110,8 +130,7 @@ $$
 Every component is expressed in the object's local frame. Stage 1 is 6D and
 Stage 2 is 12D. Setting `search.optimize_com_offset` adds the three-dimensional
 COM offset $\Delta c_i$ for each object. Lateral, rolling, and torsional
-friction are fixed for both objects and ground at `1.2`, `1e-5`, and `5e-4`
-respectively.
+friction are shared by objects and ground and configured under `shape`.
 
 ### Collision geometry representation
 
@@ -135,7 +154,8 @@ $T$,
 
 $$
 J_{\mathrm{motion}}=
-\sum_i \frac{1}{T}\int_0^T
+\frac{1}{|\mathcal C_l|}\sum_{i\in\mathcal C_l}
+\frac{1}{T}\int_0^T
 \left[
 \frac{\lVert\mathbf v_{i,\mathrm{COM}}(t)\rVert_2}{v_i^\star}
 +
@@ -153,7 +173,7 @@ cancel. Final-pose drift is
 
 $$
 L_{\mathrm{drift}}=
-\sum_{i\in\mathcal C_l}\left[
+\frac{1}{|\mathcal C_l|}\sum_{i\in\mathcal C_l}\left[
 \left(\frac{\lVert\mathbf p_i^f-\mathbf p_i^s\rVert}{s_p}\right)^2
 +\lambda_d
 \left(\frac{d_{SO(3)}(R_i^f,R_i^s)}{s_R}\right)^2
@@ -162,11 +182,15 @@ $$
 
 where $\mathcal C_l$ is exactly `StagePlan.unit`; conditioned kinematic objects
 do not contribute drift. The default scales are $s_p=0.02$ m and $s_R=10$
-degrees. Maximum penetration is reduced on the GPU from contacts at every
-MuJoCo-Warp solver step, so the hard constraint covers the complete rollout
-without a separate collision pass or temporary physics batch. Contacts
+degrees. Both costs are means over the optimized objects, so changing the size
+of a joint optimization unit does not automatically rescale quality. Maximum
+penetration is reduced on the GPU only over
+`objective.initial_penetration_window`; the default hard constraint therefore
+covers the first 0.1 s rather than MuJoCo's later soft-contact settling. Contacts
 involving a dynamic object are included, while fixed--fixed contacts are
-ignored. Since pyribs maximizes quality, the reported objective is
+ignored. Required and forbidden contacts are sampled over the final
+`objective.terminal_contact_window`, also 0.1 s by default. Since pyribs
+maximizes quality, the reported objective is
 
 $$
 Q(x)=
@@ -186,7 +210,7 @@ objects, COM, and settled poses are not measures. For each descriptor object,
 
 $$
 \Delta T_{descriptor}=
-(T_i^0)^{-1}T_i^{\mathrm{sample}}
+(T_i^{\mathrm{ref},l})^{-1}T_i^{\mathrm{sample}}
 $$
 
 provides local pose coordinates normalized by that object's search bounds.
@@ -271,32 +295,47 @@ Physics validation is a separate post-hoc pass. It never changes QD quality,
 measures, emitter ranking, archive insertion, restart behavior, or candidate
 generation. The raw QD archive is preserved exactly as produced by CMA-ME.
 
-After QD completes, the top 64 elites from each independent stage are composed.
-For a settled Stage 2 cup,
+After QD completes, the top 64 elites from each stage are composed. Stage 2 was
+optimized around the best Stage 1 parent reference $T_P^{\mathrm{ref},2}$, but
+validation pairs it with every selected Stage 1 parent elite
+$T_P^{m,\mathrm{settled}}$. This is the second coordinate-conversion layer:
 
 $$
-T_{tree\rightarrow cup}^{(2)}=(T_{tree}^{0})^{-1}
-T_{cup,\mathrm{settled}}^{(2)},
+B^m=T_P^{m,\mathrm{settled}}
+(T_P^{\mathrm{ref},2})^{-1},
 \qquad
-T_{cup}^{val}=T_{tree,\mathrm{settled}}^{(1)}
-T_{tree\rightarrow cup}^{(2)}.
+T_C^{\mathrm{val},m}=B^m T_C^{2,\mathrm{settled}}.
 $$
+
+Together, the two layers are
+
+$$
+\underbrace{T_P^\star(T_P^0)^{-1}}_{\text{SAM3D to Stage 2 reference}},
+\qquad
+\underbrace{T_P^{m,\mathrm{settled}}(T_P^\star)^{-1}}_{\text{Stage 2 reference to validation elite}}.
+$$
+
+For the Stage 1 elite that supplied the Stage 2 reference, the second transform
+is identity. For every other elite it preserves the settled Stage 2 child-parent
+configuration while moving it into that elite's world pose.
 
 The resulting Cartesian product contains at most 4096 hypotheses. Validation
 replays all three objects as dynamic bodies for the configured validation
-duration by calling the same `evaluate()` path used by QD. The same motion,
-drift, full-rollout penetration gate, and quality definition therefore apply;
-there is no second set of stability metrics or relation-contact filters. A
-composite is retained when its full-world quality is at least
+duration by calling the same `evaluate()` path used by QD. Motion and drift use
+the final stage's optimized objects, matching the Stage 2 objective, while
+contact constraints cover the complete three-object scene. A composite is
+retained when its validation quality is at least
 `validation.quality_threshold`. Validation never feeds results back into
 CMA-ME.
 
 ### Outputs
 
 Each run writes both raw QD archives, the candidate ledger, a composite ledger,
-the independent validation report, and all validated composite hypotheses.
+`stage_references.json`, the independent validation report, and all validated
+composite hypotheses. `stage_references.json` records each stage's reference
+poses and the previous-stage record that supplied them.
 Candidate records include motion cost, drift cost, per-object position and
-rotation drift, per-object drift terms, and maximum full-rollout penetration.
+rotation drift, per-object drift terms, and maximum initial-window penetration.
 Validation records contain the reused full-world quality and its component
 costs rather than a separate metric suite.
 The mesh manifest records scale, Newton-world translation and rotation,
@@ -364,34 +403,3 @@ python sim_newton_world/view_initial_archive.py --list --status passed
 The viewer starts a looped physics replay by default. Use `--paused` to start
 paused, `--static` to inspect only the optimized initial poses, and the
 viewer's Play/Pause, Step, and Reset controls for close inspection.
-
-
-[objective_motion] cost(shape=2048, finite=2048/2048, range=[0.237985,28.0152], p50=3.10191, p90=13.7577) 
-
-mean_linear_m_s(shape=2048x2, finite=4096/4096, range=[0.00131538,0.481674], p50=0.0343463, p90=0.18141) 
-
-mean_angular_rad_s(shape=2048x2, finite=4096/4096, range=[0.00783552,5.87221], p50=0.355897, p90=2.15084) 
-
-linear_term(shape=2048x2, finite=4096/4096, range=[0.0263075,9.63347], p50=0.686926, p90=3.6282) 
-
-angular_term(shape=2048x2, finite=4096/4096, range=[0.015671,11.7444], p50=0.711794, p90=4.30168)
-
-
-[objective_pose_drift] cost(shape=2048, finite=2048/2048, range=[0.0037061,331.978], p50=3.08237, p90=74.192) 
-
-position_m(shape=2048x2, finite=4096/4096, range=[9.18895e-05,0.216185], p50=0.0113414, p90=0.0708522) 
-
-rotation_deg(shape=2048x2, finite=4096/4096, range=[0.102993,139.585], p50=8.16382, p90=47.2558) term(shape=2048x2, finite=4096/4096, range=[0.000127185,302.927], p50=1.03297, p90=38.0812)
-
-
-明确并统一 QD / Validation penetration 策略
-
-现在有 penetration 的两种执行策略、多套 CUDA Graph callback
-
-修改任务：
-
-让两个阶段统一使用 rollout penetration。以删除 evaluate() 中用于区分前段、后段 penetration 检测的大量逻辑，减少 CUDA Graph 的执行分支。
-
-evaluate 和 最终 validation 都使用全部 rollout 时候的 max penetration 
-
-修改就是删除 QD 中的 penetration_steps=10。

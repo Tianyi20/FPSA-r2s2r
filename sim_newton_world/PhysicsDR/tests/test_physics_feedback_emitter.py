@@ -183,6 +183,35 @@ class PhysicsFeedbackTests(unittest.TestCase):
             np.testing.assert_array_equal(center, seed[0])
             self.assertEqual(objective, 0.8)
 
+    def test_bound_slack_replays_seed_without_widening_empty_random_ask(self) -> None:
+        manager = PhysicsFeedbackManager(6)
+        settled_seed = np.asarray([[1.05] * 6])
+        manager.update_feedback(settled_seed, np.asarray([0.8]))
+        emitter = PhysicsFeedbackEmitter(
+            self._archive(),
+            manager=manager,
+            bounds=[(-1.0, 1.0)] * 6,
+            sigma=0.05,
+            bound_slack=0.1,
+            seed=7,
+        )
+
+        candidates = emitter.ask()
+
+        np.testing.assert_array_equal(candidates[0], settled_seed[0])
+        self.assertTrue(np.all(candidates >= -1.1))
+        self.assertTrue(np.all(candidates <= 1.1))
+
+        empty = PhysicsFeedbackEmitter(
+            self._archive(),
+            manager=PhysicsFeedbackManager(6),
+            bounds=[(-1.0, 1.0)] * 6,
+            bound_slack=0.1,
+            seed=7,
+        ).ask()
+        self.assertTrue(np.all(empty >= -1.0))
+        self.assertTrue(np.all(empty <= 1.0))
+
     def test_nonzero_objective_expands_sigma_after_rejection_misses(self) -> None:
         emitter = self._emitter()
         scales = []

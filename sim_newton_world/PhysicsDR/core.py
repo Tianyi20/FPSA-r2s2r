@@ -138,6 +138,7 @@ class SolverConfig:
     nconmax: int = 1000
     njmax: int = 2000
     impratio: float = 1000.0
+    dof_damping: float = 0.0
 
     @property
     def dt(self) -> float:
@@ -155,6 +156,7 @@ class SolverConfig:
             nconmax=int(data.get("nconmax", 1000)),
             njmax=int(data.get("njmax", 2000)),
             impratio=float(data.get("impratio", 1000.0)),
+            dof_damping=float(data.get("dof_damping", 0.0)),
         )
         if config.fps < 1 or config.sim_substeps < 1 or config.duration <= 0.0:
             raise ValueError(
@@ -162,6 +164,8 @@ class SolverConfig:
             )
         if len(config.gravity) != 3:
             raise ValueError("simulation.gravity must contain three values")
+        if not np.isfinite(config.dof_damping) or config.dof_damping < 0.0:
+            raise ValueError("simulation.dof_damping must be finite and non-negative")
         return config
 
 
@@ -177,6 +181,8 @@ class MotionObjectiveConfig:
     position_drift_scale: float = 0.02
     rotation_drift_scale_deg: float = 10.0
     drift_rotation_weight: float = 1.0
+    initial_penetration_window: float = 0.1
+    terminal_contact_window: float = 0.1
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "MotionObjectiveConfig":
@@ -195,6 +201,12 @@ class MotionObjectiveConfig:
             position_drift_scale=float(data.get("position_drift_scale", 0.02)),
             rotation_drift_scale_deg=float(data.get("rotation_drift_scale_deg", 10.0)),
             drift_rotation_weight=float(data.get("drift_rotation_weight", 1.0)),
+            initial_penetration_window=float(
+                data.get("initial_penetration_window", 0.1)
+            ),
+            terminal_contact_window=float(
+                data.get("terminal_contact_window", 0.1)
+            ),
         )
         scales = [
             config.linear_scale_default,
@@ -215,6 +227,13 @@ class MotionObjectiveConfig:
         for name, value in non_negative.items():
             if not np.isfinite(value) or value < 0.0:
                 raise ValueError(f"objective.{name} must be finite and non-negative")
+        windows = {
+            "initial_penetration_window": config.initial_penetration_window,
+            "terminal_contact_window": config.terminal_contact_window,
+        }
+        for name, value in windows.items():
+            if not np.isfinite(value) or value <= 0.0:
+                raise ValueError(f"objective.{name} must be finite and positive")
         return config
 
     def linear_scale(self, name: str) -> float:
@@ -258,19 +277,25 @@ class QDEarlyStopConfig:
 class PhysicsFeedbackConfig:
     enabled: bool = False
     sigma: float = 0.05
+    bound_slack: float = 0.0
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "PhysicsFeedbackConfig":
-        allowed = {"enabled", "sigma"}
+        allowed = {"enabled", "sigma", "bound_slack"}
         unknown = set(data) - allowed
         if unknown:
             raise ValueError(f"Unknown qd.physics_feedback fields: {sorted(unknown)}")
         config = cls(
             enabled=bool(data.get("enabled", False)),
             sigma=float(data.get("sigma", 0.05)),
+            bound_slack=float(data.get("bound_slack", 0.0)),
         )
         if not np.isfinite(config.sigma) or config.sigma <= 0.0:
             raise ValueError("qd.physics_feedback.sigma must be finite and positive")
+        if not np.isfinite(config.bound_slack) or config.bound_slack < 0.0:
+            raise ValueError(
+                "qd.physics_feedback.bound_slack must be finite and non-negative"
+            )
         return config
 
 
@@ -967,7 +992,7 @@ class SceneGraphPlan:
 
 
 class HypothesisCodec:
-    """Apply an object-local perturbation: T_WO' = T_WO^0 @ Delta_T_O."""
+    """Apply object-local perturbations around stage-specific reference poses."""
 
     POSE_PARAMETERS = 6
     COM_PARAMETERS = 3
@@ -978,11 +1003,13 @@ class HypothesisCodec:
         assets: Mapping[str, ObjectAsset],
         bounds: Mapping[str, SearchBounds],
         *,
+        reference_poses: Mapping[str, np.ndarray] | None = None,
         optimize_com_offset: bool = False,
     ):
         self.plan = plan
         self.assets = assets
         self.bounds = bounds
+        self.reference_poses = _resolve_reference_poses(assets, reference_poses)
         self.optimize_com_offset = optimize_com_offset
         self.parameters_per_object = self.POSE_PARAMETERS + (
             self.COM_PARAMETERS if optimize_com_offset else 0
@@ -990,22 +1017,21 @@ class HypothesisCodec:
         self.solution_dim = self.parameters_per_object * len(plan.unit)
 
     def decode(self, solution: np.ndarray) -> WorldHypothesis:
+        """Decode coordinates without imposing an emitter's proposal bounds."""
         solution = np.asarray(solution, dtype=np.float64)
         if solution.shape != (self.solution_dim,):
             raise ValueError(
                 f"Expected solution shape {(self.solution_dim,)}, got {solution.shape}"
             )
+        if not np.all(np.isfinite(solution)):
+            raise ValueError("Solution must contain only finite values")
         hypothesis = WorldHypothesis(
-            poses={
-                name: asset.nominal_pose.copy() for name, asset in self.assets.items()
-            },
+            poses={name: pose.copy() for name, pose in self.reference_poses.items()},
             com_offsets={name: np.zeros(3) for name in self.assets},
         )
         for object_index, name in enumerate(self.plan.unit):
             start = object_index * self.parameters_per_object
-            values = np.clip(
-                solution[start : start + self.parameters_per_object], -1.0, 1.0
-            )
+            values = solution[start : start + self.parameters_per_object]
             bounds = self.bounds[name]
             translation = values[:3] * bounds.translation
             rotation = values[3:6] * bounds.rotation
@@ -1013,7 +1039,7 @@ class HypothesisCodec:
             local_delta = np.eye(4, dtype=np.float64)
             local_delta[:3, :3] = Rotation.from_rotvec(rotation).as_matrix()
             local_delta[:3, 3] = translation
-            hypothesis.poses[name] = self.assets[name].nominal_pose @ local_delta
+            hypothesis.poses[name] = self.reference_poses[name] @ local_delta
             if self.optimize_com_offset:
                 hypothesis.com_offsets[name] = (
                     values[6:9] * bounds.com_fraction * self.assets[name].extents
@@ -1032,7 +1058,7 @@ class HypothesisCodec:
                 raise ValueError(f"Hypothesis has no pose for {name}")
             start = object_index * self.parameters_per_object
             bounds = self.bounds[name]
-            local_delta = np.linalg.inv(self.assets[name].nominal_pose) @ np.asarray(
+            local_delta = np.linalg.inv(self.reference_poses[name]) @ np.asarray(
                 hypothesis.poses[name], dtype=np.float64
             )
             if local_delta.shape != (4, 4) or not np.all(np.isfinite(local_delta)):
@@ -1053,7 +1079,7 @@ class HypothesisCodec:
 
 
 class PoseDescriptor:
-    """Recover each object's local Delta_T_O from its sampled world pose."""
+    """Recover local pose deltas from stage-specific reference poses."""
 
     def __init__(
         self,
@@ -1061,19 +1087,22 @@ class PoseDescriptor:
         assets: Mapping[str, ObjectAsset],
         bounds: Mapping[str, SearchBounds],
         diversity: DiversityConfig | None = None,
+        *,
+        reference_poses: Mapping[str, np.ndarray] | None = None,
     ):
         if not entries:
             raise ValueError("A pose descriptor needs at least one entry")
         self.entries = tuple(entries)
         self.assets = assets
         self.bounds = bounds
+        self.reference_poses = _resolve_reference_poses(assets, reference_poses)
         self.diversity = diversity or DiversityConfig()
         self.dimension = self.diversity.dimensions_per_object * len(entries)
 
     def measure(self, hypothesis: WorldHypothesis) -> np.ndarray:
         output = []
         for entry in self.entries:
-            nominal_pose = self.assets[entry.object_name].nominal_pose
+            nominal_pose = self.reference_poses[entry.object_name]
             local_delta = (
                 np.linalg.inv(nominal_pose) @ hypothesis.poses[entry.object_name]
             )
@@ -1088,3 +1117,22 @@ class PoseDescriptor:
                 )
                 output.append(rotation[list(self.diversity.rotation_axes)])
         return np.clip(np.concatenate(output), -1.0, 1.0)
+
+
+def _resolve_reference_poses(
+    assets: Mapping[str, ObjectAsset],
+    overrides: Mapping[str, np.ndarray] | None,
+) -> dict[str, np.ndarray]:
+    unknown = set(overrides or ()) - set(assets)
+    if unknown:
+        raise ValueError(f"Unknown reference-pose objects: {sorted(unknown)}")
+    references = {}
+    for name, asset in assets.items():
+        pose = np.asarray(
+            overrides[name] if overrides and name in overrides else asset.nominal_pose,
+            dtype=np.float64,
+        )
+        if pose.shape != (4, 4) or not np.all(np.isfinite(pose)):
+            raise ValueError(f"Reference pose for {name} must be a finite 4x4 matrix")
+        references[name] = pose.copy()
+    return references

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -324,6 +325,14 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
         np.testing.assert_array_equal(
             evaluation.terminal_required_contacts[0], (True, False)
         )
+        expected_motion = np.mean(
+            evaluation.linear_terms[0]
+            + self.sampler.objective_config.rotation_weight
+            * evaluation.angular_terms[0]
+        )
+        expected_drift = np.mean(evaluation.drift_terms[0])
+        np.testing.assert_allclose(evaluation.motion_costs[0], expected_motion)
+        np.testing.assert_allclose(evaluation.drift_costs[0], expected_drift)
         self.assertEqual(evaluation.qualities[0], 0.0)
 
     def test_forbidden_terminal_contact_sets_quality_to_zero(self) -> None:
@@ -373,8 +382,9 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             self.assertTrue(np.any(geom_mask), msg=name)
             np.testing.assert_array_equal(geom_object_ids[0, geom_mask], object_id)
 
-    def test_penetration_is_accumulated_for_every_rollout_substep(self) -> None:
+    def test_penetration_is_accumulated_only_for_initial_window(self) -> None:
         evaluator = self.evaluator(False)
+        duration = 0.2
         with mock.patch(
             "sim_newton_world.PhysicsDR.simulation.wp.launch",
             wraps=wp.launch,
@@ -382,7 +392,7 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             evaluator.evaluate(
                 [self.hypothesis.copy()],
                 ("mug_tree",),
-                duration=2.0 / self.sampler.solver_config.fps,
+                duration=duration,
             )
 
         penetration_launches = [
@@ -390,12 +400,24 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             for call in launch.call_args_list
             if call.args and call.args[0] is accumulate_max_penetration
         ]
-        rollout_steps = 2 * self.sampler.solver_config.sim_substeps
-        # One launch per rollout substep updates the quality constraint metric.
-        self.assertEqual(len(penetration_launches), rollout_steps)
+        frame_duration = (
+            self.sampler.solver_config.sim_substeps
+            * self.sampler.solver_config.dt
+        )
+        expected_steps = (
+            math.ceil(
+                self.sampler.objective_config.initial_penetration_window
+                / frame_duration
+            )
+            * self.sampler.solver_config.sim_substeps
+        )
+        rollout_steps = math.ceil(duration / self.sampler.solver_config.dt)
+        self.assertEqual(len(penetration_launches), expected_steps)
+        self.assertLess(len(penetration_launches), rollout_steps)
 
-    def test_contacts_are_sampled_only_for_last_ten_substeps(self) -> None:
+    def test_contacts_are_sampled_only_for_terminal_window(self) -> None:
         evaluator = self.evaluator(False)
+        duration = 0.2
         with mock.patch(
             "sim_newton_world.PhysicsDR.simulation.wp.launch",
             wraps=wp.launch,
@@ -404,7 +426,7 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
                 [self.hypothesis.copy()],
                 ("mug_tree",),
                 forbidden_contact_pairs=(("mug_tree", PLANE),),
-                duration=2.0 / self.sampler.solver_config.fps,
+                duration=duration,
             )
 
         contact_launches = [
@@ -412,9 +434,22 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             for call in launch.call_args_list
             if call.args and call.args[0] is sample_terminal_contacts
         ]
-        self.assertEqual(len(contact_launches), 10)
+        frame_duration = (
+            self.sampler.solver_config.sim_substeps
+            * self.sampler.solver_config.dt
+        )
+        expected_steps = (
+            math.ceil(
+                self.sampler.objective_config.terminal_contact_window
+                / frame_duration
+            )
+            * self.sampler.solver_config.sim_substeps
+        )
+        rollout_steps = math.ceil(duration / self.sampler.solver_config.dt)
+        self.assertEqual(len(contact_launches), expected_steps)
+        self.assertLess(len(contact_launches), rollout_steps)
 
-    def test_contact_rollout_captures_only_rollout_and_terminal_graphs(self) -> None:
+    def test_contact_rollout_captures_initial_rollout_and_terminal_graphs(self) -> None:
         evaluator = self.evaluator(True)
         with mock.patch.object(
             evaluator,
@@ -425,10 +460,10 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
                 [self.hypothesis.copy()],
                 ("mug_tree",),
                 forbidden_contact_pairs=(("mug_tree", PLANE),),
-                duration=2.0 / self.sampler.solver_config.fps,
+                duration=0.2,
             )
 
-        self.assertEqual(capture.call_count, 2)
+        self.assertEqual(capture.call_count, 3)
 
     def test_penetration_gates_mixed_batch_after_rollout(self) -> None:
         penetrating = self.hypothesis.copy()

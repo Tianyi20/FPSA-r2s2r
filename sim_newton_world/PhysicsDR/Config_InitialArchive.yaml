@@ -15,14 +15,12 @@ search:
   default:
     # Bounds define each object's local Delta_T_O in T_WO' = T_WO^0 @ Delta_T_O.
     translation: [0.03, 0.03, 0.03]
-    rotation_deg: [40.0, 40.0, 40.0]
+    rotation_deg: [45.0, 45.0, 45.0]
     com_fraction: [0.12, 0.12, 0.12]
-
-
 shape:
   density: 500.0
   ke: 2500.0
-  kd: 400.0
+  kd: 100.0
   kf: 1.0e3
   restitution: 0.0
   margin: 0.0
@@ -32,24 +30,34 @@ shape:
   mu_torsional: 0.005
   # Keep this slightly above MuJoCo Warp's MJ_MINMU=1e-5 after float32 conversion.
   mu_rolling: 0.0005
-  friction: 2.0  # Fixed lateral friction for objects and ground.
+  friction: 0.2  # Fixed lateral friction for objects and ground.
 
 simulation:
-  fps: 120
+  fps: 60
   sim_substeps: 10
-  duration: 0.5
+  # Give contacts enough time to dissipate the launch transient before scoring.
+  # The previous 0.5 s rollout was still measuring residual cup motion.
+  duration: 1.0
   gravity: [0.0, 0.0, -9.81]
   iterations: 60
   line_search_iterations: 100
   nconmax: 1000
   njmax: 2000
-  impratio: 50.0
+  impratio: 10.0
+  # Free-joint viscous damping removes the persistent Stage-2 sliding mode.
+  # A scan on a contact-feasible two-cup pose raised q from 0.73 to 0.993.
+  dof_damping: 0.04
 
 objective:
+  # Motion is averaged over the full rollout and pose drift is initial-to-final.
+  # Only initial overlap is a hard penetration error; contacts are checked over
+  # a longer terminal window to avoid one-frame contact jitter.
+  initial_penetration_window: 0.1
+  terminal_contact_window: 0.1
   linear_scale_default: 0.1 # 线速度归一化尺度
   angular_scale_default: 1.0 # 角速度归一化尺度
   rotation_weight: 1.0 # 旋转惩罚权重
-  max_penetration: 0.002 # 硬约束：最大穿透超过 2 mm 时 quality 置零
+  max_penetration: 0.002 # 硬约束：前 0.1 s 最大穿透超过 2 mm 时 quality 置零
   drift_weight: 1.0
   position_drift_scale: 0.02 # 2 cm translation 归一化尺度
   rotation_drift_scale_deg: 10.0 # 10 degrees rotation 归一化尺度
@@ -77,7 +85,10 @@ qd:
   x0_spread: 1.0
   physics_feedback:
     enabled: true
-    sigma: 0.05
+    sigma: 0.01
+    # Settled poses can cross a search bound slightly. Replay them without
+    # widening the random / CMA search volume in all 12 stage-2 dimensions.
+    bound_slack: 0.1
   early_stop:
     enabled: true
     top_k: 16
@@ -97,6 +108,6 @@ visualization:
   enabled: true
   source: archive_top_elites  # archive_top_elites | physics_feedback_ask
   top_k: 10
-  headless: true
+  headless: false
   video_fps: 60
   save_video: true
