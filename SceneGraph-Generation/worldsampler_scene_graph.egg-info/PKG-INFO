@@ -1,0 +1,9 @@
+Metadata-Version: 2.4
+Name: worldsampler-scene-graph
+Version: 0.1.0
+Summary: RGB-only multi-view physical scene graph inference and joint-node optimization ordering
+Requires-Python: >=3.10
+Requires-Dist: pydantic<3,>=2.11
+Requires-Dist: vllm==0.15.1
+Provides-Extra: test
+Requires-Dist: pytest<10,>=8; extra == "test"

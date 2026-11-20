@@ -1,0 +1,581 @@
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+from .schemas import OptimizationPlan, PhysicalSceneGraph
+
+
+Point = tuple[float, float]
+_FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
+
+@dataclass
+class _Instance:
+    mask: Image.Image
+    center: Point
+    label_position: Point
+
+
+def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    try:
+        return ImageFont.truetype(_FONT_PATH, size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+def _draw_edge(
+    draw: ImageDraw.ImageDraw,
+    source: Point,
+    target: Point,
+    *,
+    label: str,
+    directed: bool,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    color: tuple[int, int, int, int],
+    width: int,
+) -> None:
+    dx, dy = target[0] - source[0], target[1] - source[1]
+    length = math.hypot(dx, dy)
+    if length < 1:
+        return
+    ux, uy = dx / length, dy / length
+    padding = min(36, length / 4)
+    start = (source[0] + ux * padding, source[1] + uy * padding)
+    end = (target[0] - ux * padding, target[1] - uy * padding)
+    draw.line((start, end), fill=color, width=width)
+
+    if directed:
+        arrow_size = max(10, width * 4)
+        angle = math.atan2(end[1] - start[1], end[0] - start[0])
+        left = (
+            end[0] - arrow_size * math.cos(angle - 0.55),
+            end[1] - arrow_size * math.sin(angle - 0.55),
+        )
+        right = (
+            end[0] - arrow_size * math.cos(angle + 0.55),
+            end[1] - arrow_size * math.sin(angle + 0.55),
+        )
+        draw.polygon((end, left, right), fill=color)
+    else:
+        radius = max(4, width + 1)
+        for point in (start, end):
+            draw.ellipse(
+                (
+                    point[0] - radius,
+                    point[1] - radius,
+                    point[0] + radius,
+                    point[1] + radius,
+                ),
+                fill=color,
+            )
+
+    if label:
+        midpoint = ((start[0] + end[0]) / 2, (start[1] + end[1]) / 2)
+        bounds = draw.textbbox((0, 0), label, font=font)
+        text_width = bounds[2] - bounds[0]
+        text_height = bounds[3] - bounds[1]
+        box = (
+            midpoint[0] - text_width / 2 - 5,
+            midpoint[1] - text_height / 2 - 4,
+            midpoint[0] + text_width / 2 + 5,
+            midpoint[1] + text_height / 2 + 4,
+        )
+        draw.rounded_rectangle(box, radius=5, fill=(8, 12, 20, 225))
+        draw.text(
+            (midpoint[0] - text_width / 2, midpoint[1] - text_height / 2),
+            label,
+            font=font,
+            fill=(255, 255, 255, 255),
+        )
+
+
+def _draw_node(
+    draw: ImageDraw.ImageDraw,
+    center: Point,
+    text: str,
+    *,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    outline: tuple[int, int, int, int],
+    width: int,
+) -> None:
+    bounds = draw.multiline_textbbox(
+        (0, 0), text, font=font, spacing=3, align="center"
+    )
+    text_width = bounds[2] - bounds[0]
+    text_height = bounds[3] - bounds[1]
+    box = (
+        center[0] - text_width / 2 - 9,
+        center[1] - text_height / 2 - 7,
+        center[0] + text_width / 2 + 9,
+        center[1] + text_height / 2 + 7,
+    )
+    draw.rounded_rectangle(
+        box,
+        radius=8,
+        fill=(8, 12, 20, 220),
+        outline=outline,
+        width=width,
+    )
+    draw.multiline_text(
+        (center[0], center[1] - text_height / 2),
+        text,
+        font=font,
+        fill=(255, 255, 255, 255),
+        anchor="ma",
+        spacing=3,
+        align="center",
+    )
+
+
+def _load_instances(
+    dataset_dir: Path,
+    image_path: Path,
+    object_ids: list[str],
+    image_size: tuple[int, int],
+) -> dict[str, _Instance]:
+    instances: dict[str, _Instance] = {}
+    for object_id in object_ids:
+        mask_path = dataset_dir / object_id / f"{image_path.stem}.png"
+        with Image.open(mask_path) as mask_image:
+            if mask_image.size != image_size:
+                raise ValueError(
+                    f"Mask size {mask_image.size} does not match RGB size "
+                    f"{image_size}: {mask_path}"
+                )
+            mask = (
+                mask_image.getchannel("A")
+                if "A" in mask_image.getbands()
+                else mask_image.convert("L")
+            )
+            mask = mask.point(lambda value: 255 if value else 0)
+        bounds = mask.getbbox()
+        if bounds is None:
+            raise ValueError(f"Empty mask: {mask_path}")
+        left, top, right, bottom = bounds
+        center = ((left + right) / 2, (top + bottom) / 2)
+        instances[object_id] = _Instance(
+            mask=mask,
+            center=center,
+            label_position=(center[0], max(22, top - 14)),
+        )
+    return instances
+
+
+def _overlay_masks(
+    rgb: Image.Image,
+    instances: dict[str, _Instance],
+    instance_colors: dict[str, list[int]],
+) -> Image.Image:
+    canvas = rgb.convert("RGBA")
+    for object_id, instance in instances.items():
+        color = tuple(instance_colors[object_id])
+        layer = Image.new("RGBA", rgb.size, (0, 0, 0, 0))
+        layer.paste(color + (70,), mask=instance.mask)
+        canvas = Image.alpha_composite(canvas, layer)
+    return canvas
+
+
+def _physical_positions(
+    scene_graph: PhysicalSceneGraph,
+    image_size: tuple[int, int],
+) -> dict[str, Point]:
+    levels = {root: 0 for root in scene_graph.root_nodes}
+    outgoing: dict[str, list[str]] = {}
+    for relation in scene_graph.relations:
+        if relation.directed:
+            outgoing.setdefault(relation.source, []).append(relation.target)
+
+    queue = deque(scene_graph.root_nodes)
+    while queue:
+        source = queue.popleft()
+        for target in outgoing.get(source, []):
+            if target not in levels:
+                levels[target] = levels[source] + 1
+                queue.append(target)
+
+    fallback_level = max(levels.values(), default=0) + 1
+    for object_id in scene_graph.objects:
+        levels.setdefault(object_id, fallback_level)
+
+    nodes_by_level: dict[int, list[str]] = {}
+    for node, level in levels.items():
+        nodes_by_level.setdefault(level, []).append(node)
+
+    max_level = max(nodes_by_level, default=0)
+    scale = max(1.0, image_size[0] / 1280)
+    vertical_gap = min(
+        150 * scale,
+        (image_size[1] - 80 * scale) / max(1, max_level),
+    )
+    bottom = image_size[1] - 35 * scale
+    positions: dict[str, Point] = {}
+    for level, nodes in nodes_by_level.items():
+        ordered = sorted(nodes)
+        for index, node in enumerate(ordered):
+            if len(ordered) == 1:
+                x_position = image_size[0] / 2
+            else:
+                horizontal_margin = image_size[0] * 0.18
+                x_position = horizontal_margin + index * (
+                    image_size[0] - 2 * horizontal_margin
+                ) / (len(ordered) - 1)
+            positions[node] = (
+                x_position,
+                bottom - level * vertical_gap,
+            )
+    return positions
+
+
+def _draw_physical_graph(
+    canvas: Image.Image,
+    scene_graph: PhysicalSceneGraph,
+    positions: dict[str, Point],
+    instance_colors: dict[str, list[int]],
+) -> None:
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    scale = max(1.0, canvas.width / 1280)
+    node_font = _font(round(20 * scale))
+    edge_font = _font(round(16 * scale))
+    edge_width = max(4, round(6 * scale))
+    node_width = max(2, round(2 * scale))
+
+    for relation in scene_graph.relations:
+        color = (
+            (255, 176, 64, 255)
+            if relation.relation == "touch"
+            else (76, 201, 240, 255)
+        )
+        _draw_edge(
+            draw,
+            positions[relation.source],
+            positions[relation.target],
+            label=f"{relation.relation} {relation.confidence:.2f}",
+            directed=relation.directed,
+            font=edge_font,
+            color=color,
+            width=edge_width,
+        )
+
+    for root in scene_graph.root_nodes:
+        _draw_node(
+            draw,
+            positions[root],
+            root,
+            font=node_font,
+            outline=(210, 218, 230, 255),
+            width=node_width,
+        )
+    for object_id in scene_graph.objects:
+        _draw_node(
+            draw,
+            positions[object_id],
+            object_id,
+            font=node_font,
+            outline=tuple(instance_colors[object_id]) + (255,),
+            width=node_width,
+        )
+
+
+def _annotate_physical_scene(
+    rgb: Image.Image,
+    instances: dict[str, _Instance],
+    scene_graph: PhysicalSceneGraph,
+    instance_colors: dict[str, list[int]],
+) -> Image.Image:
+    canvas = _overlay_masks(rgb, instances, instance_colors)
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    scale = max(0.8, rgb.width / 1280)
+    node_font = _font(round(22 * scale))
+    edge_font = _font(round(16 * scale))
+    edge_width = max(4, round(6 * scale))
+    node_width = max(2, round(2 * scale))
+    positions = {name: item.center for name, item in instances.items()}
+    for index, root in enumerate(scene_graph.root_nodes):
+        positions[root] = (
+            rgb.width * (index + 1) / (len(scene_graph.root_nodes) + 1),
+            rgb.height - 28 * scale,
+        )
+
+    for relation in scene_graph.relations:
+        color = (
+            (255, 176, 64, 245)
+            if relation.relation == "touch"
+            else (76, 201, 240, 245)
+        )
+        _draw_edge(
+            draw,
+            positions[relation.source],
+            positions[relation.target],
+            label="",
+            directed=relation.directed,
+            font=edge_font,
+            color=color,
+            width=edge_width,
+        )
+
+    for root in scene_graph.root_nodes:
+        _draw_node(
+            draw,
+            positions[root],
+            root,
+            font=node_font,
+            outline=(210, 218, 230, 255),
+            width=node_width,
+        )
+    for object_id, instance in instances.items():
+        _draw_node(
+            draw,
+            instance.label_position,
+            object_id,
+            font=node_font,
+            outline=tuple(instance_colors[object_id]) + (255,),
+            width=node_width,
+        )
+    return canvas
+
+
+def _draw_optimization_graph(
+    canvas: Image.Image,
+    optimization_plan: OptimizationPlan,
+) -> None:
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    scale = max(1.0, canvas.width / 1280)
+    node_font = _font(round(20 * scale))
+    edge_width = max(4, round(6 * scale))
+    node_width = max(2, round(2 * scale))
+    units = optimization_plan.optimization_order
+    positions = [
+        (canvas.width / 2, canvas.height * (index + 1) / (len(units) + 1))
+        for index in range(len(units))
+    ]
+
+    for source, target in zip(positions, positions[1:]):
+        _draw_edge(
+            draw,
+            source,
+            target,
+            label="",
+            directed=True,
+            font=node_font,
+            color=(76, 201, 240, 255),
+            width=edge_width,
+        )
+    for step, (members, center) in enumerate(zip(units, positions), start=1):
+        is_joint = len(members) > 1
+        text = (
+            f"{step}  JOINT OPTIMIZATION\n" + " + ".join(members)
+            if is_joint
+            else f"{step}  {members[0]}"
+        )
+        _draw_node(
+            draw,
+            center,
+            text,
+            font=node_font,
+            outline=(255, 176, 64, 255)
+            if is_joint
+            else (76, 201, 240, 255),
+            width=node_width,
+        )
+
+
+def _annotate_optimization_scene(
+    rgb: Image.Image,
+    instances: dict[str, _Instance],
+    optimization_plan: OptimizationPlan,
+    instance_colors: dict[str, list[int]],
+) -> Image.Image:
+    canvas = _overlay_masks(rgb, instances, instance_colors)
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    scale = max(0.8, rgb.width / 1280)
+    node_font = _font(round(22 * scale))
+    edge_font = _font(round(16 * scale))
+    edge_width = max(4, round(6 * scale))
+    node_width = max(2, round(2 * scale))
+
+    units = optimization_plan.optimization_order
+    unit_centers = [
+        (
+            sum(instances[name].center[0] for name in members) / len(members),
+            sum(instances[name].center[1] for name in members) / len(members),
+        )
+        for members in units
+    ]
+    for source, target in zip(unit_centers, unit_centers[1:]):
+        _draw_edge(
+            draw,
+            source,
+            target,
+            label="",
+            directed=True,
+            font=edge_font,
+            color=(76, 201, 240, 245),
+            width=edge_width,
+        )
+
+    for step, members in enumerate(units, start=1):
+        is_joint = len(members) > 1
+        if is_joint:
+            anchor = instances[members[0]].center
+            for member in members[1:]:
+                _draw_edge(
+                    draw,
+                    anchor,
+                    instances[member].center,
+                    label="",
+                    directed=False,
+                    font=edge_font,
+                    color=(255, 176, 64, 245),
+                    width=edge_width,
+                )
+        for member in members:
+            text = f"{step}J  {member}" if is_joint else f"{step}  {member}"
+            _draw_node(
+                draw,
+                instances[member].label_position,
+                text,
+                font=node_font,
+                outline=(255, 176, 64, 255)
+                if is_joint
+                else tuple(instance_colors[member]) + (255,),
+                width=node_width,
+            )
+    return canvas
+
+
+def _graph_panel(size: tuple[int, int]) -> Image.Image:
+    panel = Image.new("RGBA", size, (0, 0, 0, 0))
+    ImageDraw.Draw(panel, "RGBA").rounded_rectangle(
+        (0, 0, size[0] - 1, size[1] - 1),
+        radius=16,
+        fill=(14, 18, 24, 218),
+        outline=(92, 104, 120, 230),
+        width=2,
+    )
+    return panel
+
+
+def _place_graph(
+    scene: Image.Image,
+    graph: Image.Image,
+    instances: dict[str, _Instance],
+) -> Image.Image:
+    margin = 16
+    width, height = scene.size
+    panel_width, panel_height = graph.size
+    candidates = [
+        (width - panel_width - margin, height - panel_height - margin),
+        (width - panel_width - margin, margin),
+        (margin, height - panel_height - margin),
+        (margin, margin),
+    ]
+    combined_mask = Image.new("L", scene.size, 0)
+    avoid_draw = ImageDraw.Draw(combined_mask)
+    padding = max(20, round(min(scene.size) * 0.035))
+    for instance in instances.values():
+        combined_mask.paste(255, mask=instance.mask)
+        bounds = instance.mask.getbbox()
+        if bounds is not None:
+            left, top, right, bottom = bounds
+            avoid_draw.rectangle(
+                (
+                    max(0, left - padding),
+                    max(0, top - padding),
+                    min(width, right + padding),
+                    min(height, bottom + padding),
+                ),
+                fill=255,
+            )
+        label_x, label_y = instance.label_position
+        avoid_draw.rectangle(
+            (
+                max(0, label_x - 160),
+                max(0, label_y - 34),
+                min(width, label_x + 160),
+                min(height, label_y + 34),
+            ),
+            fill=255,
+        )
+
+    def overlap(position: tuple[int, int]) -> int:
+        left, top = position
+        crop = combined_mask.crop(
+            (left, top, left + panel_width, top + panel_height)
+        )
+        return crop.histogram()[255]
+
+    position = min(candidates, key=overlap)
+    canvas = scene.convert("RGBA")
+    canvas.alpha_composite(graph, dest=position)
+    return canvas.convert("RGB")
+
+
+def render_scene_graph_visualizations(
+    *,
+    dataset_dir: Path,
+    image_paths: list[Path],
+    scene_graph: PhysicalSceneGraph,
+    optimization_plan: OptimizationPlan,
+    instance_colors: dict[str, list[int]],
+    output_dir: Path,
+) -> dict[str, list[Path]]:
+    """Render mask-grounded annotations with an automatically placed graph."""
+    physical_dir = output_dir / "physical_dependency"
+    optimization_dir = output_dir / "optimization_order"
+    physical_dir.mkdir(parents=True, exist_ok=True)
+    optimization_dir.mkdir(parents=True, exist_ok=True)
+    outputs = {"physical_dependency": [], "optimization_order": []}
+
+    for image_path in image_paths:
+        with Image.open(image_path) as image:
+            rgb = image.convert("RGB")
+        instances = _load_instances(
+            dataset_dir,
+            image_path,
+            scene_graph.objects,
+            rgb.size,
+        )
+        margin = 16
+        panel_size = (
+            min(max(460, round(rgb.width * 0.42)), rgb.width - 2 * margin),
+            min(max(340, round(rgb.height * 0.46)), rgb.height - 2 * margin),
+        )
+
+        physical_scene = _annotate_physical_scene(
+            rgb,
+            instances,
+            scene_graph,
+            instance_colors,
+        )
+        physical_graph = _graph_panel(panel_size)
+        _draw_physical_graph(
+            physical_graph,
+            scene_graph,
+            _physical_positions(scene_graph, panel_size),
+            instance_colors,
+        )
+
+        optimization_scene = _annotate_optimization_scene(
+            rgb,
+            instances,
+            optimization_plan,
+            instance_colors,
+        )
+        optimization_graph = _graph_panel(panel_size)
+        _draw_optimization_graph(optimization_graph, optimization_plan)
+
+        physical_path = physical_dir / f"{image_path.stem}.png"
+        optimization_path = optimization_dir / f"{image_path.stem}.png"
+        _place_graph(physical_scene, physical_graph, instances).save(physical_path)
+        _place_graph(optimization_scene, optimization_graph, instances).save(
+            optimization_path
+        )
+        outputs["physical_dependency"].append(physical_path)
+        outputs["optimization_order"].append(optimization_path)
+
+    return outputs

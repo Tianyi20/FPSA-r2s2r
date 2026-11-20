@@ -2,14 +2,49 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
+import coacd
 import numpy as np
 import trimesh
 import yaml
 from scipy.spatial.transform import Rotation
 
 import newton
+
+
+def coacd_convex_decomposition(obj_filename,threshold = 0.03, preprocess_resolution = 100):
+    """
+    COACD convex decomposition
+    """
+    output_file = os.path.splitext(obj_filename)[0] + "_coacd.obj"
+
+    if os.path.exists(output_file):
+        print(f"[COACD]: Convex decomposition mesh {output_file} exists")
+        return output_file
+    
+    mesh = trimesh.load(obj_filename, force="mesh")
+    mesh = coacd.Mesh(mesh.vertices, mesh.faces)
+    #result = coacd.run_coacd(mesh, threshold= 0.02, mcts_max_depth= 5, mcts_nodes= 30, preprocess_mode= "False") # a list of convex hulls.
+    result = coacd.run_coacd(
+        mesh,
+        threshold=threshold,
+        preprocess_mode="auto",
+        preprocess_resolution=preprocess_resolution,
+    )
+
+    mesh_parts = []
+    for vs, fs in result:
+        mesh_parts.append(trimesh.Trimesh(vs, fs))
+    scene = trimesh.Scene()
+    np.random.seed(0)
+    for p in mesh_parts:
+        p.visual.vertex_colors[:, :3] = (np.random.rand(3) * 255).astype(np.uint8)
+        scene.add_geometry(p)
+    scene.export(output_file)
+
+    return output_file
 
 
 def load_grasp_pose(path: str | Path) -> dict:

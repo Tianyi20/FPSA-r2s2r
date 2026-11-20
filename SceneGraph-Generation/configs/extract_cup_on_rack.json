@@ -1,0 +1,11 @@
+{
+  "model_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16",
+  "tokenizer_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16-tokenizer-fixed",
+  "dataset_dir": "/home/render1/tianyi/FPSA-r2s2r/source_worlds/WorldSampler/dataset/ExtractCupOnRack",
+  "object_ids": [
+    "manipulated_cup",
+    "mug_tree",
+    "static_cup"
+  ],
+  "max_images": 8
+}

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "worldsampler-scene-graph"
+version = "0.1.0"
+description = "RGB-and-colored-segmentation scene graph inference and joint-node ordering"
+requires-python = ">=3.10"
+dependencies = [
+  "pydantic>=2.11,<3",
+  "vllm==0.15.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+
+[tool.setuptools.packages.find]
+include = ["scene_graph_generation*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

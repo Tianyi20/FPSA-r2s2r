@@ -1,0 +1,5 @@
+pydantic<3,>=2.11
+vllm==0.15.1
+
+[test]
+pytest<10,>=8

@@ -1,0 +1,733 @@
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+import trimesh
+from scipy.spatial.transform import Rotation
+
+from sim_newton_world.PhysicsDR.QD_Sampling import QD_Sampling
+from sim_newton_world.PhysicsDR.core import (
+    PLANE,
+    DescriptorEntry,
+    DiversityConfig,
+    HypothesisCodec,
+    MeshCatalog,
+    MeshConfig,
+    MotionObjectiveConfig,
+    PoseDescriptor,
+    QDConfig,
+    SceneGraphPlan,
+    SearchBounds,
+    SolverConfig,
+    StagePlan,
+    ValidationConfig,
+    WorldHypothesis,
+    newton_world_pose,
+    sam3d_local_vertices,
+)
+from sim_newton_world.PhysicsDR.simulation import confirmed_terminal_contacts
+
+
+REPOSITORY = Path(__file__).resolve().parents[3]
+DATASET = REPOSITORY / "source_worlds/WorldSampler/dataset/ExtractCupOnRack"
+RECONSTRUCTION = DATASET / (
+    "ExtractCupOnRack_manipulated_cup_mug_tree_static_cup_multiobj_"
+    "s1a30_s2e30_20261107_150347"
+)
+OBJECT_NAMES = ("mug_tree", "manipulated_cup", "static_cup")
+
+
+class Sam3DAssetTests(unittest.TestCase):
+    def test_inertial_properties_use_watertight_coacd_parts(self) -> None:
+        assets = MeshCatalog(MeshConfig(reconstruction_dir=RECONSTRUCTION)).load()
+        for asset in assets.values():
+            self.assertGreater(asset.mass, 0.0)
+            self.assertTrue(np.all(np.isfinite(asset.com)))
+            self.assertTrue(np.all(np.linalg.eigvalsh(asset.inertia) > 0.0))
+
+    def test_canonical_assets_reconstruct_world_meshes(self) -> None:
+        for name in OBJECT_NAMES:
+            object_dir = RECONSTRUCTION / name
+            canonical = trimesh.load(
+                object_dir / "result.obj", force="mesh", process=False
+            )
+            world = trimesh.load(
+                object_dir / "mesh_World_frame/object_world.obj",
+                force="mesh",
+                process=False,
+            )
+            with np.load(object_dir / "params.npz", allow_pickle=False) as params:
+                local = sam3d_local_vertices(
+                    canonical.vertices, np.asarray(params["scale"]).reshape(3)
+                )
+                pose = newton_world_pose(
+                    np.asarray(params["translation"]).reshape(3),
+                    np.asarray(params["rotation"]).reshape(4),
+                )
+            reconstructed = local @ pose[:3, :3].T + pose[:3, 3]
+            error = np.max(
+                np.linalg.norm(reconstructed - np.asarray(world.vertices), axis=1)
+            )
+            self.assertLess(error, 1.0e-6, msg=f"{name}: {error}")
+
+
+class ObjectLocalSamplingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        nominal = np.eye(4)
+        nominal[:3, :3] = Rotation.from_euler(
+            "xyz", (20.0, -15.0, 35.0), degrees=True
+        ).as_matrix()
+        nominal[:3, 3] = (0.3, -0.1, 0.2)
+        self.nominal = nominal
+        self.assets = {
+            "object": SimpleNamespace(
+                nominal_pose=nominal,
+                extents=np.asarray((0.2, 0.3, 0.4)),
+            )
+        }
+        self.bounds = {
+            "object": SearchBounds(
+                translation=np.asarray((0.02, 0.03, 0.04)),
+                rotation=np.deg2rad((10.0, 12.0, 14.0)),
+                com_fraction=np.asarray((0.1, 0.1, 0.1)),
+            )
+        }
+        self.plan = StagePlan(
+            index=0,
+            unit=("object",),
+            conditioned_on=(PLANE,),
+        )
+
+    def test_identity_solution_returns_nominal_pose(self) -> None:
+        hypothesis = HypothesisCodec(self.plan, self.assets, self.bounds).decode(
+            np.zeros(6)
+        )
+        np.testing.assert_allclose(hypothesis.poses["object"], self.nominal)
+        np.testing.assert_allclose(hypothesis.com_offsets["object"], np.zeros(3))
+
+    def test_pose_perturbation_is_right_multiplied(self) -> None:
+        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
+        hypothesis = HypothesisCodec(self.plan, self.assets, self.bounds).decode(
+            solution
+        )
+        delta = np.eye(4)
+        delta[:3, 3] = solution[:3] * self.bounds["object"].translation
+        delta[:3, :3] = Rotation.from_rotvec(
+            solution[3:6] * self.bounds["object"].rotation
+        ).as_matrix()
+        np.testing.assert_allclose(
+            hypothesis.poses["object"], self.nominal @ delta, atol=1.0e-12
+        )
+
+    def test_codec_round_trip_preserves_object_local_solution(self) -> None:
+        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+
+        encoded = codec.encode(codec.decode(solution))
+
+        np.testing.assert_allclose(encoded, solution, atol=1.0e-12)
+        np.testing.assert_allclose(
+            codec.decode(encoded).poses["object"],
+            codec.decode(solution).poses["object"],
+            atol=1.0e-12,
+        )
+
+    def test_codec_encode_does_not_clip_out_of_bounds_pose(self) -> None:
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+        hypothesis = codec.decode(np.zeros(6))
+        local_delta = np.eye(4)
+        local_delta[0, 3] = 1.25 * self.bounds["object"].translation[0]
+        hypothesis.poses["object"] = self.nominal @ local_delta
+
+        encoded = codec.encode(hypothesis)
+
+        self.assertAlmostEqual(encoded[0], 1.25)
+
+    def test_codec_decodes_coordinates_beyond_nominal_bounds(self) -> None:
+        solution = np.full(6, 1.05)
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+
+        replayed = codec.decode(solution)
+
+        np.testing.assert_allclose(codec.encode(replayed), solution, atol=1.0e-12)
+
+    def test_codec_rejects_nonfinite_solution(self) -> None:
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+        solution = np.zeros(6)
+        solution[0] = np.nan
+
+        with self.assertRaisesRegex(ValueError, "finite"):
+            codec.decode(solution)
+
+    def test_codec_and_descriptor_use_stage_reference_pose(self) -> None:
+        reference = self.nominal.copy()
+        reference[:3, 3] += (0.04, -0.02, 0.01)
+        references = {"object": reference}
+        codec = HypothesisCodec(
+            self.plan,
+            self.assets,
+            self.bounds,
+            reference_poses=references,
+        )
+        descriptor = PoseDescriptor(
+            (DescriptorEntry("object"),),
+            self.assets,
+            self.bounds,
+            reference_poses=references,
+        )
+        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
+
+        hypothesis = codec.decode(solution)
+
+        np.testing.assert_allclose(codec.decode(np.zeros(6)).poses["object"], reference)
+        np.testing.assert_allclose(codec.encode(hypothesis), solution, atol=1.0e-12)
+        np.testing.assert_allclose(
+            descriptor.measure(hypothesis), solution[:3], atol=1.0e-12
+        )
+
+    def test_descriptor_recovers_local_pose_coordinates(self) -> None:
+        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
+        hypothesis = HypothesisCodec(self.plan, self.assets, self.bounds).decode(
+            solution
+        )
+        descriptor = PoseDescriptor(
+            (DescriptorEntry("object"),), self.assets, self.bounds
+        )
+        np.testing.assert_allclose(
+            descriptor.measure(hypothesis), solution[:3], atol=1.0e-12
+        )
+        self.assertEqual(descriptor.dimension, 3)
+
+    def test_conditioned_parent_is_not_used_for_object_perturbation(self) -> None:
+        parent = np.eye(4)
+        parent[:3, :3] = Rotation.from_euler("z", 60.0, degrees=True).as_matrix()
+        parent[:3, 3] = (0.2, 0.1, 0.05)
+        child = self.nominal.copy()
+        assets = {
+            "parent": SimpleNamespace(nominal_pose=parent, extents=np.ones(3)),
+            "object": SimpleNamespace(
+                nominal_pose=child,
+                extents=self.assets["object"].extents,
+            ),
+        }
+        plan = StagePlan(
+            index=1,
+            unit=("object",),
+            conditioned_on=("parent",),
+        )
+        solution = np.asarray((0.4, 0.2, -0.3, -0.2, 0.1, 0.3))
+        hypothesis = HypothesisCodec(plan, assets, self.bounds).decode(solution)
+        descriptor = PoseDescriptor((DescriptorEntry("object"),), assets, self.bounds)
+        expected_delta = np.eye(4)
+        expected_delta[:3, 3] = solution[:3] * self.bounds["object"].translation
+        expected_delta[:3, :3] = Rotation.from_rotvec(
+            solution[3:6] * self.bounds["object"].rotation
+        ).as_matrix()
+        np.testing.assert_allclose(
+            hypothesis.poses["object"], child @ expected_delta, atol=1.0e-12
+        )
+        np.testing.assert_allclose(
+            descriptor.measure(hypothesis), solution[:3], atol=1.0e-12
+        )
+
+    def test_rotation_is_only_included_when_configured(self) -> None:
+        solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
+        hypothesis = HypothesisCodec(self.plan, self.assets, self.bounds).decode(
+            solution
+        )
+        descriptor = PoseDescriptor(
+            (DescriptorEntry("object"),),
+            self.assets,
+            self.bounds,
+            DiversityConfig.from_mapping(
+                {"translation": ["x", "z"], "rotation": ["y"]}
+            ),
+        )
+        np.testing.assert_allclose(
+            descriptor.measure(hypothesis), solution[[0, 2, 4]], atol=1.0e-12
+        )
+
+    def test_descriptor_dimension_scales_with_all_optimized_objects(self) -> None:
+        second_nominal = self.nominal.copy()
+        second_nominal[:3, 3] += (0.1, 0.0, 0.0)
+        assets = {
+            **self.assets,
+            "second": SimpleNamespace(
+                nominal_pose=second_nominal,
+                extents=np.asarray((0.2, 0.3, 0.4)),
+            ),
+        }
+        bounds = {**self.bounds, "second": self.bounds["object"]}
+        descriptor = PoseDescriptor(
+            (
+                DescriptorEntry("object"),
+                DescriptorEntry("second"),
+            ),
+            assets,
+            bounds,
+        )
+        self.assertEqual(descriptor.dimension, 2 * 3)
+
+    def test_joint_stage_descriptor_uses_first_optimized_object(self) -> None:
+        plan = StagePlan(
+            index=1,
+            unit=("first", "second"),
+            conditioned_on=("parent",),
+        )
+        entries = QD_Sampling._descriptor_for_stage(plan)
+        self.assertEqual([entry.object_name for entry in entries], ["first"])
+
+    def test_joint_stage_diversity_is_xyz_translation_only(self) -> None:
+        plan = StagePlan(
+            index=1,
+            unit=("first", "second"),
+            conditioned_on=("parent",),
+        )
+        configured = DiversityConfig.from_mapping(
+            {"translation": ["x"], "rotation": ["y", "z"]}
+        )
+        diversity = QD_Sampling._diversity_for_stage(plan, configured)
+        self.assertEqual(diversity.translation_axes, (0, 1, 2))
+        self.assertEqual(diversity.rotation_axes, ())
+        self.assertEqual(diversity.dimensions_per_object, 3)
+
+    def test_stage_contact_pairs_expand_all_optimized_objects(self) -> None:
+        plan = StagePlan(
+            index=1,
+            unit=("manipulated_cup", "static_cup"),
+            conditioned_on=("mug_tree",),
+        )
+        self.assertEqual(
+            plan.required_contact_pairs,
+            (
+                ("manipulated_cup", "mug_tree"),
+                ("static_cup", "mug_tree"),
+            ),
+        )
+        constraints = plan.contact_constraints(
+            ("mug_tree", "manipulated_cup", "static_cup", PLANE)
+        )
+        self.assertEqual(
+            constraints.allowed,
+            (("manipulated_cup", "static_cup"),),
+        )
+        self.assertEqual(
+            constraints.forbidden,
+            (
+                ("manipulated_cup", PLANE),
+                ("static_cup", PLANE),
+            ),
+        )
+
+    def test_terminal_contact_confirmation_filters_one_step_jitter(self) -> None:
+        samples = np.zeros((3, 10, 1), dtype=np.int32)
+        samples[0, -1, 0] = 1
+        samples[1, -2:, 0] = 1
+        samples[2, (-3, -1), 0] = 1
+
+        confirmed = confirmed_terminal_contacts(samples, 1, 10)
+
+        np.testing.assert_array_equal(confirmed[:, 0], (False, True, False))
+
+    def test_optimization_plan_derives_full_scene_contact_constraints(self) -> None:
+        scene_graph = SceneGraphPlan(
+            DATASET / "scene_graph_artifacts/optimization_plan.json"
+        )
+
+        constraints = scene_graph.contact_constraints((*OBJECT_NAMES, PLANE))
+
+        self.assertEqual(
+            constraints.required,
+            (
+                ("mug_tree", PLANE),
+                ("manipulated_cup", "mug_tree"),
+                ("static_cup", "mug_tree"),
+            ),
+        )
+        self.assertEqual(
+            constraints.allowed,
+            (("manipulated_cup", "static_cup"),),
+        )
+        self.assertEqual(
+            constraints.forbidden,
+            (
+                ("manipulated_cup", PLANE),
+                ("static_cup", PLANE),
+            ),
+        )
+
+    def test_single_object_stage_keeps_configured_diversity(self) -> None:
+        configured = DiversityConfig.from_mapping(
+            {"translation": ["x"], "rotation": ["z"]}
+        )
+        diversity = QD_Sampling._diversity_for_stage(self.plan, configured)
+        self.assertIs(diversity, configured)
+        entries = QD_Sampling._descriptor_for_stage(self.plan)
+        self.assertEqual([entry.object_name for entry in entries], ["object"])
+
+    def test_diversity_source_is_not_configurable(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown fields"):
+            DiversityConfig.from_mapping(
+                {
+                    "source": "settled_pose",
+                    "translation": ["x", "y", "z"],
+                    "rotation": [],
+                }
+            )
+
+    def test_qd_early_stop_config(self) -> None:
+        config = QDConfig.from_mapping(
+            {
+                "single_object_emitters": 128,
+                "multi_object_emitters": 64,
+                "early_stop": {
+                    "enabled": True,
+                    "top_k": 16,
+                    "min_iterations": 30,
+                    "patience": 5,
+                    "min_delta": 0.05,
+                    "min_best_quality": 0.8,
+                },
+            }
+        )
+        self.assertEqual(config.single_object_emitters, 128)
+        self.assertEqual(config.multi_object_emitters, 64)
+        self.assertTrue(config.early_stop.enabled)
+        self.assertEqual(config.early_stop.top_k, 16)
+        self.assertEqual(config.early_stop.min_iterations, 30)
+        self.assertEqual(config.early_stop.patience, 5)
+        self.assertEqual(config.early_stop.min_delta, 0.05)
+        self.assertEqual(config.early_stop.min_best_quality, 0.8)
+
+    def test_qd_physics_feedback_config(self) -> None:
+        config = QDConfig.from_mapping(
+            {
+                "single_object_emitters": 5,
+                "multi_object_emitters": 5,
+                "physics_feedback": {
+                    "enabled": True,
+                    "sigma": 0.04,
+                },
+            }
+        )
+        self.assertTrue(config.physics_feedback.enabled)
+        self.assertEqual(config.physics_feedback.sigma, 0.04)
+        self.assertEqual(config.physics_feedback.bound_slack, 0.0)
+
+    def test_feedback_admission_rejects_only_nonfinite(
+        self,
+    ) -> None:
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+        sampler = object.__new__(QD_Sampling)
+        hypotheses = [codec.decode(np.zeros(6)) for _ in range(8)]
+        settled = []
+        normalized_x = (0.2, 0.2, 0.2, 1.2, 0.2, 0.2, 0.2, 0.2)
+        for value in normalized_x:
+            pose = self.nominal.copy()
+            pose[:3, 3] += self.nominal[:3, :3] @ np.asarray(
+                (value * self.bounds["object"].translation[0], 0.0, 0.0)
+            )
+            settled.append({"object": pose})
+        settled[4]["object"] = np.full((4, 4), np.nan)
+        evaluation = SimpleNamespace(
+            qualities=np.asarray(
+                [0.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, np.inf]
+            ),
+            terminal_required_contacts=np.asarray(
+                [[True], [True], [True], [True], [True], [False], [True], [True]]
+            ),
+            forbidden_contact_detected=np.asarray(
+                [False, False, False, False, False, False, True, False]
+            ),
+            settled_poses=tuple(settled),
+        )
+
+        solutions, objectives, stats = sampler._collect_physics_feedback(
+            codec, self.plan, hypotheses, evaluation
+        )
+
+        self.assertEqual(
+            stats,
+            {
+                "collected": 8,
+                "accepted": 6,
+                "rejected_nonfinite": 2,
+            },
+        )
+        np.testing.assert_allclose(solutions[:, 0], (0.2, 0.2, 0.2, 1.2, 0.2, 0.2))
+        np.testing.assert_allclose(solutions[:, 1:], 0.0, atol=1.0e-12)
+        # A zero objective remains admissible; objective is only seed-ranking data.
+        np.testing.assert_array_equal(
+            objectives, np.asarray([0.0, 0.9, 0.8, 0.7, 0.5, 0.4])
+        )
+
+    def test_objective_diagnostics_report_shapes_and_physical_ranges(self) -> None:
+        sampler = object.__new__(QD_Sampling)
+        sampler.objective_config = SimpleNamespace(
+            drift_weight=2.0,
+            linear_scale=lambda _name: 0.05,
+            angular_scale=lambda _name: 0.5,
+        )
+        evaluation = SimpleNamespace(
+            motion_costs=np.asarray([1.0, 3.0]),
+            drift_costs=np.asarray([0.5, 1.0]),
+            linear_terms=np.asarray([[1.0], [3.0]]),
+            angular_terms=np.asarray([[1.0], [3.0]]),
+            position_drifts=np.asarray([[0.01], [0.03]]),
+            rotation_drifts_deg=np.asarray([[2.0], [6.0]]),
+            drift_terms=np.asarray([[0.5], [1.0]]),
+        )
+
+        with mock.patch("builtins.print") as print_mock:
+            sampler._print_objective_diagnostics(evaluation, ("object",))
+
+        loss_line, motion_line, drift_line = [
+            call.args[0] for call in print_mock.call_args_list
+        ]
+        self.assertIn("[objective_loss]", loss_line)
+        self.assertIn("shape=2", loss_line)
+        self.assertIn("range=[2,5]", loss_line)
+        self.assertIn("mean_linear_m_s(shape=2x1", motion_line)
+        self.assertIn("range=[0.05,0.15]", motion_line)
+        self.assertIn("mean_angular_rad_s(shape=2x1", motion_line)
+        self.assertIn("range=[0.5,1.5]", motion_line)
+        self.assertIn("[objective_pose_drift]", drift_line)
+        self.assertIn("position_m(shape=2x1", drift_line)
+        self.assertIn("rotation_deg(shape=2x1", drift_line)
+
+    def test_qd_config_rejects_legacy_fields(self) -> None:
+        with self.assertRaisesRegex(ValueError, "centroids"):
+            QDConfig.from_mapping({"centroids": 256})
+
+    def test_validation_uses_one_quality_threshold(self) -> None:
+        config = ValidationConfig.from_mapping(
+            {
+                "duration": 1.5,
+                "batch_size": 32,
+                "top_k_per_stage": 8,
+                "quality_threshold": 0.75,
+            }
+        )
+        self.assertEqual(config.duration, 1.5)
+        self.assertEqual(config.quality_threshold, 0.75)
+
+    def test_motion_objective_accepts_positive_constraint_windows(self) -> None:
+        config = MotionObjectiveConfig.from_mapping(
+            {
+                "initial_penetration_window": 0.1,
+                "terminal_contact_window": 0.2,
+            }
+        )
+        self.assertEqual(config.initial_penetration_window, 0.1)
+        self.assertEqual(config.terminal_contact_window, 0.2)
+        with self.assertRaisesRegex(ValueError, "initial_penetration_window"):
+            MotionObjectiveConfig.from_mapping({"initial_penetration_window": 0.0})
+        with self.assertRaisesRegex(ValueError, "terminal_contact_window"):
+            MotionObjectiveConfig.from_mapping({"terminal_contact_window": -1.0})
+
+    def test_solver_config_accepts_nonnegative_dof_damping(self) -> None:
+        config = SolverConfig.from_mapping({"dof_damping": 2000.0})
+        self.assertEqual(config.dof_damping, 2000.0)
+        with self.assertRaisesRegex(ValueError, "dof_damping"):
+            SolverConfig.from_mapping({"dof_damping": -1.0})
+
+    def test_post_hoc_validation_reuses_full_world_evaluation(self) -> None:
+        evaluation = SimpleNamespace(
+            qualities=np.asarray([0.8, 0.79]),
+            motion_costs=np.asarray([0.1, 0.2]),
+            drift_costs=np.asarray([0.05, 0.1]),
+            max_penetrations=np.asarray([0.0, 0.003]),
+        )
+        sampler = object.__new__(QD_Sampling)
+        sampler.composites = {
+            10: SimpleNamespace(composite_id=10, hypothesis=object()),
+            11: SimpleNamespace(composite_id=11, hypothesis=object()),
+        }
+        sampler.validation_config = SimpleNamespace(
+            batch_size=16,
+            duration=1.0,
+            quality_threshold=0.8,
+        )
+        sampler.evaluator = SimpleNamespace(evaluate=mock.Mock(return_value=evaluation))
+        sampler.scene_graph = SimpleNamespace(
+            contact_constraints=mock.Mock(
+                return_value=SimpleNamespace(
+                    required=(
+                        ("mug_tree", PLANE),
+                        ("manipulated_cup", "mug_tree"),
+                        ("static_cup", "mug_tree"),
+                    ),
+                    forbidden=(
+                        ("manipulated_cup", PLANE),
+                        ("static_cup", PLANE),
+                    ),
+                )
+            )
+        )
+        sampler.validation_results = {}
+        sampler.validated_composite_ids = []
+        sampler.stage_results = (
+            SimpleNamespace(
+                plan=StagePlan(
+                    1,
+                    ("manipulated_cup", "static_cup"),
+                    ("mug_tree",),
+                )
+            ),
+        )
+
+        sampler._validate_composites()
+
+        sampler.evaluator.evaluate.assert_called_once_with(
+            [record.hypothesis for record in sampler.composites.values()],
+            simulated_objects=OBJECT_NAMES,
+            objective_objects=("manipulated_cup", "static_cup"),
+            required_contact_pairs=(
+                ("mug_tree", PLANE),
+                ("manipulated_cup", "mug_tree"),
+                ("static_cup", "mug_tree"),
+            ),
+            forbidden_contact_pairs=(
+                ("manipulated_cup", PLANE),
+                ("static_cup", PLANE),
+            ),
+            duration=1.0,
+        )
+        self.assertEqual(sampler.validated_composite_ids, [10])
+        self.assertTrue(sampler.validation_results[10].passed)
+        self.assertEqual(
+            sampler.validation_results[11].failure_reasons,
+            ("quality_below_threshold",),
+        )
+
+    def test_com_offset_is_an_optional_solution_dimension(self) -> None:
+        solution = np.asarray((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -0.25, 0.75))
+        codec = HypothesisCodec(
+            self.plan,
+            self.assets,
+            self.bounds,
+            optimize_com_offset=True,
+        )
+        hypothesis = codec.decode(solution)
+
+        self.assertEqual(codec.solution_dim, 9)
+        np.testing.assert_allclose(
+            hypothesis.com_offsets["object"],
+            solution[6:9]
+            * self.bounds["object"].com_fraction
+            * self.assets["object"].extents,
+        )
+        np.testing.assert_allclose(codec.encode(hypothesis), solution, atol=1.0e-12)
+
+    def test_stage_composition_transports_child_with_parent(self) -> None:
+        parent_nominal = np.eye(4)
+        child_nominal = np.eye(4)
+        child_nominal[:3, 3] = (0.1, 0.2, 0.3)
+        reference_parent = parent_nominal.copy()
+        reference_parent[:3, :3] = Rotation.from_euler(
+            "z", 15.0, degrees=True
+        ).as_matrix()
+        reference_parent[:3, 3] = (0.02, -0.01, 0.005)
+        parent_settled = parent_nominal.copy()
+        parent_settled[:3, :3] = Rotation.from_euler(
+            "z", 30.0, degrees=True
+        ).as_matrix()
+        parent_settled[:3, 3] = (0.05, -0.02, 0.01)
+        child_settled = child_nominal.copy()
+        child_settled[:3, 3] += (0.0, 0.01, -0.02)
+
+        def hypothesis(parent_pose, child_pose):
+            return WorldHypothesis(
+                poses={"parent": parent_pose.copy(), "child": child_pose.copy()},
+                com_offsets={"parent": np.zeros(3), "child": np.zeros(3)},
+            )
+
+        first_record = SimpleNamespace(
+            record_id=1,
+            settled_hypothesis=lambda: hypothesis(parent_settled, child_nominal),
+        )
+        second_record = SimpleNamespace(
+            record_id=2,
+            settled_hypothesis=lambda: hypothesis(reference_parent, child_settled),
+        )
+        first_archive = object()
+        second_archive = object()
+        sampler = object.__new__(QD_Sampling)
+        sampler.stage_results = (
+            SimpleNamespace(
+                plan=StagePlan(0, ("parent",), (PLANE,)), archive=first_archive
+            ),
+            SimpleNamespace(
+                plan=StagePlan(1, ("child",), ("parent",)),
+                archive=second_archive,
+                reference_poses={
+                    "parent": reference_parent,
+                    "child": child_nominal,
+                },
+            ),
+        )
+        sampler.validation_config = SimpleNamespace(top_k_per_stage=1)
+        sampler.assets = {
+            "parent": SimpleNamespace(nominal_pose=parent_nominal),
+            "child": SimpleNamespace(nominal_pose=child_nominal),
+        }
+        sampler.composites = {}
+        sampler._elite_records = lambda archive: (
+            [first_record] if archive is first_archive else [second_record]
+        )
+
+        sampler._compose_stage_elites()
+
+        composite = sampler.composites[0].hypothesis
+        np.testing.assert_allclose(composite.poses["parent"], parent_settled)
+        np.testing.assert_allclose(
+            composite.poses["child"],
+            parent_settled @ np.linalg.inv(reference_parent) @ child_settled,
+        )
+
+    def test_next_stage_references_previous_best_settled_parent(self) -> None:
+        parent_nominal = np.eye(4)
+        child_nominal = np.eye(4)
+        child_nominal[:3, 3] = (0.1, 0.2, 0.3)
+        parent_settled = parent_nominal.copy()
+        parent_settled[:3, :3] = Rotation.from_euler(
+            "xyz", (2.0, -3.0, 20.0), degrees=True
+        ).as_matrix()
+        parent_settled[:3, 3] = (0.03, -0.02, 0.01)
+        archive = object()
+        source = SimpleNamespace(
+            record_id=7,
+            quality=0.9,
+            settled_hypothesis=lambda: WorldHypothesis(
+                poses={"parent": parent_settled, "child": child_nominal},
+                com_offsets={"parent": np.zeros(3), "child": np.zeros(3)},
+            ),
+        )
+        sampler = object.__new__(QD_Sampling)
+        sampler.assets = {
+            "parent": SimpleNamespace(nominal_pose=parent_nominal),
+            "child": SimpleNamespace(nominal_pose=child_nominal),
+        }
+        sampler.stage_results = (
+            SimpleNamespace(
+                plan=StagePlan(0, ("parent",), (PLANE,)), archive=archive
+            ),
+        )
+        sampler._elite_records = lambda value: [source]
+
+        references, record_id = sampler._stage_reference_poses(
+            StagePlan(1, ("child",), ("parent",))
+        )
+
+        transport = parent_settled @ np.linalg.inv(parent_nominal)
+        self.assertEqual(record_id, 7)
+        np.testing.assert_allclose(references["parent"], parent_settled)
+        np.testing.assert_allclose(references["child"], transport @ child_nominal)
+
+
+if __name__ == "__main__":
+    unittest.main()

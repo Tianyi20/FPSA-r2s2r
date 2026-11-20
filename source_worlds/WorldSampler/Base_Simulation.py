@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import cv2
+import mujoco_warp as mjw
 import numpy as np
 import warp as wp
 
@@ -204,7 +205,6 @@ class BaseSimulation:
         initial_ee_z_offset=0.0,
         newton_light_exposure=3.0,
         status_check_interval=None,
-        collision_max_triangle_pairs=None,
         viewer_world_limit=16,
         trajectory_quality_max_position_step=0.05,
         trajectory_quality_max_rotation_step_deg=10.0,
@@ -278,13 +278,6 @@ class BaseSimulation:
             1,
             int(self.fps if status_check_interval is None else status_check_interval),
         )
-        self.collision_max_triangle_pairs = int(
-            max(1_000_000, 2048 * self.world_count)
-            if collision_max_triangle_pairs is None
-            else collision_max_triangle_pairs
-        )
-        if self.collision_max_triangle_pairs < 1:
-            raise ValueError("collision_max_triangle_pairs must be positive")
         self.viewer_world_limit = None if viewer_world_limit is None else max(1, int(viewer_world_limit))
         self.trajectory_quality_thresholds = {
             "max_position_step": float(trajectory_quality_max_position_step),
@@ -307,7 +300,6 @@ class BaseSimulation:
                 raise ValueError(
                     f"trajectory quality threshold {name} must be finite and positive"
                 )
-        self.collide_substeps = True
         self.sim_time = 0.0
         self.episode_steps = 0
         self.done = False
@@ -598,7 +590,7 @@ class BaseSimulation:
         """Return the initial arm centerline and TCP before scene construction.
 
         Distractors are authored before the batched scene is finalized, so the
-        collision pipeline cannot be queried while they are sampled.  Forward
+        finalized physics scene is not available while they are sampled. Forward
         kinematics on the already-built single Panda gives us a conservative
         centerline for rejecting boxes that intersect the robot at reset.  The
         finalized model is retained and reused by :meth:`finalize`.
@@ -629,7 +621,7 @@ class BaseSimulation:
         return centerline, tcp_position
 
     def finalize(self, robot_builder, scene_builder):
-        """Create MuJoCo, collision, IK, viewer, and Warp camera state."""
+        """Create MuJoCo-contact physics, IK, viewer, and Warp camera state."""
         self.robot_body_count = robot_builder.body_count
         if getattr(self, "model_single", None) is None:
             self.model_single = robot_builder.finalize(device=self.device)
@@ -637,10 +629,7 @@ class BaseSimulation:
         self.num_bodies_per_world = self.model.body_count // self.world_count
         self.dofs_per_world = self.model.joint_dof_count // self.world_count
         self.coords_per_world = self.model.joint_coord_count // self.world_count
-        self.configure_collision_model()
-
-        # Tasks may provide a measured per-world contact budget.  Set it before
-        # the collision pipeline and solver are constructed.
+        # Tasks may provide a measured per-world contact budget.
         contact_budget = getattr(self, "rigid_contact_max_per_world", None)
         if contact_budget is not None:
             self.model.rigid_contact_max = int(contact_budget) * self.world_count
@@ -654,20 +643,23 @@ class BaseSimulation:
             nconmax=1000,
             njmax=2000,
             cone="elliptic",
-            impratio=1000.0,
-            use_mujoco_contacts=False,
+            impratio=1.0,
+            use_mujoco_contacts=True,
         )
+        self.solver.mjw_model.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
         wp.copy(self.control.joint_target_q, self.model.joint_q)
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
-        self.collision_pipeline = newton.CollisionPipeline(
-            self.model,
-            rigid_contact_max=self.model.rigid_contact_max,
-            max_triangle_pairs=self.collision_max_triangle_pairs,
+        self.contacts = newton.Contacts(
+            rigid_contact_max=max(
+                int(self.model.rigid_contact_max),
+                int(self.solver.get_max_contact_count()),
+            ),
+            soft_contact_max=0,
+            device=self.device,
         )
-        self.contacts = self.collision_pipeline.contacts()
         self._setup_ik()
         self._randomize_and_cache_home_poses()
         self.setup_tasks()
@@ -810,9 +802,6 @@ class BaseSimulation:
     def setup_tasks(self):
         raise NotImplementedError
 
-    def configure_collision_model(self):
-        """Task hook for collision-only model metadata before pipeline capture."""
-
     def set_joint_targets(self):
         raise NotImplementedError
 
@@ -828,13 +817,7 @@ class BaseSimulation:
         self.graph_ik = capture.graph
 
     def simulate(self):
-        if not self.collide_substeps:
-            self.collision_pipeline.collide(self.state_0, self.contacts)
-
         for _ in range(self.sim_substeps):
-            if self.collide_substeps:
-                self.collision_pipeline.collide(self.state_0, self.contacts)
-
             self.state_0.clear_forces()
             self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
             self.state_0, self.state_1 = self.state_1, self.state_0
@@ -951,7 +934,7 @@ class BaseSimulation:
 
     def get_robot_object_contact_mask(self, object_body_index):
         """Return robot/object contact state for every parallel world."""
-        self.collision_pipeline.collide(self.state_0, self.contacts)
+        self.solver.update_contacts(self.contacts, self.state_0)
         self._policy_contact_counts.zero_()
         wp.launch(
             count_robot_object_contacts_kernel,
@@ -973,10 +956,11 @@ class BaseSimulation:
     def get_policy_successes(self):
         """Task hook used by the batched Gym environment."""
         return np.asarray(self.is_successes(), dtype=bool)
-            
+
     def render(self):
         if self.viewer is None:
             return
+        self.solver.update_contacts(self.contacts, self.state_0)
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
         self.viewer.log_contacts(self.contacts, self.state_0)

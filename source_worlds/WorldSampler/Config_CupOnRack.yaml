@@ -53,13 +53,8 @@ make_scene:
   # Mug tree and both mugs share one rigid SE(3) randomization. Keep the
   # complete cluster within the robot-facing +/-45 degree yaw range.
   cluster_z_eul_jit: 0.7853981633974483
-  sdf_max_resolution: 128
-  sdf_narrow_band_range: [-0.01, 0.01]
-  sdf_margin: 0.005
-  sdf_texture_format: uint16
-  sdf_cache_dir: ~/.cache/fpsa_newton/sdf
-  object_contact_voxel_resolution: [3, 3, 2]
-  rack_contact_voxel_resolution: [4, 4, 5]
+  coacd_threshold: 0.03
+  coacd_preprocess_resolution: 100
   rigid_contact_max_per_world: 192
   randomize_lighting: false
   randomize_plane_height: true

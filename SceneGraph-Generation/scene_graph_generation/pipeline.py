@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageChops
+
+from .physics_ordering import (
+    compute_physics_optimization_order,
+    construct_joint_nodes,
+    contract_graph,
+)
+from .prompts import (
+    inventory_prompt,
+    physical_dependency_prompt,
+)
+from .qwen_vl import QwenVL
+from .schemas import (
+    ObjectInventory,
+    PhysicalSceneGraph,
+    normalize_root_directions,
+)
+from .visualization import render_scene_graph_visualizations
+
+
+def _sorted_images(images_dir: Path) -> list[Path]:
+    images = list(images_dir.glob("*.png")) + list(images_dir.glob("*.jpg"))
+    return sorted(
+        images,
+        key=lambda path: (
+            int(path.stem) if path.stem.isdigit() else 10**9,
+            path.name,
+        ),
+    )
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+_INSTANCE_PALETTE = [
+    (255, 0, 0),
+    (0, 255, 0),
+    (0, 128, 255),
+    (255, 255, 0),
+    (255, 0, 255),
+    (0, 255, 255),
+    (255, 128, 0),
+    (128, 0, 255),
+]
+
+
+def _prepare_visual_inputs(
+    dataset_dir: Path,
+    image_paths: list[Path],
+    object_ids: list[str],
+    output_dir: Path,
+) -> tuple[list[Path], list[str], list[Path], dict[str, list[int]]]:
+    if len(object_ids) > len(_INSTANCE_PALETTE):
+        raise ValueError(
+            f"The palette supports at most {len(_INSTANCE_PALETTE)} objects"
+        )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    instance_colors = {
+        object_id: list(_INSTANCE_PALETTE[index])
+        for index, object_id in enumerate(object_ids)
+    }
+    visual_inputs: list[Path] = []
+    image_labels: list[str] = []
+    segmentation_paths: list[Path] = []
+    color_mapping = json.dumps(instance_colors, ensure_ascii=False)
+
+    for view_index, image_path in enumerate(image_paths, start=1):
+        with Image.open(image_path) as rgb:
+            size = rgb.size
+        visual_inputs.append(image_path)
+        image_labels.append(f"Original RGB scene image for view_{view_index}")
+        segmentation = Image.new("RGB", size, (0, 0, 0))
+        occupied = Image.new("L", size, 0)
+        for object_id in object_ids:
+            mask_path = dataset_dir / object_id / f"{image_path.stem}.png"
+            if not mask_path.is_file():
+                raise FileNotFoundError(
+                    f"Missing mask for {object_id!r}, view {image_path.stem}: "
+                    f"{mask_path}"
+                )
+            with Image.open(mask_path) as mask_image:
+                if mask_image.size != size:
+                    raise ValueError(
+                        f"Mask size {mask_image.size} does not match RGB size "
+                        f"{size}: {mask_path}"
+                    )
+                mask = (
+                    mask_image.getchannel("A")
+                    if "A" in mask_image.getbands()
+                    else mask_image.convert("L")
+                )
+                mask = mask.point(lambda value: 255 if value else 0)
+            if ImageChops.multiply(occupied, mask).getbbox() is not None:
+                raise ValueError(
+                    f"Overlapping instance masks in view {image_path.stem}: "
+                    f"{object_id!r} overlaps an earlier object"
+                )
+            segmentation.paste(tuple(instance_colors[object_id]), mask=mask)
+            occupied = ImageChops.lighter(occupied, mask)
+
+        segmentation_path = output_dir / f"{image_path.stem}.png"
+        segmentation.save(segmentation_path)
+        segmentation_paths.append(segmentation_path)
+        visual_inputs.append(segmentation_path)
+        image_labels.append(
+            f"Color instance-segmentation image for view_{view_index}; "
+            f"flat RGB mapping: {color_mapping}; black is background"
+        )
+
+    return visual_inputs, image_labels, segmentation_paths, instance_colors
+
+
+def _bounded_view_schema(
+    schema: dict[str, Any],
+    definition: str,
+    field: str,
+    view_count: int,
+) -> dict[str, Any]:
+    items = schema["$defs"][definition]["properties"][field]["items"]
+    items.update({"minimum": 1, "maximum": view_count})
+    array_schema = schema["$defs"][definition]["properties"][field]
+    array_schema["maxItems"] = view_count
+    return schema
+
+
+def run_pipeline(
+    *,
+    client: QwenVL,
+    dataset_dir: Path,
+    object_ids: list[str],
+    max_new_tokens: int = 2048,
+) -> Path:
+    image_paths = _sorted_images(dataset_dir / "images")
+    if not image_paths:
+        raise FileNotFoundError(f"No RGB images found in {dataset_dir / 'images'}")
+
+    artifacts_dir = dataset_dir / "scene_graph_artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    visual_inputs, image_labels, segmentation_paths, instance_colors = (
+        _prepare_visual_inputs(
+            dataset_dir,
+            image_paths,
+            object_ids,
+            artifacts_dir / "colored_segmentations",
+        )
+    )
+    scene_id = dataset_dir.name
+
+    inventory_payload = client.generate_json(
+        inventory_prompt(object_ids, instance_colors, len(image_paths)),
+        visual_inputs,
+        max_new_tokens=max_new_tokens,
+        json_schema=_bounded_view_schema(
+            ObjectInventory.model_json_schema(),
+            "InventoryObject",
+            "visible_in_views",
+            len(image_paths),
+        ),
+        image_labels=image_labels,
+    )
+    inventory = ObjectInventory.model_validate(inventory_payload)
+    inventory_by_id = {item.id for item in inventory.objects}
+    if inventory_by_id != set(object_ids):
+        raise ValueError(
+            f"Inventory ids {sorted(inventory_by_id)} do not match registry "
+            f"{sorted(object_ids)}"
+        )
+    returned_colors = {
+        item.id: item.instance_rgb_color for item in inventory.objects
+    }
+    if returned_colors != instance_colors:
+        raise ValueError(
+            "Inventory instance colors do not match the supplied segmentation "
+            f"mapping: {returned_colors} != {instance_colors}"
+        )
+    inventory_dict = inventory.model_dump(mode="json")
+    _write_json(artifacts_dir / "object_inventory.json", inventory_dict)
+
+    final_payload = client.generate_json(
+        physical_dependency_prompt(
+            scene_id,
+            object_ids,
+            instance_colors,
+            json.dumps(inventory_dict, ensure_ascii=False),
+            len(image_paths),
+        ),
+        visual_inputs,
+        max_new_tokens=max_new_tokens,
+        json_schema=_bounded_view_schema(
+            PhysicalSceneGraph.model_json_schema(),
+            "PhysicalRelation",
+            "evidence_views",
+            len(image_paths),
+        ),
+        image_labels=image_labels,
+    )
+    _write_json(artifacts_dir / "scene_graph_vlm_raw.json", final_payload)
+    normalized_payload, normalizations = normalize_root_directions(final_payload)
+    _write_json(artifacts_dir / "normalizations.json", normalizations)
+    scene_graph = PhysicalSceneGraph.model_validate(normalized_payload)
+    if scene_graph.objects != object_ids:
+        raise ValueError("Final graph changed the configured object id order")
+    _write_json(
+        artifacts_dir / "scene_graph_vlm.json",
+        scene_graph.model_dump(mode="json"),
+    )
+
+    joint_nodes = construct_joint_nodes(scene_graph)
+    contracted_graph = contract_graph(scene_graph, joint_nodes)
+    optimization_plan = compute_physics_optimization_order(contracted_graph)
+    _write_json(
+        artifacts_dir / "optimization_plan.json",
+        optimization_plan.model_dump(mode="json"),
+    )
+    visualization_paths = render_scene_graph_visualizations(
+        dataset_dir=dataset_dir,
+        image_paths=image_paths,
+        scene_graph=scene_graph,
+        optimization_plan=optimization_plan,
+        instance_colors=instance_colors,
+        output_dir=artifacts_dir / "visualizations",
+    )
+
+    output = {
+        "physical_scene_graph": scene_graph.model_dump(mode="json"),
+        "joint_nodes": [node.model_dump(mode="json") for node in joint_nodes],
+        "contracted_graph": contracted_graph.model_dump(mode="json"),
+        "optimization_plan": optimization_plan.model_dump(mode="json"),
+        "visualizations": {
+            name: [str(path) for path in paths]
+            for name, paths in visualization_paths.items()
+        },
+        "inference": {
+            "model_id": client.model_id,
+            "quantization": "prequantized_w4a16",
+            "rgb_inputs": [str(path) for path in image_paths],
+            "segmentation_inputs": [str(path) for path in segmentation_paths],
+            "instance_rgb_colors": instance_colors,
+            "depth_or_geometry_inputs": False,
+            "normalizations": normalizations,
+        },
+    }
+    output_path = dataset_dir / "scene_graph.json"
+    _write_json(output_path, output)
+    return output_path
