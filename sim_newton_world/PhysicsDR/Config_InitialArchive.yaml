@@ -99,8 +99,8 @@ qd:
 
 validation:
   enabled: true
-  duration: 1.0
-  batch_size: 512
+  duration: 10.0
+  batch_size: 1024
   top_k_per_stage: 64
   quality_threshold: 0.8
 
@@ -111,3 +111,12 @@ visualization:
   headless: false
   video_fps: 60
   save_video: true
+  # Three pyribs heatmaps: XY, XZ, and YZ max-objective projections.
+  archive_heatmaps: true
+  # Offline PCA analysis uses every candidate in candidate_ledger.jsonl.
+  # It runs after save(), so it cannot affect MAP-Elites sampling.
+  quality_landscape: true
+  landscape_grid_size: 100
+  landscape_bandwidth_bins: 4.0
+  landscape_min_density: 0.10
+  landscape_export_png: true

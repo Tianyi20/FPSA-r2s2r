@@ -19,7 +19,6 @@ from .HypothesisReplayVisualizer import HypothesisReplayVisualizer
 from .PhysicsFeedbackEmitter import PhysicsFeedbackEmitter
 from .PhysicsFeedbackManager import PhysicsFeedbackManager
 from .core import (
-    OBJECT_NAMES,
     PLANE,
     DescriptorEntry,
     DiversityConfig,
@@ -192,6 +191,7 @@ class QD_Sampling:
         self.scene_graph = SceneGraphPlan(
             self._repository_path(graph_config["optimization_plan_path"]),
         )
+        self.object_names = self.scene_graph.object_names
         search_config = config.get("search", {})
         self.optimize_com_offset = bool(search_config.get("optimize_com_offset", False))
         self.bounds = self._load_bounds(search_config)
@@ -201,7 +201,7 @@ class QD_Sampling:
 
         mesh_start = time.perf_counter()
         # Keep mesh vertices object-local; params.npz supplies the nominal world pose.
-        base_assets = MeshCatalog(self.mesh_config).load()
+        base_assets = MeshCatalog(self.mesh_config).load(self.object_names)
         print(
             "[mesh_preprocessing] source=params.npz (newton_world), "
             "collision=mujoco/coacd, inertia=watertight/coacd, "
@@ -374,6 +374,40 @@ class QD_Sampling:
         (output / "stage_references.json").write_text(
             json.dumps(stage_references, indent=2), encoding="utf-8"
         )
+        if self.visualization_config.archive_heatmaps:
+            from .archive_heatmaps import plot_archive_heatmaps
+
+            for stage in self.stage_results:
+                stage_number = stage.plan.index + 1
+                plot_archive_heatmaps(
+                    stage.archive,
+                    output
+                    / "visualization"
+                    / f"stage_{stage_number}"
+                    / "archive_heatmaps.png",
+                    title=f"Stage {stage_number} archive quality",
+                )
+        if self.visualization_config.quality_landscape:
+            # Keep landscape analysis downstream of persistence: it consumes the
+            # same complete ledger as offline re-runs and never changes QD state.
+            from .quality_landscape import (
+                QualityLandscapeSettings,
+                generate_quality_landscapes,
+            )
+
+            generate_quality_landscapes(
+                output,
+                output_dir=output / "visualization",
+                repository=self.repository,
+                settings=QualityLandscapeSettings(
+                    grid_size=self.visualization_config.landscape_grid_size,
+                    bandwidth_bins=(
+                        self.visualization_config.landscape_bandwidth_bins
+                    ),
+                    min_density=self.visualization_config.landscape_min_density,
+                    export_png=self.visualization_config.landscape_export_png,
+                ),
+            )
         return output
 
     def _sample_stage(
@@ -821,14 +855,14 @@ class QD_Sampling:
         records = list(self.composites.values())
         batch_size = self.validation_config.batch_size
         contact_constraints = self.scene_graph.contact_constraints(
-            (*OBJECT_NAMES, PLANE)
+            (*self.object_names, PLANE)
         )
         objective_objects = self.stage_results[-1].plan.unit
         for start in range(0, len(records), batch_size):
             batch_records = records[start : start + batch_size]
             evaluation = self.evaluator.evaluate(
                 [record.hypothesis for record in batch_records],
-                simulated_objects=OBJECT_NAMES,
+                simulated_objects=self.object_names,
                 objective_objects=objective_objects,
                 required_contact_pairs=contact_constraints.required,
                 forbidden_contact_pairs=contact_constraints.forbidden,
@@ -915,13 +949,14 @@ class QD_Sampling:
 
     def _simulated_objects(self, plan: StagePlan) -> tuple[str, ...]:
         active = set(plan.unit) | {
-            name for name in plan.conditioned_on if name in OBJECT_NAMES
+            name for name in plan.conditioned_on if name in self.object_names
         }
-        return tuple(name for name in OBJECT_NAMES if name in active)
+        return tuple(name for name in self.object_names if name in active)
 
-    @staticmethod
-    def _kinematic_objects(plan: StagePlan) -> tuple[str, ...]:
-        return tuple(name for name in plan.conditioned_on if name in OBJECT_NAMES)
+    def _kinematic_objects(self, plan: StagePlan) -> tuple[str, ...]:
+        return tuple(
+            name for name in plan.conditioned_on if name in self.object_names
+        )
 
     @staticmethod
     def _descriptor_for_stage(plan: StagePlan) -> tuple[DescriptorEntry, ...]:
@@ -946,7 +981,7 @@ class QD_Sampling:
             name: SearchBounds.from_mapping(
                 {**default, **search_config.get(name, {})}, name=name
             )
-            for name in OBJECT_NAMES
+            for name in self.object_names
         }
 
     def _repository_path(self, value: str | Path) -> Path:

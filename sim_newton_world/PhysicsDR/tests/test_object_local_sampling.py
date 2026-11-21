@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 from sim_newton_world.PhysicsDR.QD_Sampling import QD_Sampling
 from sim_newton_world.PhysicsDR.core import (
     PLANE,
+    UNTEXTURED_MESH_COLOR,
     DescriptorEntry,
     DiversityConfig,
     HypothesisCodec,
@@ -26,6 +27,7 @@ from sim_newton_world.PhysicsDR.core import (
     StagePlan,
     ValidationConfig,
     WorldHypothesis,
+    _collision_proxy_debug_color,
     newton_world_pose,
     sam3d_local_vertices,
 )
@@ -38,19 +40,53 @@ RECONSTRUCTION = DATASET / (
     "ExtractCupOnRack_manipulated_cup_mug_tree_static_cup_multiobj_"
     "s1a30_s2e30_20261107_150347"
 )
-OBJECT_NAMES = ("mug_tree", "manipulated_cup", "static_cup")
+SCENE_OBJECT_IDS = SceneGraphPlan(
+    DATASET / "scene_graph_artifacts/optimization_plan.json"
+).object_names
 
 
 class Sam3DAssetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.assets = MeshCatalog(MeshConfig(reconstruction_dir=RECONSTRUCTION)).load(
+            SCENE_OBJECT_IDS
+        )
+
     def test_inertial_properties_use_watertight_coacd_parts(self) -> None:
-        assets = MeshCatalog(MeshConfig(reconstruction_dir=RECONSTRUCTION)).load()
-        for asset in assets.values():
+        for asset in self.assets.values():
             self.assertGreater(asset.mass, 0.0)
             self.assertTrue(np.all(np.isfinite(asset.com)))
             self.assertTrue(np.all(np.linalg.eigvalsh(asset.inertia) > 0.0))
 
+    def test_cup_textures_keep_their_object_identity(self) -> None:
+        white_cup = self.assets["manipulated_cup"].mesh
+        red_cup = self.assets["static_cup"].mesh
+
+        self.assertIsNotNone(white_cup.uvs)
+        self.assertIsNotNone(red_cup.uvs)
+        self.assertIsNotNone(white_cup.texture)
+        self.assertIsNotNone(red_cup.texture)
+        self.assertNotEqual(white_cup.texture_hash, red_cup.texture_hash)
+
+        white_mean = np.asarray(white_cup.texture).mean(axis=(0, 1))
+        red_mean = np.asarray(red_cup.texture).mean(axis=(0, 1))
+        self.assertLess(float(np.ptp(white_mean)), 15.0)
+        self.assertGreater(float(red_mean[0]), 5.0 * float(red_mean[1]))
+
+    def test_render_fallback_and_collision_proxy_colors_are_not_semantic(self) -> None:
+        self.assertEqual(UNTEXTURED_MESH_COLOR, (0.6, 0.6, 0.6))
+        expected = [
+            _collision_proxy_debug_color("manipulated_cup", part_index)
+            for part_index in range(len(self.assets["manipulated_cup"].convex_parts))
+        ]
+        actual = [
+            tuple(part.color) for part in self.assets["manipulated_cup"].convex_parts
+        ]
+        np.testing.assert_allclose(actual, expected)
+        self.assertGreater(len(set(actual)), 1)
+
     def test_canonical_assets_reconstruct_world_meshes(self) -> None:
-        for name in OBJECT_NAMES:
+        for name in SCENE_OBJECT_IDS:
             object_dir = RECONSTRUCTION / name
             canonical = trimesh.load(
                 object_dir / "result.obj", force="mesh", process=False
@@ -338,7 +374,13 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             DATASET / "scene_graph_artifacts/optimization_plan.json"
         )
 
-        constraints = scene_graph.contact_constraints((*OBJECT_NAMES, PLANE))
+        self.assertEqual(
+            scene_graph.object_names,
+            ("mug_tree", "manipulated_cup", "static_cup"),
+        )
+        constraints = scene_graph.contact_constraints(
+            (*scene_graph.object_names, PLANE)
+        )
 
         self.assertEqual(
             constraints.required,
@@ -568,6 +610,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                 )
             )
         )
+        sampler.object_names = SCENE_OBJECT_IDS
         sampler.validation_results = {}
         sampler.validated_composite_ids = []
         sampler.stage_results = (
@@ -584,7 +627,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
 
         sampler.evaluator.evaluate.assert_called_once_with(
             [record.hypothesis for record in sampler.composites.values()],
-            simulated_objects=OBJECT_NAMES,
+            simulated_objects=SCENE_OBJECT_IDS,
             objective_objects=("manipulated_cup", "static_cup"),
             required_contact_pairs=(
                 ("mug_tree", PLANE),

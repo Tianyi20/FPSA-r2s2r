@@ -238,20 +238,22 @@ def _parse_ids(value: str | None) -> list[int]:
     return result
 
 
-def _load_world_hypotheses(records: Sequence[ArchiveRecord]):
-    from sim_newton_world.PhysicsDR.core import OBJECT_NAMES, WorldHypothesis
+def _load_world_hypotheses(
+    records: Sequence[ArchiveRecord], object_names: Sequence[str]
+):
+    from sim_newton_world.PhysicsDR.core import WorldHypothesis
 
     hypotheses = []
     for record in records:
         payload = record.hypothesis
         poses = {
             name: np.asarray(payload["poses"][name], dtype=np.float64)
-            for name in OBJECT_NAMES
+            for name in object_names
         }
         offsets_payload = payload.get("com_offsets", {})
         com_offsets = {
             name: np.asarray(offsets_payload.get(name, np.zeros(3)), dtype=np.float64)
-            for name in OBJECT_NAMES
+            for name in object_names
         }
         for name, pose in poses.items():
             if pose.shape != (4, 4) or not np.all(np.isfinite(pose)):
@@ -269,7 +271,6 @@ def run_viewer(args: argparse.Namespace, records: Sequence[ArchiveRecord]) -> No
     import newton
 
     from sim_newton_world.PhysicsDR import QD_Sampling
-    from sim_newton_world.PhysicsDR.core import OBJECT_NAMES
     from sim_newton_world.src.viewer import LimitedWorldViewerGL
 
     # here the configs is loaded from run_config.json
@@ -284,7 +285,7 @@ def run_viewer(args: argparse.Namespace, records: Sequence[ArchiveRecord]) -> No
 
     # Load exactly the same geometry and physics settings used by the run.
     sampler = QD_Sampling(config, repository=REPOSITORY, viewer=None)
-    hypotheses = _load_world_hypotheses(records)
+    hypotheses = _load_world_hypotheses(records, sampler.object_names)
 
     if args.backend == "gl":
         viewer = LimitedWorldViewerGL(
@@ -303,7 +304,7 @@ def run_viewer(args: argparse.Namespace, records: Sequence[ArchiveRecord]) -> No
     try:
         # This is the same batch constructor used by validation; no QD sampling
         # is rerun.  The batch is local to this read-only viewer process.
-        batch = evaluator._build_batch(hypotheses, tuple(OBJECT_NAMES))
+        batch = evaluator._build_batch(hypotheses, sampler.object_names)
         _rename_worlds(batch, records)
 
         spacing = float(args.spacing)

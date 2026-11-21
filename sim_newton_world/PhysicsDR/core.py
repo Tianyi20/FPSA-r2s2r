@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import colorsys
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,12 +17,7 @@ from scipy.spatial.transform import Rotation
 
 
 PLANE = "Plane"
-OBJECT_NAMES = ("mug_tree", "manipulated_cup", "static_cup")
-OBJECT_COLORS = {
-    "mug_tree": (0.55, 0.34, 0.18),
-    "manipulated_cup": (0.85, 0.15, 0.12),
-    "static_cup": (0.82, 0.82, 0.82),
-}
+UNTEXTURED_MESH_COLOR = (0.6, 0.6, 0.6)
 SAM3D_LOCAL_AXIS_ROTATION = Rotation.from_euler("x", 90.0, degrees=True).as_matrix()
 SAM3D_FRAME_CONVENTION = "sam3d_object_local_rx90_scaled"
 
@@ -53,6 +50,44 @@ def sam3d_local_vertices(vertices: np.ndarray, scale: Sequence[float]) -> np.nda
     if np.any(scale <= 0.0):
         raise ValueError("SAM3D scale must be positive")
     return (vertices * scale) @ SAM3D_LOCAL_AXIS_ROTATION.T
+
+
+def _full_texture_hash(texture: np.ndarray) -> int:
+    """Hash all pixels so distinct object textures cannot share a render cache."""
+    digest = hashlib.blake2b(digest_size=8)
+    digest.update(np.asarray(texture.shape, dtype=np.int64).tobytes())
+    digest.update(texture.dtype.str.encode("ascii"))
+    digest.update(memoryview(np.ascontiguousarray(texture)))
+    return int.from_bytes(digest.digest(), "big")
+
+
+def _collision_proxy_debug_color(
+    object_name: str, part_index: int
+) -> tuple[float, float, float]:
+    """Return a stable, non-semantic debug color for one collision proxy."""
+    digest = hashlib.blake2b(
+        f"{object_name}/{part_index}".encode("utf-8"), digest_size=2
+    ).digest()
+    hue = int.from_bytes(digest, "big") / 65536.0
+    return colorsys.hsv_to_rgb(hue, 0.72, 0.9)
+
+
+def _texture_data(mesh: trimesh.Trimesh) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Extract per-vertex UVs and the diffuse texture loaded from an OBJ/MTL."""
+    visual = getattr(mesh, "visual", None)
+    if visual is None:
+        return None, None
+    candidate_uvs = getattr(visual, "uv", None)
+    if candidate_uvs is None or len(candidate_uvs) != len(mesh.vertices):
+        return None, None
+    material = getattr(visual, "material", None)
+    image = getattr(material, "image", None)
+    if image is None:
+        return None, None
+    return (
+        np.asarray(candidate_uvs, dtype=np.float32),
+        np.asarray(image.convert("RGB"), dtype=np.uint8),
+    )
 
 
 def newton_world_pose(
@@ -467,6 +502,12 @@ class VisualizationConfig:
     headless: bool = True
     video_fps: int = 30
     save_video: bool = True
+    archive_heatmaps: bool = False
+    quality_landscape: bool = False
+    landscape_grid_size: int = 100
+    landscape_bandwidth_bins: float = 4.0
+    landscape_min_density: float = 0.10
+    landscape_export_png: bool = True
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "VisualizationConfig":
@@ -477,6 +518,12 @@ class VisualizationConfig:
             "headless",
             "video_fps",
             "save_video",
+            "archive_heatmaps",
+            "quality_landscape",
+            "landscape_grid_size",
+            "landscape_bandwidth_bins",
+            "landscape_min_density",
+            "landscape_export_png",
         }
         unknown = set(data) - allowed
         if unknown:
@@ -502,11 +549,35 @@ class VisualizationConfig:
             headless=bool(data.get("headless", True)),
             video_fps=int(data.get("video_fps", 30)),
             save_video=bool(data.get("save_video", True)),
+            archive_heatmaps=bool(data.get("archive_heatmaps", False)),
+            quality_landscape=bool(data.get("quality_landscape", False)),
+            landscape_grid_size=int(data.get("landscape_grid_size", 100)),
+            landscape_bandwidth_bins=float(
+                data.get("landscape_bandwidth_bins", 4.0)
+            ),
+            landscape_min_density=float(data.get("landscape_min_density", 0.10)),
+            landscape_export_png=bool(data.get("landscape_export_png", True)),
         )
         if config.top_k < 1:
             raise ValueError("visualization.top_k must be positive")
         if config.video_fps < 1:
             raise ValueError("visualization.video_fps must be positive")
+        if config.landscape_grid_size < 20:
+            raise ValueError("visualization.landscape_grid_size must be at least 20")
+        if (
+            not np.isfinite(config.landscape_bandwidth_bins)
+            or config.landscape_bandwidth_bins <= 0.0
+        ):
+            raise ValueError(
+                "visualization.landscape_bandwidth_bins must be finite and positive"
+            )
+        if (
+            not np.isfinite(config.landscape_min_density)
+            or config.landscape_min_density <= 0.0
+        ):
+            raise ValueError(
+                "visualization.landscape_min_density must be finite and positive"
+            )
         return config
 
 
@@ -666,8 +737,15 @@ class MeshCatalog:
     def __init__(self, config: MeshConfig):
         self.config = config
 
-    def load(self) -> dict[str, ObjectAsset]:
-        return {name: self._load_object(name) for name in OBJECT_NAMES}
+    def load(self, object_names: Sequence[str]) -> dict[str, ObjectAsset]:
+        names = tuple(dict.fromkeys(object_names))
+        if not names:
+            raise ValueError("Cannot load an empty object catalog")
+        if len(names) != len(tuple(object_names)):
+            raise ValueError("Object catalog names must be unique")
+        if PLANE in names:
+            raise ValueError(f"{PLANE!r} is a fixed root, not a mesh object")
+        return {name: self._load_object(name) for name in names}
 
     def _load_object(self, name: str) -> ObjectAsset:
         object_dir = self.config.reconstruction_dir / name
@@ -762,14 +840,22 @@ class MeshCatalog:
         local_mesh = mesh.copy()
         local_mesh.vertices = local_vertices
         normals = np.asarray(local_mesh.vertex_normals, dtype=np.float32)
+        uvs, texture = _texture_data(local_mesh)
         newton_mesh = newton.Mesh(
             vertices=local_vertices,
             indices=np.asarray(mesh.faces, dtype=np.int32).reshape(-1),
             normals=normals,
+            uvs=uvs,
             compute_inertia=False,
             is_solid=True,
-            color=OBJECT_COLORS[name],
+            color=(1.0, 1.0, 1.0) if texture is not None else UNTEXTURED_MESH_COLOR,
+            texture=texture,
         )
+        if texture is not None:
+            # Newton samples only part of in-memory textures for its default
+            # hash.  These atlas images have similar borders, so use every
+            # pixel to prevent the white and red cups from sharing a material.
+            newton_mesh._texture_hash = _full_texture_hash(texture)
         coacd_path, convex_parts, mass, com, inertia = self._build_coacd_meshes(
             name, source_path, scale
         )
@@ -842,9 +928,9 @@ class MeshCatalog:
                 compute_inertia=False,
                 is_solid=True,
                 maxhullvert=self.config.coacd_max_hull_vertices,
-                color=OBJECT_COLORS[name],
+                color=_collision_proxy_debug_color(name, part_index),
             )
-            for part in local_parts
+            for part_index, part in enumerate(local_parts)
         )
         print(
             f"[coacd] object={name}, parts={len(convex_parts)}, "
@@ -929,9 +1015,22 @@ class MeshCatalog:
 class SceneGraphPlan:
     def __init__(self, optimization_plan_path: Path):
         plan_data = json.loads(optimization_plan_path.read_text(encoding="utf-8"))
+        steps = plan_data.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise ValueError(
+                f"{optimization_plan_path}: steps must be a non-empty list"
+            )
         self.stages = tuple(
-            self._stage(index, step) for index, step in enumerate(plan_data["steps"])
+            self._stage(index, step) for index, step in enumerate(steps)
         )
+        self.object_names = self._object_names()
+        declared_order = plan_data.get("optimization_order")
+        if declared_order is not None:
+            expected_order = [list(stage.unit) for stage in self.stages]
+            if declared_order != expected_order:
+                raise ValueError(
+                    f"{optimization_plan_path}: optimization_order does not match steps"
+                )
 
     def contact_constraints(
         self, collision_objects: Sequence[str]
@@ -973,7 +1072,44 @@ class SceneGraphPlan:
     def _stage(self, index: int, step: Mapping[str, Any]) -> StagePlan:
         unit = tuple(step["unit"])
         conditioned = tuple(step.get("conditioned_on", ()))
+        if not unit or len(unit) != len(set(unit)):
+            raise ValueError(
+                f"Optimization step {index}: unit must be non-empty and unique"
+            )
+        if PLANE in unit:
+            raise ValueError(
+                f"Optimization step {index}: {PLANE!r} cannot be optimized"
+            )
+        if len(conditioned) != len(set(conditioned)):
+            raise ValueError(
+                f"Optimization step {index}: conditioned_on entries must be unique"
+            )
+        overlap = set(unit) & set(conditioned)
+        if overlap:
+            raise ValueError(
+                f"Optimization step {index}: unit and conditioned_on overlap: "
+                f"{sorted(overlap)}"
+            )
+
         return StagePlan(index, unit, conditioned)
+
+    def _object_names(self) -> tuple[str, ...]:
+        names = []
+        seen = set()
+        for stage in self.stages:
+            for name in (*stage.unit, *stage.conditioned_on):
+                if name != PLANE and name not in seen:
+                    names.append(name)
+                    seen.add(name)
+        optimized = [name for stage in self.stages for name in stage.unit]
+        duplicates = sorted(
+            name for name in set(optimized) if optimized.count(name) > 1
+        )
+        if duplicates:
+            raise ValueError(
+                f"Objects may appear in only one optimization unit: {duplicates}"
+            )
+        return tuple(names)
 
     @staticmethod
     def _unique_pairs(

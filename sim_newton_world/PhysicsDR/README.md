@@ -54,6 +54,12 @@ Newton-world `translation`, and Newton-world `rotation` in `wxyz` order. The
 loader requires `pose_frame: newton_world` so a raw camera-frame pose cannot be
 silently interpreted as a world pose.
 
+Visual appearance comes only from the canonical OBJ/MTL asset. If the OBJ has
+valid UVs and its MTL resolves a diffuse texture, Newton renders that texture;
+otherwise it uses one neutral gray fallback for every object. Object ids never
+select a semantic render color. CoACD parts use stable, automatically generated
+debug colors and are visible only when collision-proxy rendering is enabled.
+
 For scale $s_i$, world translation $t_i$, and world quaternion $q_i$, the local
 physics vertices and nominal pose are
 
@@ -94,6 +100,13 @@ ExtractCupOnRack the graph produces two ordered optimization units:
 1. Optimize `mug_tree` conditioned on `Plane`.
 2. Jointly optimize `manipulated_cup` and `static_cup` conditioned on
    `mug_tree`.
+
+PhysicsDR derives the mesh-object registry, stage order, conditioned objects,
+and joint-unit contact allowances from this one file. Contacts between objects
+inside a joint unit are allowed but are not required terminal contacts. It does
+not read `object_inventory.json`, `scene_graph_vlm.json`, or
+`scene_graph_vlm_raw.json`; those are generation-stage evidence and diagnostic
+artifacts, not runtime sources of truth.
 
 The stages keep separate CMA-ME archives but their reference frames are
 sequential. Stage 1 simulates a dynamic mug tree against the plane. After it
@@ -266,6 +279,7 @@ visualization:
   headless: true
   video_fps: 30
   save_video: true
+  archive_heatmaps: true
 ```
 
 `archive_top_elites` selects the highest-objective current archive records.
@@ -282,11 +296,62 @@ under the run output directory:
 ```text
 visualization/
 ├── stage_1/
+│   ├── archive_heatmaps.png
 │   ├── iteration_0001.mp4
 │   └── ...
 └── stage_2/
+    ├── archive_heatmaps.png
     ├── iteration_0001.mp4
     └── ...
+```
+
+Set `visualization.archive_heatmaps: true` to add one three-panel archive image
+per stage. Since pyribs' `grid_archive_heatmap` accepts at most two measure
+dimensions, the panels show XY, XZ, and YZ projections of the 3D archive. The
+omitted axis is marginalized by retaining the maximum elite objective in each
+projected cell. Empty cells are gray, and all panels use the fixed objective
+range `[0, 1]`.
+
+### PCA quality landscapes
+
+`QD_Sampling.save()` can also analyze the complete `candidate_ledger.jsonl`
+after all sampling and validation state has been persisted. Set
+`visualization.quality_landscape: true` to generate Plotly 3D surfaces and
+matching 2D heatmaps under the same `visualization/stage_*/` directories. Each
+stage gets translation, rotation, and joint-pose visualizations; every
+two-object stage also gets a relative-pose visualization. HTML surfaces and PNG
+surfaces/heatmaps use a common quality range of `[0, 1]`.
+
+Every `<feature>_heatmap.png` transforms the complete raw candidate ledger with
+the same PCA model as its corresponding 3D surface, then inserts the resulting
+PC1/PC2 coordinates and hard objectives directly into a native 2D
+`GridArchive`. Pyribs' `grid_archive_heatmap` displays the best sampled hard
+objective in each occupied cell. The heatmap has no Gaussian smoothing,
+feasibility-density mask, or additional XY/XZ/YZ projection; empty cells remain
+empty.
+
+Pose solution coordinates are already divided by their configured search
+bounds. A single PCA model is fitted per stage and feature type over every
+candidate, then saved as `<feature>_pca.npz` with its mean, components, and
+explained variance. `pca_metadata.json` records feature order and explained
+variance ratios so later iteration subsets can be transformed by the same
+model.
+
+Gaussian-kernel regression is applied only to feasible candidates to form the
+quality mountains. Before smoothing, the raw PCA samples are binned on the
+visualization grid. A cell containing sampled zero-objective candidates and no
+feasible candidate is locked to exact objective zero, so neighboring feasible
+kernels cannot turn a known nonlinear failure cell into a continuous slope.
+When both feasible and infeasible high-dimensional candidates collapse into the
+same PCA cell, GridArchive semantics apply and the feasible candidate wins that
+cell. Zero-valued regions use a low-saturation slate-blue color, and cells below
+`landscape_min_density` are omitted rather than extrapolated.
+
+An existing saved run can be processed without rerunning physics:
+
+```bash
+python sim_newton_world/PhysicsDR/quality_landscape.py \
+  outputs/initial_archive/ExtractCupOnRack
 ```
 
 ### Physics validation boundary
