@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -193,7 +194,13 @@ class QD_Sampling:
         )
         self.object_names = self.scene_graph.object_names
         search_config = config.get("search", {})
-        self.optimize_com_offset = bool(search_config.get("optimize_com_offset", False))
+        if "optimize_com_offset" in search_config:
+            warnings.warn(
+                "search.optimize_com_offset is obsolete and will be ignored; "
+                "hypotheses now optimize pose only",
+                UserWarning,
+                stacklevel=2,
+            )
         self.bounds = self._load_bounds(search_config)
         self.diversity_config = DiversityConfig.from_mapping(
             config.get("diversity", {})
@@ -421,7 +428,6 @@ class QD_Sampling:
             self.assets,
             self.bounds,
             reference_poses=reference_poses,
-            optimize_com_offset=self.optimize_com_offset,
         )
         descriptor_entries = self._descriptor_for_stage(plan)
         descriptor_diversity = self._diversity_for_stage(plan, self.diversity_config)
@@ -829,20 +835,17 @@ class QD_Sampling:
                         name: asset.nominal_pose.copy()
                         for name, asset in self.assets.items()
                     },
-                    com_offsets={name: np.zeros(3) for name in self.assets},
+                    geometries={
+                        **first_hypothesis.geometries,
+                        **second_hypothesis.geometries,
+                    },
                 )
                 for name in first_stage.plan.unit:
                     hypothesis.poses[name] = first_hypothesis.poses[name].copy()
-                    hypothesis.com_offsets[name] = first_hypothesis.com_offsets[
-                        name
-                    ].copy()
                 for name in second_stage.plan.unit:
                     hypothesis.poses[name] = (
                         parent_transport @ second_hypothesis.poses[name]
                     )
-                    hypothesis.com_offsets[name] = second_hypothesis.com_offsets[
-                        name
-                    ].copy()
                 self.composites[composite_id] = CompositeRecord(
                     composite_id=composite_id,
                     stage_1_record_id=first_record.record_id,
@@ -858,30 +861,50 @@ class QD_Sampling:
             (*self.object_names, PLANE)
         )
         objective_objects = self.stage_results[-1].plan.unit
-        for start in range(0, len(records), batch_size):
-            batch_records = records[start : start + batch_size]
-            evaluation = self.evaluator.evaluate(
-                [record.hypothesis for record in batch_records],
-                simulated_objects=self.object_names,
-                objective_objects=objective_objects,
-                required_contact_pairs=contact_constraints.required,
-                forbidden_contact_pairs=contact_constraints.forbidden,
-                duration=self.validation_config.duration,
+        groups: dict[str, list[tuple[int, CompositeRecord]]] = {}
+        for record_index, record in enumerate(records):
+            signature = self.evaluator.geometry_signature(
+                record.hypothesis, self.object_names
             )
-            for index, record in enumerate(batch_records):
-                result = ValidationResult.from_evaluation(
-                    evaluation,
-                    index,
-                    self.validation_config.quality_threshold,
+            groups.setdefault(signature, []).append((record_index, record))
+        ordered_results: list[ValidationResult | None] = [None] * len(records)
+        checked = 0
+        for group in groups.values():
+            for start in range(0, len(group), batch_size):
+                indexed_records = group[start : start + batch_size]
+                batch_records = [record for _, record in indexed_records]
+                evaluation = self.evaluator.evaluate(
+                    [record.hypothesis for record in batch_records],
+                    simulated_objects=self.object_names,
+                    objective_objects=objective_objects,
+                    required_contact_pairs=contact_constraints.required,
+                    forbidden_contact_pairs=contact_constraints.forbidden,
+                    duration=self.validation_config.duration,
                 )
-                self.validation_results[record.composite_id] = result
-                if result.passed:
-                    self.validated_composite_ids.append(record.composite_id)
-            print(
-                f"[physics_validation] {min(start + batch_size, len(records))}/"
-                f"{len(records)} checked, passed={len(self.validated_composite_ids)}",
-                flush=True,
-            )
+                for batch_index, (record_index, _) in enumerate(indexed_records):
+                    ordered_results[record_index] = ValidationResult.from_evaluation(
+                        evaluation,
+                        batch_index,
+                        self.validation_config.quality_threshold,
+                    )
+                checked += len(indexed_records)
+                passed = sum(
+                    result is not None and result.passed for result in ordered_results
+                )
+                print(
+                    f"[physics_validation] {checked}/{len(records)} checked, "
+                    f"passed={passed}",
+                    flush=True,
+                )
+
+        self.validation_results.clear()
+        self.validated_composite_ids.clear()
+        for record, result in zip(records, ordered_results):
+            if result is None:
+                raise RuntimeError("Validation result was not written back")
+            self.validation_results[record.composite_id] = result
+            if result.passed:
+                self.validated_composite_ids.append(record.composite_id)
 
     def _elite_records(self, archive: GridArchive) -> list[EvaluationRecord]:
         if archive.empty:
@@ -994,9 +1017,6 @@ class QD_Sampling:
 def _hypothesis_to_dict(hypothesis: WorldHypothesis) -> dict[str, Any]:
     return {
         "poses": {name: pose.tolist() for name, pose in hypothesis.poses.items()},
-        "com_offsets": {
-            name: offset.tolist() for name, offset in hypothesis.com_offsets.items()
-        },
     }
 
 

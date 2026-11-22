@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import time
 import warnings
+from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Callable, Mapping, Sequence
 
 import mujoco_warp as mjw
@@ -18,10 +20,10 @@ from .core import (
     PLANE,
     MotionObjectiveConfig,
     ObjectAsset,
+    ObjectGeometry,
     ShapeConfig,
     SolverConfig,
     WorldHypothesis,
-    wp_transform,
 )
 
 
@@ -268,6 +270,23 @@ class _SimulationBatch:
     control: newton.Control
     body_ids: np.ndarray
     shape_ids: tuple[dict[str, tuple[int, ...]], ...]
+    free_joint_q_starts: np.ndarray
+
+
+@dataclass(frozen=True)
+class _PreparedBatch:
+    batch: _SimulationBatch
+    hypotheses: tuple[WorldHypothesis, ...]
+    input_to_slot: np.ndarray
+    slot_to_input: np.ndarray
+    topology_digest: str
+
+
+@dataclass
+class _BatchCacheEntry:
+    batch: _SimulationBatch
+    slot_signatures: tuple[str, ...]
+    topology_digest: str
 
 
 class NewtonBatchEvaluator:
@@ -298,6 +317,7 @@ class NewtonBatchEvaluator:
         )
         self.sim_time = 0.0
         self._viewer_camera_initialized = False
+        self._batch_cache: OrderedDict[tuple, _BatchCacheEntry] = OrderedDict()
 
     def evaluate(
         self,
@@ -318,9 +338,11 @@ class NewtonBatchEvaluator:
         if missing:
             raise ValueError(f"Objective objects are not simulated: {sorted(missing)}")
 
-        batch = self._build_batch(
+        prepared = self.prepare_batch(
             hypotheses, names, kinematic_objects=kinematic_objects
         )
+        batch = prepared.batch
+        slot_hypotheses = prepared.hypotheses
         required_pairs = self._validate_contact_pairs(
             required_contact_pairs, batch, kind="Required"
         )
@@ -489,7 +511,7 @@ class NewtonBatchEvaluator:
 
         initial_positions = np.empty((world_count, object_count, 3), dtype=np.float32)
         initial_rotations = np.empty((world_count, object_count, 4), dtype=np.float32)
-        for world_id, hypothesis in enumerate(hypotheses):
+        for world_id, hypothesis in enumerate(slot_hypotheses):
             for object_id, name in enumerate(objective_names):
                 pose = hypothesis.poses[name]
                 initial_positions[world_id, object_id] = pose[:3, 3]
@@ -730,7 +752,7 @@ class NewtonBatchEvaluator:
         terminal_graph = None
         initial_penetration_terminal_graph = None
         batch = None
-        return evaluation
+        return self._restore_input_order(evaluation, prepared.input_to_slot)
 
     @staticmethod
     def _dynamic_geom_mask(
@@ -820,67 +842,229 @@ class NewtonBatchEvaluator:
             forbidden_pair_ids[second_id, first_id] = pair_id
         return geom_object_ids, required_pair_ids, forbidden_pair_ids
 
-    def _build_batch(
+    def geometry_signature(
+        self,
+        hypothesis: WorldHypothesis,
+        simulated_objects: Sequence[str],
+    ) -> str:
+        """Return the ordered, single-world geometry signature."""
+        digest = sha256()
+        for name in simulated_objects:
+            geometry = self._geometry_for(hypothesis, name)
+            encoded_name = name.encode("utf-8")
+            digest.update(len(encoded_name).to_bytes(4, "little"))
+            digest.update(encoded_name)
+            digest.update(bytes.fromhex(geometry.signature))
+        return digest.hexdigest()
+
+    def clear_batch_cache(self) -> None:
+        """Release all cached topology/state resources owned by this evaluator."""
+        count = len(self._batch_cache)
+        self._batch_cache.clear()
+        if count:
+            print(f"[batch_cache] clear entries={count}", flush=True)
+
+    def close(self) -> None:
+        """Release evaluator-owned cached GPU resources."""
+        self.clear_batch_cache()
+
+    def prepare_batch(
         self,
         hypotheses: Sequence[WorldHypothesis],
-        names: tuple[str, ...],
+        simulated_objects: Sequence[str],
         *,
         kinematic_objects: Sequence[str] = (),
-    ) -> _SimulationBatch:
-        kinematic = set(kinematic_objects)
+    ) -> _PreparedBatch:
+        """Acquire a cached topology, remap worlds, and seed clean dynamic state."""
+        if not hypotheses:
+            raise ValueError("Cannot prepare an empty hypothesis batch")
+        names = tuple(simulated_objects)
+        if not names:
+            raise ValueError("At least one simulated object is required")
+        kinematic = frozenset(kinematic_objects)
         unknown_kinematic = kinematic - set(names)
         if unknown_kinematic:
             raise ValueError(
                 f"Kinematic objects are not simulated: {sorted(unknown_kinematic)}"
             )
+        for hypothesis in hypotheses:
+            missing = set(names) - set(hypothesis.poses)
+            if missing:
+                raise ValueError(f"Hypothesis is missing poses: {sorted(missing)}")
+
+        lookup_start = time.perf_counter()
+        signatures = tuple(self.geometry_signature(item, names) for item in hypotheses)
+        topology_key = self._topology_key(names, kinematic, signatures)
+        topology_digest = sha256(repr(topology_key).encode("utf-8")).hexdigest()[:16]
+        entry = self._batch_cache.get(topology_key)
+        cache_enabled = self.solver_config.batch_cache_max_entries > 0
+        cache_hit = cache_enabled and entry is not None
+        if cache_hit:
+            assert entry is not None
+            self._batch_cache.move_to_end(topology_key)
+            build_elapsed = 0.0
+        else:
+            if cache_enabled:
+                while len(self._batch_cache) >= self.solver_config.batch_cache_max_entries:
+                    _, evicted = self._batch_cache.popitem(last=False)
+                    print(
+                        "[batch_cache] eviction "
+                        f"digest={evicted.topology_digest} "
+                        f"worlds={len(evicted.slot_signatures)}",
+                        flush=True,
+                    )
+                    del evicted
+            representatives: dict[str, WorldHypothesis] = {}
+            for signature, hypothesis in zip(signatures, hypotheses):
+                representatives.setdefault(signature, hypothesis)
+            build_start = time.perf_counter()
+            entry = self._build_topology(
+                names,
+                kinematic,
+                Counter(signatures),
+                representatives,
+                topology_digest,
+            )
+            wp.synchronize_device(self.device)
+            build_elapsed = time.perf_counter() - build_start
+            if cache_enabled:
+                self._batch_cache[topology_key] = entry
+
+        lookup_elapsed = time.perf_counter() - lookup_start - build_elapsed
+        available: dict[str, deque[int]] = defaultdict(deque)
+        for slot, signature in enumerate(entry.slot_signatures):
+            available[signature].append(slot)
+        input_to_slot = np.empty(len(hypotheses), dtype=np.int32)
+        slot_to_input = np.empty(len(hypotheses), dtype=np.int32)
+        for input_index, signature in enumerate(signatures):
+            try:
+                slot = available[signature].popleft()
+            except IndexError as exc:
+                raise RuntimeError("Cached batch topology does not match inputs") from exc
+            input_to_slot[input_index] = slot
+            slot_to_input[slot] = input_index
+        slot_hypotheses = tuple(hypotheses[index] for index in slot_to_input)
+
+        prepare_start = time.perf_counter()
+        self._prepare_dynamic_state(entry.batch, slot_hypotheses, names)
+        wp.synchronize_device(self.device)
+        prepare_elapsed = time.perf_counter() - prepare_start
+        self._bind_viewer(entry.batch.model)
+        status = "hit" if cache_hit else ("disabled" if not cache_enabled else "miss")
+        print(
+            f"[batch_cache] {status} digest={topology_digest} "
+            f"worlds={len(hypotheses)} geometries={len(set(signatures))} "
+            f"signature_lookup={max(0.0, lookup_elapsed):.6f}s "
+            f"batch_build={build_elapsed:.6f}s state_prepare={prepare_elapsed:.6f}s",
+            flush=True,
+        )
+        return _PreparedBatch(
+            batch=entry.batch,
+            hypotheses=slot_hypotheses,
+            input_to_slot=input_to_slot,
+            slot_to_input=slot_to_input,
+            topology_digest=topology_digest,
+        )
+
+    def _geometry_for(
+        self, hypothesis: WorldHypothesis, name: str
+    ) -> ObjectGeometry:
+        geometry = hypothesis.geometries.get(name)
+        if geometry is not None:
+            return geometry
+        try:
+            return self.assets[name].geometry
+        except KeyError as exc:
+            raise ValueError(f"No geometry is available for object {name!r}") from exc
+
+    def _topology_key(
+        self,
+        names: tuple[str, ...],
+        kinematic: frozenset[str],
+        signatures: tuple[str, ...],
+    ) -> tuple:
+        shape_values = tuple(
+            (name, getattr(self.shape_config, name))
+            for name in self.shape_config.__dataclass_fields__
+        )
+        solver_build_values = (
+            tuple(self.solver_config.gravity),
+            self.solver_config.iterations,
+            self.solver_config.line_search_iterations,
+            self.solver_config.nconmax,
+            self.solver_config.njmax,
+            self.solver_config.impratio,
+            self.solver_config.dof_damping,
+            "newton",
+            "implicitfast",
+            "elliptic",
+            True,
+        )
+        return (
+            names,
+            tuple(name in kinematic for name in names),
+            shape_values,
+            solver_build_values,
+            tuple(sorted(Counter(signatures).items())),
+        )
+
+    def _build_topology(
+        self,
+        names: tuple[str, ...],
+        kinematic: frozenset[str],
+        signature_counts: Counter[str],
+        representatives: Mapping[str, WorldHypothesis],
+        topology_digest: str,
+    ) -> _BatchCacheEntry:
         builder = newton.ModelBuilder()
         newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         builder.gravity = wp.vec3(*self.solver_config.gravity)
-        body_ids = np.empty((len(hypotheses), len(names)), dtype=np.int32)
-        shape_ids: list[dict[str, tuple[int, ...]]] = []
-        for world_id, hypothesis in enumerate(hypotheses):
-            builder.begin_world()
-            world_shapes = {}
-            for object_id, name in enumerate(names):
-                asset = self.assets[name]
-                canonical_com = asset.com
-                sampled_com = canonical_com + hypothesis.com_offsets[name]
-                canonical_inertia = asset.inertia * self.shape_config.density
-                body_id = builder.add_body(
-                    xform=wp_transform(hypothesis.poses[name]),
-                    mass=asset.mass * self.shape_config.density,
-                    com=wp.vec3(*sampled_com),
-                    inertia=wp.mat33(canonical_inertia),
+        body_rows: list[list[int]] = []
+        shape_rows: list[dict[str, tuple[int, ...]]] = []
+        slot_signatures: list[str] = []
+
+        for signature, count in sorted(signature_counts.items()):
+            hypothesis = representatives[signature]
+            blueprint = newton.ModelBuilder()
+            newton.solvers.SolverMuJoCo.register_custom_attributes(blueprint)
+            blueprint.gravity = wp.vec3(*self.solver_config.gravity)
+            local_bodies: list[int] = []
+            local_shapes: dict[str, tuple[int, ...]] = {}
+            for name in names:
+                geometry = self._geometry_for(hypothesis, name)
+                body_id = blueprint.add_body(
+                    xform=wp.transform_identity(),
+                    mass=geometry.mass * self.shape_config.density,
+                    com=wp.vec3(*geometry.com),
+                    inertia=wp.mat33(geometry.inertia * self.shape_config.density),
                     lock_inertia=True,
                     is_kinematic=name in kinematic,
-                    label=f"world_{world_id}/{name}",
+                    label=name,
                 )
-                builder.add_shape_mesh(
+                blueprint.add_shape_mesh(
                     body_id,
-                    mesh=asset.mesh,
+                    mesh=geometry.mesh,
                     cfg=self._shape_config(
                         has_shape_collision=False,
-                        is_visible=not asset.render_collision_proxies,
+                        is_visible=not geometry.render_collision_proxies,
                     ),
-                    label=f"world_{world_id}/{name}/visual",
+                    label=f"{name}/visual",
                 )
-                object_shape_ids = tuple(
-                    builder.add_shape_convex_hull(
+                proxy_ids = tuple(
+                    blueprint.add_shape_convex_hull(
                         body_id,
                         mesh=part,
                         cfg=self._shape_config(
-                            is_visible=asset.render_collision_proxies,
+                            is_visible=geometry.render_collision_proxies,
                         ),
-                        custom_attributes={
-                            "mujoco:condim": 6,
-                        },
-                        label=f"world_{world_id}/{name}/coacd_{part_id:03d}",
+                        custom_attributes={"mujoco:condim": 6},
+                        label=f"{name}/coacd_{part_id:03d}",
                     )
-                    for part_id, part in enumerate(asset.convex_parts)
+                    for part_id, part in enumerate(geometry.convex_parts)
                 )
-                body_ids[world_id, object_id] = body_id
-                world_shapes[name] = object_shape_ids
-            ground_id = builder.add_ground_plane(
+                local_bodies.append(body_id)
+                local_shapes[name] = proxy_ids
+            ground_id = blueprint.add_ground_plane(
                 height=0.0,
                 cfg=newton.ModelBuilder.ShapeConfig(
                     density=0.0,
@@ -892,11 +1076,37 @@ class NewtonBatchEvaluator:
                     mu_rolling=self.shape_config.mu_rolling,
                     is_visible=True,
                 ),
-                label=f"world_{world_id}/ground",
+                label="ground",
             )
-            world_shapes[PLANE] = (ground_id,)
-            shape_ids.append(world_shapes)
-            builder.end_world()
+            local_shapes[PLANE] = (ground_id,)
+
+            body_offset = builder.body_count
+            shape_offset = builder.shape_count
+            first_world = len(body_rows)
+            builder.replicate(
+                blueprint,
+                copy_count=count,
+                label_prefixes=[f"world_{first_world + i}" for i in range(count)],
+            )
+            for copy_index in range(count):
+                body_rows.append(
+                    [
+                        body_offset + copy_index * blueprint.body_count + body_id
+                        for body_id in local_bodies
+                    ]
+                )
+                shape_rows.append(
+                    {
+                        object_name: tuple(
+                            shape_offset
+                            + copy_index * blueprint.shape_count
+                            + shape_id
+                            for shape_id in ids
+                        )
+                        for object_name, ids in local_shapes.items()
+                    }
+                )
+                slot_signatures.append(signature)
 
         model = builder.finalize(device=self.device)
         solver = newton.solvers.SolverMuJoCo(
@@ -915,28 +1125,129 @@ class NewtonBatchEvaluator:
             damping = solver.mjw_model.dof_damping.numpy()
             damping.fill(self.solver_config.dof_damping)
             solver.mjw_model.dof_damping.assign(damping)
-        # Overflow is reflected in state validation; avoid repeated console warnings.
         solver.mjw_model.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS
-        state_in = model.state()
-        state_out = model.state()
-        control = model.control()
-        if self.viewer is not None:
-            self.viewer.set_model(model)
-            if hasattr(self.viewer, "renderer"):
-                self.viewer.set_world_offsets(wp.vec3(0.5, 0.5, 0.0))
-            if not self._viewer_camera_initialized and hasattr(
-                self.viewer, "set_camera"
-            ):
-                self.viewer.set_camera(wp.vec3(0.65, -0.65, 0.45), -20.0, 135.0)
-                self._viewer_camera_initialized = True
-        return _SimulationBatch(
+        body_ids = np.asarray(body_rows, dtype=np.int32)
+        joint_children = model.joint_child.numpy()
+        joint_q_starts = model.joint_q_start.numpy()
+        body_to_q_start = np.full(model.body_count, -1, dtype=np.int32)
+        body_to_q_start[joint_children] = joint_q_starts[:-1]
+        free_joint_q_starts = body_to_q_start[body_ids]
+        if np.any(free_joint_q_starts < 0):
+            raise RuntimeError("Every simulated object must use a FREE joint")
+        batch = _SimulationBatch(
             model=model,
             solver=solver,
-            state_in=state_in,
-            state_out=state_out,
-            control=control,
+            state_in=model.state(),
+            state_out=model.state(),
+            control=model.control(),
             body_ids=body_ids,
-            shape_ids=tuple(shape_ids),
+            shape_ids=tuple(shape_rows),
+            free_joint_q_starts=free_joint_q_starts,
+        )
+        return _BatchCacheEntry(
+            batch=batch,
+            slot_signatures=tuple(slot_signatures),
+            topology_digest=topology_digest,
+        )
+
+    def _prepare_dynamic_state(
+        self,
+        batch: _SimulationBatch,
+        hypotheses: Sequence[WorldHypothesis],
+        names: tuple[str, ...],
+    ) -> None:
+        contact_data = batch.solver.mjw_data
+        if contact_data is None:
+            raise RuntimeError("MuJoCo Warp data is unavailable")
+        mjw.reset_data(batch.solver.mjw_model, contact_data)
+        joint_q = batch.model.joint_q.numpy()
+        joint_qd = np.zeros(batch.model.joint_dof_count, dtype=np.float32)
+        for world_id, hypothesis in enumerate(hypotheses):
+            for object_id, name in enumerate(names):
+                pose = hypothesis.poses[name]
+                q_start = int(batch.free_joint_q_starts[world_id, object_id])
+                joint_q[q_start : q_start + 3] = pose[:3, 3]
+                joint_q[q_start + 3 : q_start + 7] = Rotation.from_matrix(
+                    pose[:3, :3]
+                ).as_quat()
+        batch.model.joint_q.assign(joint_q)
+        batch.model.joint_qd.assign(joint_qd)
+        batch.state_in.joint_q.assign(joint_q)
+        batch.state_in.joint_qd.assign(joint_qd)
+        newton.eval_fk(
+            batch.model,
+            batch.state_in.joint_q,
+            batch.state_in.joint_qd,
+            batch.state_in,
+        )
+        batch.state_in.clear_forces()
+        batch.state_out.assign(batch.state_in)
+        batch.state_out.clear_forces()
+        batch.control.clear(batch.model)
+        batch.solver._step = 0
+        self.sim_time = 0.0
+
+    def _bind_viewer(self, model: newton.Model) -> None:
+        if self.viewer is None:
+            return
+        self.viewer.set_model(model)
+        if hasattr(self.viewer, "renderer"):
+            self.viewer.set_world_offsets(wp.vec3(0.5, 0.5, 0.0))
+        if not self._viewer_camera_initialized and hasattr(self.viewer, "set_camera"):
+            self.viewer.set_camera(wp.vec3(0.65, -0.65, 0.45), -20.0, 135.0)
+            self._viewer_camera_initialized = True
+
+    def _build_batch(
+        self,
+        hypotheses: Sequence[WorldHypothesis],
+        names: tuple[str, ...],
+        *,
+        kinematic_objects: Sequence[str] = (),
+    ) -> _SimulationBatch:
+        """Build a fresh initialized batch (kept for diagnostics/tests)."""
+        signatures = tuple(self.geometry_signature(item, names) for item in hypotheses)
+        representatives: dict[str, WorldHypothesis] = {}
+        for signature, hypothesis in zip(signatures, hypotheses):
+            representatives.setdefault(signature, hypothesis)
+        entry = self._build_topology(
+            names,
+            frozenset(kinematic_objects),
+            Counter(signatures),
+            representatives,
+            "forced-fresh",
+        )
+        available: dict[str, deque[int]] = defaultdict(deque)
+        for slot, signature in enumerate(entry.slot_signatures):
+            available[signature].append(slot)
+        slot_to_input = np.empty(len(hypotheses), dtype=np.int32)
+        for input_index, signature in enumerate(signatures):
+            slot_to_input[available[signature].popleft()] = input_index
+        self._prepare_dynamic_state(
+            entry.batch,
+            tuple(hypotheses[index] for index in slot_to_input),
+            names,
+        )
+        self._bind_viewer(entry.batch.model)
+        return entry.batch
+
+    @staticmethod
+    def _restore_input_order(
+        evaluation: BatchEvaluation, input_to_slot: np.ndarray
+    ) -> BatchEvaluation:
+        order = np.asarray(input_to_slot, dtype=np.int64)
+        return BatchEvaluation(
+            qualities=evaluation.qualities[order],
+            motion_costs=evaluation.motion_costs[order],
+            drift_costs=evaluation.drift_costs[order],
+            max_penetrations=evaluation.max_penetrations[order],
+            linear_terms=evaluation.linear_terms[order],
+            angular_terms=evaluation.angular_terms[order],
+            terminal_required_contacts=evaluation.terminal_required_contacts[order],
+            forbidden_contact_detected=evaluation.forbidden_contact_detected[order],
+            position_drifts=evaluation.position_drifts[order],
+            rotation_drifts_deg=evaluation.rotation_drifts_deg[order],
+            drift_terms=evaluation.drift_terms[order],
+            settled_poses=tuple(evaluation.settled_poses[index] for index in order),
         )
 
     def _shape_config(

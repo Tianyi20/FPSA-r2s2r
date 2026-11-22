@@ -14,6 +14,7 @@ import json
 import math
 import sys
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -244,23 +245,26 @@ def _load_world_hypotheses(
     from sim_newton_world.PhysicsDR.core import WorldHypothesis
 
     hypotheses = []
+    legacy_com_warned = False
     for record in records:
         payload = record.hypothesis
         poses = {
             name: np.asarray(payload["poses"][name], dtype=np.float64)
             for name in object_names
         }
-        offsets_payload = payload.get("com_offsets", {})
-        com_offsets = {
-            name: np.asarray(offsets_payload.get(name, np.zeros(3)), dtype=np.float64)
-            for name in object_names
-        }
+        if "com_offsets" in payload and not legacy_com_warned:
+            warnings.warn(
+                "Historical hypothesis com_offsets are ignored; replay is pose-only",
+                UserWarning,
+                stacklevel=2,
+            )
+            legacy_com_warned = True
         for name, pose in poses.items():
             if pose.shape != (4, 4) or not np.all(np.isfinite(pose)):
                 raise ValueError(
                     f"composite {record.composite_id}: invalid pose for {name}"
                 )
-        hypotheses.append(WorldHypothesis(poses=poses, com_offsets=com_offsets))
+        hypotheses.append(WorldHypothesis(poses=poses))
     return hypotheses
 
 

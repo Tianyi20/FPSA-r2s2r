@@ -102,12 +102,14 @@ class HypothesisReplayVisualizer:
             return None
 
         hypotheses = [selection.hypothesis for selection in selections]
-        batch = self.evaluator._build_batch(
+        prepared = self.evaluator.prepare_batch(
             hypotheses,
             tuple(simulated_objects),
             kinematic_objects=kinematic_objects,
         )
-        self._label_worlds(batch, selections)
+        batch = prepared.batch
+        slot_selections = [selections[index] for index in prepared.slot_to_input]
+        self._label_worlds(batch, slot_selections)
         self._configure_grid(len(selections))
 
         output_path = (
@@ -132,6 +134,7 @@ class HypothesisReplayVisualizer:
         return output_path if self.config.save_video else None
 
     def close(self) -> None:
+        self.evaluator.close()
         if self.viewer is not None:
             self.viewer.close()
             self.viewer = None

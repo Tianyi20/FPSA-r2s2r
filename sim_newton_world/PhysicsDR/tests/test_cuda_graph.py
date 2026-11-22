@@ -12,7 +12,7 @@ import warp as wp
 from scipy.spatial.transform import Rotation
 
 from sim_newton_world.PhysicsDR.QD_Sampling import QD_Sampling
-from sim_newton_world.PhysicsDR.core import PLANE, WorldHypothesis
+from sim_newton_world.PhysicsDR.core import ObjectGeometry, PLANE, WorldHypothesis
 from sim_newton_world.PhysicsDR.simulation import (
     NewtonBatchEvaluator,
     ValidationResult,
@@ -52,7 +52,6 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
                 name: asset.nominal_pose.copy()
                 for name, asset in cls.sampler.assets.items()
             },
-            com_offsets={name: np.zeros(3) for name in cls.sampler.assets},
         )
 
     @classmethod
@@ -579,6 +578,186 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
             rtol=1e-5,
             atol=1e-6,
         )
+
+    def test_geometry_signature_covers_ordered_parts_and_inertial_values(self) -> None:
+        geometry = self.sampler.assets["mug_tree"].geometry
+        identical = ObjectGeometry(
+            mesh=geometry.mesh,
+            convex_parts=geometry.convex_parts,
+            mass=geometry.mass,
+            com=geometry.com,
+            inertia=geometry.inertia,
+            extents=geometry.extents,
+            render_collision_proxies=geometry.render_collision_proxies,
+        )
+        reordered = ObjectGeometry(
+            mesh=geometry.mesh,
+            convex_parts=tuple(reversed(geometry.convex_parts)),
+            mass=geometry.mass,
+            com=geometry.com,
+            inertia=geometry.inertia,
+            extents=geometry.extents,
+            render_collision_proxies=geometry.render_collision_proxies,
+        )
+        heavier = ObjectGeometry(
+            mesh=geometry.mesh,
+            convex_parts=geometry.convex_parts,
+            mass=geometry.mass * 1.01,
+            com=geometry.com,
+            inertia=geometry.inertia,
+            extents=geometry.extents,
+            render_collision_proxies=geometry.render_collision_proxies,
+        )
+        self.assertEqual(geometry.signature, identical.signature)
+        self.assertNotEqual(geometry.signature, reordered.signature)
+        self.assertNotEqual(geometry.signature, heavier.signature)
+
+    def test_heterogeneous_cache_reuses_topology_after_world_reorder(self) -> None:
+        names = ("mug_tree",)
+        first = WorldHypothesis(
+            poses={"mug_tree": self.sampler.assets["mug_tree"].nominal_pose.copy()}
+        )
+        second_pose = first.poses["mug_tree"].copy()
+        second_pose[0, 3] += 0.04
+        second = WorldHypothesis(
+            poses={"mug_tree": second_pose},
+            geometries={
+                "mug_tree": self.sampler.assets["manipulated_cup"].geometry
+            },
+        )
+        evaluator = self.evaluator(False)
+
+        prepared = evaluator.prepare_batch([first, second], names)
+        reordered = evaluator.prepare_batch([second, first], names)
+
+        self.assertIs(prepared.batch, reordered.batch)
+        np.testing.assert_array_equal(reordered.input_to_slot, [1, 0])
+        part_counts = [
+            len(prepared.batch.shape_ids[prepared.input_to_slot[index]]["mug_tree"])
+            for index in range(2)
+        ]
+        self.assertEqual(
+            part_counts,
+            [
+                len(self.sampler.assets["mug_tree"].convex_parts),
+                len(self.sampler.assets["manipulated_cup"].convex_parts),
+            ],
+        )
+        body_q = reordered.batch.state_in.body_q.numpy()
+        for input_index, hypothesis in enumerate((second, first)):
+            slot = reordered.input_to_slot[input_index]
+            body_id = reordered.batch.body_ids[slot, 0]
+            np.testing.assert_allclose(
+                body_q[body_id, :3], hypothesis.poses["mug_tree"][:3, 3]
+            )
+
+    def test_heterogeneous_rollout_results_follow_input_order(self) -> None:
+        names = ("mug_tree",)
+        first = WorldHypothesis(
+            poses={"mug_tree": self.sampler.assets["mug_tree"].nominal_pose.copy()}
+        )
+        second = WorldHypothesis(
+            poses={
+                "mug_tree": self.sampler.assets[
+                    "manipulated_cup"
+                ].nominal_pose.copy()
+            },
+            geometries={
+                "mug_tree": self.sampler.assets["manipulated_cup"].geometry
+            },
+        )
+        evaluator = self.evaluator(False)
+        duration = 1.0 / self.sampler.solver_config.fps
+
+        forward = evaluator.evaluate([first, second], names, duration=duration)
+        reverse = evaluator.evaluate([second, first], names, duration=duration)
+
+        for field in (
+            "qualities",
+            "motion_costs",
+            "drift_costs",
+            "max_penetrations",
+            "linear_terms",
+            "angular_terms",
+            "terminal_required_contacts",
+            "forbidden_contact_detected",
+            "position_drifts",
+            "rotation_drifts_deg",
+            "drift_terms",
+        ):
+            np.testing.assert_allclose(
+                getattr(reverse, field),
+                getattr(forward, field)[::-1],
+                rtol=1e-5,
+                atol=1e-6,
+            )
+        for input_index in range(2):
+            np.testing.assert_allclose(
+                reverse.settled_poses[input_index]["mug_tree"],
+                forward.settled_poses[1 - input_index]["mug_tree"],
+                rtol=1e-5,
+                atol=1e-6,
+            )
+
+    def test_cache_hit_after_rollout_matches_forced_fresh_build(self) -> None:
+        names = ("mug_tree",)
+        duration = 1.0 / self.sampler.solver_config.fps
+        cached = self.evaluator(False)
+        cached.evaluate([self.hypothesis.copy()], names, duration=duration)
+        hit = cached.evaluate([self.hypothesis.copy()], names, duration=duration)
+        fresh = NewtonBatchEvaluator(
+            self.sampler.assets,
+            self.sampler.shape_config,
+            replace(self.sampler.solver_config, batch_cache_max_entries=0),
+            self.sampler.objective_config,
+            device=self.sampler.device,
+            use_cuda_graph=False,
+        ).evaluate([self.hypothesis.copy()], names, duration=duration)
+
+        for field in (
+            "qualities",
+            "motion_costs",
+            "drift_costs",
+            "max_penetrations",
+            "linear_terms",
+            "angular_terms",
+            "terminal_required_contacts",
+            "forbidden_contact_detected",
+            "position_drifts",
+            "rotation_drifts_deg",
+            "drift_terms",
+        ):
+            np.testing.assert_allclose(
+                getattr(hit, field), getattr(fresh, field), rtol=1e-5, atol=1e-6
+            )
+        np.testing.assert_allclose(
+            hit.settled_poses[0]["mug_tree"],
+            fresh.settled_poses[0]["mug_tree"],
+            rtol=1e-5,
+            atol=1e-6,
+        )
+
+    def test_lru_capacity_and_disabled_mode(self) -> None:
+        names = ("mug_tree",)
+        hypothesis = self.hypothesis.copy()
+        evaluator = self.evaluator(False)
+        first = evaluator.prepare_batch([hypothesis], names).batch
+        evaluator.prepare_batch([hypothesis, hypothesis.copy()], names)
+        self.assertEqual(len(evaluator._batch_cache), 1)
+        self.assertIsNot(first, next(iter(evaluator._batch_cache.values())).batch)
+
+        disabled = NewtonBatchEvaluator(
+            self.sampler.assets,
+            self.sampler.shape_config,
+            replace(self.sampler.solver_config, batch_cache_max_entries=0),
+            self.sampler.objective_config,
+            device=self.sampler.device,
+            use_cuda_graph=False,
+        )
+        one = disabled.prepare_batch([hypothesis], names).batch
+        two = disabled.prepare_batch([hypothesis], names).batch
+        self.assertIsNot(one, two)
+        self.assertFalse(disabled._batch_cache)
 
 
 if __name__ == "__main__":

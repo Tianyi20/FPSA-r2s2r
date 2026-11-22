@@ -16,7 +16,6 @@ def _hypothesis(identifier: float) -> WorldHypothesis:
     pose[0, 3] = identifier
     return WorldHypothesis(
         poses={"object": pose},
-        com_offsets={"object": np.zeros(3)},
     )
 
 

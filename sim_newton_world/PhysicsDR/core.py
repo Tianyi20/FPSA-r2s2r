@@ -5,6 +5,7 @@ from __future__ import annotations
 import colorsys
 import hashlib
 import json
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -113,19 +114,22 @@ def newton_world_pose(
 class SearchBounds:
     translation: np.ndarray
     rotation: np.ndarray
-    com_fraction: np.ndarray
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], *, name: str) -> "SearchBounds":
+        if "com_fraction" in data:
+            warnings.warn(
+                f"{name}.com_fraction is obsolete and will be ignored; "
+                "hypotheses now optimize pose only",
+                UserWarning,
+                stacklevel=2,
+            )
         return cls(
             translation=vec3(
                 data.get("translation", (0.02,) * 3), name=f"{name}.translation"
             ),
             rotation=np.deg2rad(
                 vec3(data.get("rotation_deg", (10.0,) * 3), name=f"{name}.rotation_deg")
-            ),
-            com_fraction=vec3(
-                data.get("com_fraction", (0.1,) * 3), name=f"{name}.com_fraction"
             ),
         )
 
@@ -174,6 +178,7 @@ class SolverConfig:
     njmax: int = 2000
     impratio: float = 1000.0
     dof_damping: float = 0.0
+    batch_cache_max_entries: int = 1
 
     @property
     def dt(self) -> float:
@@ -192,6 +197,7 @@ class SolverConfig:
             njmax=int(data.get("njmax", 2000)),
             impratio=float(data.get("impratio", 1000.0)),
             dof_damping=float(data.get("dof_damping", 0.0)),
+            batch_cache_max_entries=int(data.get("batch_cache_max_entries", 1)),
         )
         if config.fps < 1 or config.sim_substeps < 1 or config.duration <= 0.0:
             raise ValueError(
@@ -201,6 +207,8 @@ class SolverConfig:
             raise ValueError("simulation.gravity must contain three values")
         if not np.isfinite(config.dof_damping) or config.dof_damping < 0.0:
             raise ValueError("simulation.dof_damping must be finite and non-negative")
+        if config.batch_cache_max_entries < 0:
+            raise ValueError("simulation.batch_cache_max_entries must be non-negative")
         return config
 
 
@@ -612,17 +620,203 @@ class MeshConfig:
         return config
 
 
-@dataclass
-class ObjectAsset:
-    name: str
+def _signature_blob(digest: Any, label: str, value: Any) -> None:
+    """Add one unambiguous, length-delimited value to a geometry digest."""
+    encoded_label = label.encode("utf-8")
+    digest.update(len(encoded_label).to_bytes(8, "little"))
+    digest.update(encoded_label)
+    digest.update(len(value).to_bytes(8, "little"))
+    digest.update(value)
+
+
+def _signature_array(
+    digest: Any,
+    label: str,
+    value: Any | None,
+    *,
+    dtype: np.dtype | type | None = None,
+) -> None:
+    if value is None:
+        _signature_blob(digest, label, b"<none>")
+        return
+    array = np.asarray(value, dtype=dtype)
+    if array.dtype.hasobject:
+        raise TypeError(f"{label} cannot contain Python objects")
+    if array.dtype.byteorder == ">" or (
+        array.dtype.byteorder == "=" and not np.little_endian
+    ):
+        array = array.astype(array.dtype.newbyteorder("<"), copy=False)
+    array = np.ascontiguousarray(array)
+    metadata = json.dumps(
+        {"dtype": array.dtype.str, "shape": array.shape},
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("ascii")
+    _signature_blob(digest, f"{label}.metadata", metadata)
+    _signature_blob(digest, f"{label}.data", memoryview(array).cast("B"))
+
+
+def _signature_scalar(digest: Any, label: str, value: Any | None) -> None:
+    _signature_blob(
+        digest,
+        label,
+        json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8"),
+    )
+
+
+def _freeze_mesh_arrays(mesh: newton.Mesh) -> None:
+    """Make the authored numpy data owned by a Newton mesh read-only."""
+    for attribute in ("vertices", "indices", "normals", "uvs", "texture"):
+        value = getattr(mesh, attribute, None)
+        if isinstance(value, np.ndarray):
+            value.setflags(write=False)
+
+
+def _update_mesh_signature(
+    digest: Any,
+    label: str,
+    mesh: newton.Mesh,
+    *,
+    include_render_attributes: bool,
+) -> None:
+    _signature_array(digest, f"{label}.vertices", mesh.vertices, dtype=np.float32)
+    _signature_array(digest, f"{label}.indices", mesh.indices, dtype=np.int32)
+    _signature_array(digest, f"{label}.normals", mesh.normals, dtype=np.float32)
+    _signature_array(digest, f"{label}.uvs", mesh.uvs, dtype=np.float32)
+    _signature_scalar(digest, f"{label}.is_solid", bool(mesh.is_solid))
+    _signature_scalar(digest, f"{label}.maxhullvert", int(mesh.maxhullvert))
+    _signature_scalar(
+        digest,
+        f"{label}.enable_surface_velocity",
+        bool(mesh.enable_surface_velocity),
+    )
+    if not include_render_attributes:
+        return
+
+    color = getattr(mesh, "color", None)
+    _signature_array(
+        digest,
+        f"{label}.color",
+        None if color is None else np.asarray(color),
+        dtype=np.float32,
+    )
+    for attribute in ("roughness", "metallic", "opacity"):
+        value = getattr(mesh, attribute, None)
+        _signature_scalar(
+            digest,
+            f"{label}.{attribute}",
+            None if value is None else float(value),
+        )
+    _signature_array(
+        digest,
+        f"{label}.texture_transform",
+        getattr(mesh, "texture_transform", None),
+        dtype=np.float64,
+    )
+    texture = getattr(mesh, "texture", None)
+    if isinstance(texture, np.ndarray):
+        _signature_scalar(digest, f"{label}.texture_kind", "array")
+        _signature_array(digest, f"{label}.texture", texture)
+    elif texture is None:
+        _signature_scalar(digest, f"{label}.texture_kind", None)
+    else:
+        texture_path = Path(str(texture)).expanduser()
+        if texture_path.is_file():
+            _signature_scalar(digest, f"{label}.texture_kind", "file")
+            _signature_blob(digest, f"{label}.texture", texture_path.read_bytes())
+        else:
+            _signature_scalar(digest, f"{label}.texture_kind", "identifier")
+            _signature_scalar(digest, f"{label}.texture", str(texture))
+
+
+@dataclass(frozen=True, eq=False)
+class ObjectGeometry:
+    """Immutable geometry and inertial data shared by one or more hypotheses."""
+
     mesh: newton.Mesh
     convex_parts: tuple[newton.Mesh, ...]
     mass: float
     com: np.ndarray
     inertia: np.ndarray
-    render_collision_proxies: bool
-    nominal_pose: np.ndarray
     extents: np.ndarray
+    render_collision_proxies: bool = False
+    signature: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        convex_parts = tuple(self.convex_parts)
+        if not convex_parts:
+            raise ValueError("ObjectGeometry.convex_parts must not be empty")
+        mass = float(self.mass)
+        if not np.isfinite(mass) or mass <= 0.0:
+            raise ValueError("ObjectGeometry.mass must be finite and positive")
+        com = self._readonly_vector(self.com, (3,), "com")
+        inertia = self._readonly_vector(self.inertia, (3, 3), "inertia")
+        extents = self._readonly_vector(self.extents, (3,), "extents")
+        if np.any(extents < 0.0):
+            raise ValueError("ObjectGeometry.extents must be non-negative")
+
+        _freeze_mesh_arrays(self.mesh)
+        for part in convex_parts:
+            _freeze_mesh_arrays(part)
+
+        object.__setattr__(self, "convex_parts", convex_parts)
+        object.__setattr__(self, "mass", mass)
+        object.__setattr__(self, "com", com)
+        object.__setattr__(self, "inertia", inertia)
+        object.__setattr__(self, "extents", extents)
+        object.__setattr__(
+            self, "render_collision_proxies", bool(self.render_collision_proxies)
+        )
+        object.__setattr__(self, "signature", self._compute_signature())
+
+    @staticmethod
+    def _readonly_vector(value: Any, shape: tuple[int, ...], name: str) -> np.ndarray:
+        array = np.array(value, dtype=np.float64, copy=True)
+        if array.shape != shape or not np.all(np.isfinite(array)):
+            raise ValueError(
+                f"ObjectGeometry.{name} must be a finite array with shape {shape}"
+            )
+        array.setflags(write=False)
+        return array
+
+    def _compute_signature(self) -> str:
+        digest = hashlib.sha256()
+        _signature_scalar(digest, "geometry_signature_version", 1)
+        _update_mesh_signature(
+            digest, "visual_mesh", self.mesh, include_render_attributes=True
+        )
+        _signature_scalar(digest, "convex_part_count", len(self.convex_parts))
+        for part_index, part in enumerate(self.convex_parts):
+            _update_mesh_signature(
+                digest,
+                f"convex_parts.{part_index}",
+                part,
+                include_render_attributes=self.render_collision_proxies,
+            )
+        _signature_array(digest, "mass", self.mass, dtype=np.float64)
+        _signature_array(digest, "com", self.com, dtype=np.float64)
+        _signature_array(digest, "inertia", self.inertia, dtype=np.float64)
+        _signature_array(digest, "extents", self.extents, dtype=np.float64)
+        _signature_scalar(
+            digest, "render_collision_proxies", self.render_collision_proxies
+        )
+        return digest.hexdigest()
+
+    @property
+    def geometry_signature(self) -> str:
+        """Descriptive alias used by batch-topology code."""
+        return self.signature
+
+    @property
+    def visual_mesh(self) -> newton.Mesh:
+        return self.mesh
+
+
+@dataclass
+class ObjectAsset:
+    name: str
+    geometry: ObjectGeometry
+    nominal_pose: np.ndarray
     source_path: str
     parameter_path: str
     coacd_path: str
@@ -633,18 +827,48 @@ class ObjectAsset:
     local_frame_convention: str
     world_reconstruction_error: float | None
 
+    @property
+    def mesh(self) -> newton.Mesh:
+        return self.geometry.mesh
+
+    @property
+    def convex_parts(self) -> tuple[newton.Mesh, ...]:
+        return self.geometry.convex_parts
+
+    @property
+    def mass(self) -> float:
+        return self.geometry.mass
+
+    @property
+    def com(self) -> np.ndarray:
+        return self.geometry.com
+
+    @property
+    def inertia(self) -> np.ndarray:
+        return self.geometry.inertia
+
+    @property
+    def extents(self) -> np.ndarray:
+        return self.geometry.extents
+
+    @property
+    def render_collision_proxies(self) -> bool:
+        return self.geometry.render_collision_proxies
+
+    @property
+    def geometry_signature(self) -> str:
+        return self.geometry.signature
+
 
 @dataclass
 class WorldHypothesis:
     poses: dict[str, np.ndarray]
-    com_offsets: dict[str, np.ndarray]
+    geometries: Mapping[str, ObjectGeometry] = field(default_factory=dict)
 
     def copy(self) -> "WorldHypothesis":
         return WorldHypothesis(
             poses={name: value.copy() for name, value in self.poses.items()},
-            com_offsets={
-                name: value.copy() for name, value in self.com_offsets.items()
-            },
+            geometries=dict(self.geometries),
         )
 
 
@@ -865,14 +1089,16 @@ class MeshCatalog:
         )
         return ObjectAsset(
             name=name,
-            mesh=newton_mesh,
-            convex_parts=convex_parts,
-            mass=mass,
-            com=com,
-            inertia=inertia,
-            render_collision_proxies=self.config.render_collision_proxies,
+            geometry=ObjectGeometry(
+                mesh=newton_mesh,
+                convex_parts=convex_parts,
+                mass=mass,
+                com=com,
+                inertia=inertia,
+                extents=extents,
+                render_collision_proxies=self.config.render_collision_proxies,
+            ),
             nominal_pose=nominal_pose,
-            extents=extents.astype(np.float64),
             source_path=str(source_path),
             parameter_path=str(parameter_path),
             coacd_path=coacd_path,
@@ -1131,7 +1357,6 @@ class HypothesisCodec:
     """Apply object-local perturbations around stage-specific reference poses."""
 
     POSE_PARAMETERS = 6
-    COM_PARAMETERS = 3
 
     def __init__(
         self,
@@ -1140,16 +1365,12 @@ class HypothesisCodec:
         bounds: Mapping[str, SearchBounds],
         *,
         reference_poses: Mapping[str, np.ndarray] | None = None,
-        optimize_com_offset: bool = False,
     ):
         self.plan = plan
         self.assets = assets
         self.bounds = bounds
         self.reference_poses = _resolve_reference_poses(assets, reference_poses)
-        self.optimize_com_offset = optimize_com_offset
-        self.parameters_per_object = self.POSE_PARAMETERS + (
-            self.COM_PARAMETERS if optimize_com_offset else 0
-        )
+        self.parameters_per_object = self.POSE_PARAMETERS
         self.solution_dim = self.parameters_per_object * len(plan.unit)
 
     def decode(self, solution: np.ndarray) -> WorldHypothesis:
@@ -1163,7 +1384,6 @@ class HypothesisCodec:
             raise ValueError("Solution must contain only finite values")
         hypothesis = WorldHypothesis(
             poses={name: pose.copy() for name, pose in self.reference_poses.items()},
-            com_offsets={name: np.zeros(3) for name in self.assets},
         )
         for object_index, name in enumerate(self.plan.unit):
             start = object_index * self.parameters_per_object
@@ -1176,10 +1396,6 @@ class HypothesisCodec:
             local_delta[:3, :3] = Rotation.from_rotvec(rotation).as_matrix()
             local_delta[:3, 3] = translation
             hypothesis.poses[name] = self.reference_poses[name] @ local_delta
-            if self.optimize_com_offset:
-                hypothesis.com_offsets[name] = (
-                    values[6:9] * bounds.com_fraction * self.assets[name].extents
-                )
         return hypothesis
 
     def encode(self, hypothesis: WorldHypothesis) -> np.ndarray:
@@ -1205,12 +1421,6 @@ class HypothesisCodec:
             solution[start + 3 : start + 6] = (
                 Rotation.from_matrix(local_delta[:3, :3]).as_rotvec() / bounds.rotation
             )
-            if self.optimize_com_offset:
-                if name not in hypothesis.com_offsets:
-                    raise ValueError(f"Hypothesis has no COM offset for {name}")
-                solution[start + 6 : start + 9] = np.asarray(
-                    hypothesis.com_offsets[name], dtype=np.float64
-                ) / (bounds.com_fraction * self.assets[name].extents)
         return solution
 
 

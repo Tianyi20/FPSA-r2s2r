@@ -35,6 +35,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--render-collision-proxies", action="store_true")
     parser.add_argument("--visible-worlds", type=int, default=32)
     parser.add_argument("--no-validation", action="store_true")
+    parser.add_argument("--no-visualization", action="store_true")
     return parser.parse_args()
 
 
@@ -52,6 +53,10 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
         config["meshes"]["render_collision_proxies"] = True
     if args.no_validation:
         config["validation"]["enabled"] = False
+    if args.no_visualization:
+        config["visualization"]["enabled"] = False
+        config["visualization"]["archive_heatmaps"] = False
+        config["visualization"]["quality_landscape"] = False
     return config
 
 

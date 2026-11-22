@@ -129,7 +129,6 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             "object": SearchBounds(
                 translation=np.asarray((0.02, 0.03, 0.04)),
                 rotation=np.deg2rad((10.0, 12.0, 14.0)),
-                com_fraction=np.asarray((0.1, 0.1, 0.1)),
             )
         }
         self.plan = StagePlan(
@@ -143,7 +142,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             np.zeros(6)
         )
         np.testing.assert_allclose(hypothesis.poses["object"], self.nominal)
-        np.testing.assert_allclose(hypothesis.com_offsets["object"], np.zeros(3))
+        self.assertEqual(hypothesis.geometries, {})
 
     def test_pose_perturbation_is_right_multiplied(self) -> None:
         solution = np.asarray((0.5, -0.25, 0.75, 0.2, -0.3, 0.4))
@@ -594,7 +593,10 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             duration=1.0,
             quality_threshold=0.8,
         )
-        sampler.evaluator = SimpleNamespace(evaluate=mock.Mock(return_value=evaluation))
+        sampler.evaluator = SimpleNamespace(
+            evaluate=mock.Mock(return_value=evaluation),
+            geometry_signature=mock.Mock(return_value="same"),
+        )
         sampler.scene_graph = SimpleNamespace(
             contact_constraints=mock.Mock(
                 return_value=SimpleNamespace(
@@ -647,24 +649,57 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             ("quality_below_threshold",),
         )
 
-    def test_com_offset_is_an_optional_solution_dimension(self) -> None:
-        solution = np.asarray((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -0.25, 0.75))
-        codec = HypothesisCodec(
-            self.plan,
-            self.assets,
-            self.bounds,
-            optimize_com_offset=True,
-        )
-        hypothesis = codec.decode(solution)
+    def test_validation_groups_geometry_and_restores_composite_order(self) -> None:
+        hypotheses = [
+            SimpleNamespace(signature="A", quality=0.9),
+            SimpleNamespace(signature="B", quality=0.2),
+            SimpleNamespace(signature="A", quality=0.8),
+        ]
 
-        self.assertEqual(codec.solution_dim, 9)
-        np.testing.assert_allclose(
-            hypothesis.com_offsets["object"],
-            solution[6:9]
-            * self.bounds["object"].com_fraction
-            * self.assets["object"].extents,
+        def evaluate(batch, **_):
+            qualities = np.asarray([item.quality for item in batch])
+            return SimpleNamespace(
+                qualities=qualities,
+                motion_costs=np.zeros(len(batch)),
+                drift_costs=np.zeros(len(batch)),
+                max_penetrations=np.zeros(len(batch)),
+            )
+
+        sampler = object.__new__(QD_Sampling)
+        sampler.composites = {
+            index: SimpleNamespace(composite_id=index, hypothesis=hypothesis)
+            for index, hypothesis in enumerate(hypotheses)
+        }
+        sampler.validation_config = SimpleNamespace(
+            batch_size=2, duration=1.0, quality_threshold=0.5
         )
-        np.testing.assert_allclose(codec.encode(hypothesis), solution, atol=1.0e-12)
+        sampler.evaluator = SimpleNamespace(
+            geometry_signature=lambda hypothesis, _: hypothesis.signature,
+            evaluate=mock.Mock(side_effect=evaluate),
+        )
+        sampler.scene_graph = SimpleNamespace(
+            contact_constraints=lambda _: SimpleNamespace(required=(), forbidden=())
+        )
+        sampler.object_names = ("object",)
+        sampler.stage_results = (
+            SimpleNamespace(plan=StagePlan(0, ("object",), (PLANE,))),
+        )
+        sampler.validation_results = {}
+        sampler.validated_composite_ids = []
+
+        sampler._validate_composites()
+
+        self.assertEqual(list(sampler.validation_results), [0, 1, 2])
+        self.assertEqual(sampler.validated_composite_ids, [0, 2])
+        calls = sampler.evaluator.evaluate.call_args_list
+        self.assertEqual([item.signature for item in calls[0].args[0]], ["A", "A"])
+        self.assertEqual([item.signature for item in calls[1].args[0]], ["B"])
+
+    def test_codec_is_fixed_to_six_pose_dimensions(self) -> None:
+        codec = HypothesisCodec(self.plan, self.assets, self.bounds)
+        self.assertEqual(codec.solution_dim, 6)
+        with self.assertRaises(ValueError):
+            codec.decode(np.zeros(9))
 
     def test_stage_composition_transports_child_with_parent(self) -> None:
         parent_nominal = np.eye(4)
@@ -686,7 +721,6 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         def hypothesis(parent_pose, child_pose):
             return WorldHypothesis(
                 poses={"parent": parent_pose.copy(), "child": child_pose.copy()},
-                com_offsets={"parent": np.zeros(3), "child": np.zeros(3)},
             )
 
         first_record = SimpleNamespace(
@@ -747,7 +781,6 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             quality=0.9,
             settled_hypothesis=lambda: WorldHypothesis(
                 poses={"parent": parent_settled, "child": child_nominal},
-                com_offsets={"parent": np.zeros(3), "child": np.zeros(3)},
             ),
         )
         sampler = object.__new__(QD_Sampling)
