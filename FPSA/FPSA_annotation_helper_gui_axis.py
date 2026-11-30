@@ -11,10 +11,10 @@ This version is intentionally simple and stable:
      per-handle `reshaped_vector` and per-handle `range` lists.
 
 Typical usage:
-    python FPSA_annotation_helper_gui_axis.py \
-        --mesh ./data/objects/gear_extraction/gear/gear.obj \
-        --label gear_streching \
-        --out gear_streching.yaml
+    python FPSA/FPSA_annotation_helper_gui_axis.py \
+        --mesh /home/iadc/WorldSampler/source_worlds/WorldSampler/dataset/ExtractCupOnRack/ExtractCupOnRack_manipulated_cup_mug_tree_static_cup_multiobj_s1a30_s2e30_20261124_223831/manipulated_cup/result.obj \
+        --label streching_handle \
+        --out ./FPSA/configs/WorldSampler/ExtractCupOnRack/streching.yaml
 
 Controls:
     C             : constrained/fixed vertex picking mode

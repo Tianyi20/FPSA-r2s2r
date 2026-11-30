@@ -24,7 +24,11 @@ def coacd_convex_decomposition(
         print(f"[COACD]: Convex decomposition mesh {output_file} exists")
         return output_file
 
-    source = trimesh.load(obj_filename, force="mesh")
+    source = trimesh.load(obj_filename, force="mesh", process=False)
+    # OBJ uses independent position/UV indices. Trimesh expands UV seams into
+    # duplicate render vertices; COACD must receive the welded position
+    # topology, otherwise a single closed surface looks disconnected.
+    source.merge_vertices(merge_tex=True, merge_norm=True)
     result = coacd.run_coacd(
         coacd.Mesh(source.vertices, source.faces),
         threshold=threshold,

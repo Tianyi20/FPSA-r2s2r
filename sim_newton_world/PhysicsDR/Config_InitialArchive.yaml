@@ -1,7 +1,7 @@
 device: cuda:0
 
 meshes:
-  reconstruction_dir: source_worlds/WorldSampler/dataset/ExtractCupOnRack/ExtractCupOnRack_manipulated_cup_mug_tree_static_cup_multiobj_s1a30_s2e30_20261107_150347
+  reconstruction_dir: source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D
   coacd_threshold: 0.03
   coacd_preprocess_resolution: 100
   coacd_max_hull_vertices: 64

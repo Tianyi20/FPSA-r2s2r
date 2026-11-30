@@ -1,4 +1,5 @@
 {
+    "python.defaultInterpreterPath": "/home/iadc/anaconda3/envs/newton18_ab/bin/python",
     "python-envs.defaultEnvManager": "ms-python.python:conda",
     "python-envs.defaultPackageManager": "ms-python.python:conda",
     "cmake.sourceDirectory": "/home/iadc/FPSA-r2s2r/pybullet-egl-patch/.build/bullet3-6c888f4abd7b-9bd821f116ff"

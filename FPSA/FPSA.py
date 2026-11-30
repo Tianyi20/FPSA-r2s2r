@@ -6,16 +6,37 @@ import trimesh
 import slippage_reshaping as sr
 from pathlib import Path
 import open3d as o3d
-from sim_world.src.ultility import load_initial_grasp_pose, coacd_convex_decomposition
+from src.ultility import (
+    load_initial_grasp_pose,
+    coacd_convex_decomposition,
+    load_obj_geometry,
+    write_deformed_obj,
+)
 
 class ShapeAugmentor:
     def __init__(self, obj_path, initial_grasp_path=None):
         self.obj_path = Path(obj_path)
 
-        self.mesh = trimesh.load(
-            self.obj_path,
-            process=False,
-            maintain_order=True,
+        # YAML values such as ``initial_grasp_path: None`` are parsed as the
+        # literal string "None" (only ``null``/``~`` become Python None).
+        # Treat the common null spellings as an omitted grasp so callers can
+        # reshape objects that do not need grasp-pose transfer.
+        if isinstance(initial_grasp_path, str) and initial_grasp_path.strip().lower() in {
+            "",
+            "none",
+            "null",
+            "~",
+        }:
+            initial_grasp_path = None
+
+        self.mesh = (
+            load_obj_geometry(self.obj_path)
+            if self.obj_path.suffix.lower() == ".obj"
+            else trimesh.load(
+                self.obj_path,
+                process=False,
+                maintain_order=True,
+            )
         )
 
         self.initial_grasp_guess = (
@@ -297,9 +318,12 @@ class ShapeAugmentor:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        out_mesh = self.mesh.copy()
-        out_mesh.vertices = np.asarray(self.V_opt, dtype=np.float64)
-        out_mesh.export(output_path)
+        if self.obj_path.suffix.lower() == ".obj" and output_path.suffix.lower() == ".obj":
+            write_deformed_obj(self.obj_path, output_path, self.V_opt)
+        else:
+            out_mesh = self.mesh.copy()
+            out_mesh.vertices = np.asarray(self.V_opt, dtype=np.float64)
+            out_mesh.export(output_path)
 
         coacd_output_path = None
         if write_coacd:

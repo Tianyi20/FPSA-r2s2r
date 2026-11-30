@@ -13,8 +13,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-try:
-    from .src import (
+from src.src import (
         apply_overrides,
         apply_stages,
         dry_run_summary,
@@ -30,23 +29,7 @@ try:
         split_labels,
         to_builtin,
     )
-except ImportError:  # Direct execution: python FPSA/grasp_randomizer.py
-    from src import (  # type: ignore
-        apply_overrides,
-        apply_stages,
-        dry_run_summary,
-        dump_data,
-        execute_jobs,
-        load_meta,
-        make_jobs,
-        matrix4,
-        object_path,
-        output_paths,
-        prepare_output,
-        safe_name,
-        split_labels,
-        to_builtin,
-    )
+
 
 
 MANIFEST_FIELDS = (
@@ -71,11 +54,14 @@ def _shape_augmentor_class() -> Any:
     return ShapeAugmentor
 
 
-def _initial_grasp_path(meta: dict[str, Any]) -> str:
-    try:
-        return str(meta["object"]["initial_grasp_path"])
-    except KeyError as exc:
-        raise KeyError("object.initial_grasp_path is required by grasp_randomizer") from exc
+def _initial_grasp_path(meta: dict[str, Any]) -> Optional[str]:
+    value = meta.get("object", {}).get("initial_grasp_path")
+    if value is None:
+        return None
+    path = str(value).strip()
+    if path.lower() in {"", "none", "null", "~"}:
+        return None
+    return path
 
 
 def _write_grasp(
@@ -122,31 +108,42 @@ def _worker(job: dict[str, Any]) -> dict[str, Any]:
         grasp_source = _initial_grasp_path(meta)
         if not Path(obj).is_file():
             raise FileNotFoundError(f"Input OBJ not found: {obj}")
-        if not Path(grasp_source).is_file():
+        if grasp_source is not None and not Path(grasp_source).is_file():
             raise FileNotFoundError(f"Initial grasp not found: {grasp_source}")
 
         object_name = safe_name(str(meta.get("object", {}).get("name", Path(obj).stem)))
         sample_name = f"{object_name}_{safe_name(job['top_label'])}_{sample_id:06d}"
         paths = output_paths(meta, sample_name)
         output = meta.get("output", {})
-        prepare_output(paths, ("obj", "grasp", "meta"), bool(output.get("overwrite", False)))
+        protected_outputs = ("obj", "grasp", "meta") if grasp_source else ("obj", "meta")
+        prepare_output(paths, protected_outputs, bool(output.get("overwrite", False)))
 
         augmentor = _shape_augmentor_class()(obj_path=obj, initial_grasp_path=grasp_source)
         stages = apply_stages(augmentor, job, sample_name)
-        solver = meta.get("solver", {})
-        grasp, anchor, transfer_debug = augmentor.transfer_initial_grasp_guess(
-            k_ring=int(solver.get("k_ring", 3)),
-            use_distance_weights=True,
-            quat_order="xyzw",
-            patch_method=str(solver.get("patch_method", "k_ring")),
-            return_format="dict",
-        )
+
+        grasp = None
+        anchor = None
+        transfer_debug = None
+        if grasp_source is not None:
+            solver = meta.get("solver", {})
+            grasp, anchor, transfer_debug = augmentor.transfer_initial_grasp_guess(
+                k_ring=int(solver.get("k_ring", 3)),
+                use_distance_weights=True,
+                quat_order="xyzw",
+                patch_method=str(solver.get("patch_method", "k_ring")),
+                return_format="dict",
+            )
+
         final_obj, coacd = augmentor.write_augment_obj(
             output_path=str(paths["obj"]),
             write_coacd=bool(output.get("write_coacd", True)),
             return_paths=True,
         )
-        grasp_path = _write_grasp(paths["grasp"], grasp, final_obj, grasp_source, job)
+        grasp_path = (
+            _write_grasp(paths["grasp"], grasp, final_obj, grasp_source, job)
+            if grasp is not None and grasp_source is not None
+            else None
+        )
 
         record = {
             "sample_id": sample_id,
@@ -159,7 +156,8 @@ def _worker(job: dict[str, Any]) -> dict[str, Any]:
             "source_grasp_path": grasp_source,
             "final_obj_path": final_obj,
             "coacd_path": coacd,
-            "grasp_path": str(grasp_path),
+            "grasp_path": str(grasp_path) if grasp_path is not None else None,
+            "pose_transfer_performed": grasp_source is not None,
             "transferred_grasp": grasp,
         }
         meta_path = dump_data(paths["meta"], record)
@@ -183,7 +181,7 @@ def _worker(job: dict[str, Any]) -> dict[str, Any]:
             "label": job["top_label"],
             "obj_path": final_obj,
             "coacd_path": coacd or "",
-            "grasp_path": str(grasp_path),
+            "grasp_path": str(grasp_path) if grasp_path is not None else "",
             "meta_path": str(meta_path),
             "debug_path": debug_path,
             "error": "",

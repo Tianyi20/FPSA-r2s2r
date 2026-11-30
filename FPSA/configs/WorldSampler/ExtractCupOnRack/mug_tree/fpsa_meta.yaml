@@ -1,0 +1,35 @@
+object:
+  obj_path: /home/iadc/WorldSampler/source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/mug_tree/result.obj
+  initial_grasp_path: None
+  name: tool
+
+solver:
+  max_iters: 50
+  # vertex_solve_params:
+  #   bc_weight: 10000000.0
+
+sampler:
+  max_workers: 20
+  labels: [extend_tree]
+  linspace_points_per_stage: 10
+
+output:
+  root: /home/iadc/WorldSampler/source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/mug_tree/fpsa_aug_outputs
+  overwrite: true
+
+deformations:
+  - label: extend_tree
+    type: displacement
+    description: Manually annotated FPSA deformation label
+    constrained_ids: [451, 746, 46, 981, 203, 1117, 987, 1005, 269, 63, 1086, 1467,
+      318]
+    reshaped_ids: [1467, 318]
+    reshaped_vector:
+      - [0.0, 1.0, 0.0]
+      - [0.0, 1.0, 0.0]
+    range:
+      - [-0.2, 0.4]
+    coupled: false
+    normalize_vector: true
+    distribution: uniform
+    weight: 1.0

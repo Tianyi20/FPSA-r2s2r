@@ -16,7 +16,7 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 try:
-    from .src import (
+    from .src.src import (
         apply_overrides,
         apply_stages,
         dry_run_summary,
@@ -33,7 +33,7 @@ try:
         to_builtin,
     )
 except ImportError:  # Direct execution: python FPSA/tool_randomizer.py
-    from src import (  # type: ignore
+    from FPSA.src.src import (  # type: ignore
         apply_overrides,
         apply_stages,
         dry_run_summary,

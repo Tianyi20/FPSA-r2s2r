@@ -1,0 +1,69 @@
+object:
+  obj_path: /home/iadc/WorldSampler/source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/manipulated_cup/result.obj
+  initial_grasp_path: /home/iadc/WorldSampler/source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/manipulated_cup/grasp_pose.yaml
+  name: tool
+
+solver:
+  max_iters: 50
+  vertex_solve_params:
+    bc_weight: 10000000.0
+
+sampler:
+  max_workers: 20
+  labels: [chain]
+  linspace_points_per_stage: 5
+
+output:
+  root: /home/iadc/WorldSampler/source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/manipulated_cup/fpsa_aug_outputs
+  overwrite: true
+
+deformations:
+  - label: chain
+    chain: handle, elognate, enlarge
+
+  - label: handle
+    type: displacement
+    description: Manually annotated FPSA deformation label
+    constrained_ids: [1337, 579, 936, 200, 410, 512, 1378, 1652, 28, 624]
+    reshaped_ids: [624]
+    reshaped_vector:
+      - [0.0, 0.0, 1.0]
+    range:
+      - [0.0, 0.15]
+    coupled: false
+    normalize_vector: true
+    distribution: uniform
+    weight: 1.0
+
+  - label: elognate
+    type: displacement
+    description: Manually annotated FPSA deformation label
+    constrained_ids: [1295, 409, 1357, 1356, 1301, 294, 1503, 19, 1669]
+    reshaped_ids: [19, 1669]
+    reshaped_vector:
+      - [0.0, 1.0, 0.0]
+      - [0.0, 1.0, 0.0]
+    range:
+      - [-0.2, 0.4]
+      - [-0.2, 0.4]
+    coupled: false
+    normalize_vector: true
+    distribution: uniform
+    weight: 1.0
+
+  - label: enlarge
+    type: displacement
+    description: Manually annotated FPSA deformation label
+    constrained_ids: []
+    reshaped_ids: [1125, 29, 1378, 602]
+    reshaped_vector:
+      - [1.0, 0.0, 0.0]
+      - [-1.0, 0.0, 0.0]
+      - [0.0, 0.0, 1.0]
+      - [0.0, 0.0, -1.0]
+    range:
+      - [-0.1, 0.15]
+    coupled: false
+    normalize_vector: true
+    distribution: uniform
+    weight: 1.0
