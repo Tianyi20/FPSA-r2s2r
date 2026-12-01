@@ -393,6 +393,58 @@ retained when its validation quality is at least
 `validation.quality_threshold`. Validation never feeds results back into
 CMA-ME.
 
+### Relative-pose archive compression
+
+After the validated archive is saved, `run_initial_archive.py` runs a separate
+CPU-only farthest-point sampling pass when `archive_compression.enabled` is
+true. This pass reads `validated_initial_archive.json`; it does not change QD,
+repeat physics validation, or modify any original archive artifact.
+
+The compression graph is derived from the same `optimization_plan.json`. For
+every optimization node it includes every non-plane parent-to-child relative
+pose and every object pair inside a joint node. `Plane -> root` is always
+excluded, so a common global transform of all scene objects does not change
+the distance. For ExtractCupOnRack the three edges are
+`mug_tree -> manipulated_cup`, `mug_tree -> static_cup`, and
+`manipulated_cup -> static_cup`.
+
+For edge $e=(i,j)$, the feature is $T_e=T_i^{-1}T_j$. The distance between two
+worlds is
+
+$$
+D(\mathcal W_a,\mathcal W_b)=
+\sqrt{\frac{1}{|\mathcal E|}\sum_{e\in\mathcal E}
+\left(
+\frac{\|t_e^a-t_e^b\|^2}{\sigma_t^2}+
+\frac{d_{SO(3)}(R_e^a,R_e^b)^2}{\sigma_r^2}
+\right)}.
+$$
+
+FPS starts from the highest validation-quality world. Distance ties prefer
+higher quality and then lower `composite_id`. `size_budget` is a hard upper
+bound; sampling stops earlier when the maximum nearest-representative distance
+of every unselected world is at most the dimensionless `distance_threshold`.
+Set the threshold to `null` to disable early stopping. A plan with no
+non-plane relative-pose edges retains only the highest-quality hypothesis.
+
+The default configuration is:
+
+```yaml
+archive_compression:
+  enabled: true
+  size_budget: 1024
+  distance_threshold: 0.05
+  translation_scale: 0.02
+  rotation_scale_deg: 15.0
+  visualization:
+    enabled: true
+    figure_dpi: 180
+```
+
+`--no-validation` skips compression because its input would not be an
+independently physics-validated archive. `--no-visualization` still performs
+compression but suppresses its PCA figure.
+
 ### Outputs
 
 Each run writes both raw QD archives, the candidate ledger, a composite ledger,
@@ -406,6 +458,17 @@ costs rather than a separate metric suite.
 The mesh manifest records scale, Newton-world translation and rotation,
 nominal world transform, frame conventions, and the world-OBJ reconstruction
 error when that oracle is available.
+
+Compression adds three downstream-only artifacts:
+
+- `compressed_initial_archive.json`: the unchanged validated records in FPS
+  selection order;
+- `archive_compression_report.json`: settings, derived edges, stopping reason,
+  coverage history, selected ranks, and nearest-representative assignments;
+- `visualization/archive_compression_pca.png`: all validated worlds and FPS
+  selections projected from normalized relative-pose features, together with
+  the FPS coverage-radius curve. PCA is visualization-only and never affects
+  sampling.
 
 ### Running
 
@@ -435,7 +498,43 @@ the convex collision parts for debugging.
 
 Use the archive viewer to inspect completed optimization results without
 rerunning QD. It joins the composite ledger with validation metrics, prints the
-slot-to-composite mapping, and lays out the selected worlds in a grid:
+slot-to-composite mapping, and lays out the selected worlds in a grid.
+
+For the common single-scene case, this smaller entry point reads one row
+directly from `validated_initial_archive.json`. It opens the exact archived
+pose for `composite_id=1477`, runs the physics rollout, and shows MuJoCo
+contact points and forces by default:
+
+```bash
+conda run --no-capture-output -n newton \
+  python sim_newton_world/visualize_initial_archive_seed.py
+```
+
+To inspect another composite, only pass its ID:
+
+```bash
+conda run --no-capture-output -n newton \
+  python sim_newton_world/visualize_initial_archive_seed.py \
+  --composite-id 1477
+```
+
+The rollout resets every three seconds. Use `--no-loop` to let it continue;
+use `--no-rollout` for a static archived pose or `--no-mujoco-contacts` to hide
+the contact debug visualization:
+
+```bash
+conda run --no-capture-output -n newton \
+  python sim_newton_world/visualize_initial_archive_seed.py \
+  --composite-id 1477 --no-rollout --no-mujoco-contacts
+```
+
+Despite the convenience script's historical `seed` name, `1477` is the
+top-level `composite_id` in `validated_initial_archive.json`. It is not a
+random seed and is not `stage_1_record_id` or `stage_2_record_id`. Use
+`--print-only` to verify the selected IDs and validation metrics without
+loading Newton/CUDA.
+
+For filtering or comparing many scenes, use the full archive viewer below:
 
 ```bash
 conda run --no-capture-output -n newton \
@@ -464,6 +563,50 @@ conda run --no-capture-output -n newton \
 # Query and print a page without loading Newton/CUDA meshes.
 python sim_newton_world/view_initial_archive.py --list --status passed
 ```
+
+## Geometry-aware multi-contact pose transfer
+
+`run_contact_pose_transfer.py` replays a validated initial-archive composite,
+records MuJoCo Warp native contacts during a stable window, and projects only
+those observed contacts to the topology-preserving FPSA meshes.  It clusters
+duplicate manifold samples, retaining force, impulse, and persistence.  The
+stored surface correspondence is `(face_id, barycentric)` plus a connected
+local face patch.
+
+For the active subgraph `Plane -> mug_tree -> manipulated_cup`, the optimizer
+first fixes the plane and solves the rack, then fixes the rack and solves the
+cup.  It creates local hypotheses from contact subsets, patch relocation, and
+weak contact-Jacobian directions.  Collision filtering and SE(3)
+deduplication run before one batched GPU physics validation.  Settled poses are
+reported as drift diagnostics only and are never used to repair a candidate.
+
+The default experiment interprets `1477` as `composite_id=1477`.  This matters:
+`candidate_ledger.jsonl` also has `record_id=1477`, but that is an infeasible
+stage-1 sample rather than the validated composite.
+
+```bash
+conda run --no-capture-output -n newton \
+  python sim_newton_world/run_contact_pose_transfer.py
+
+# Run just the source/source correspondence and optimizer identity test.
+conda run --no-capture-output -n newton \
+  python sim_newton_world/run_contact_pose_transfer.py --identity-only
+
+# Select a different FPSA geometry pair without QD or a broad pose search.
+conda run --no-capture-output -n newton \
+  python sim_newton_world/run_contact_pose_transfer.py \
+  --mug-tree-sample 2 --cup-sample 17 --hypotheses 16
+```
+
+Outputs are written below `outputs/contact_pose_transfer/ExtractCupOnRack`:
+
+- `source_contact_diagnostic.json`: native samples, clustered contacts,
+  forces/impulses/persistence, and FPSA surface anchors;
+- `<geometry-pair>/candidates.json`: optimizer losses, relocation, collision,
+  initial candidate poses, and physics drift/pass data;
+- `<geometry-pair>/metrics.json`: gap/normal/relocation summaries,
+  Success@K, valid-pose count, and optimization/physics runtimes;
+- `report.json`: compact cross-pair summary.
 
 The viewer starts a looped physics replay by default. Use `--paused` to start
 paused, `--static` to inspect only the optimized initial poses, and the

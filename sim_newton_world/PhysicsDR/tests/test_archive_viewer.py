@@ -11,6 +11,10 @@ from sim_newton_world.view_initial_archive import (
     select_records,
     summarize,
 )
+from sim_newton_world.visualize_initial_archive_seed import (
+    load_validated_composite,
+    parse_args,
+)
 
 
 def _record(composite_id: int, *, passed: bool, quality: float):
@@ -124,6 +128,36 @@ class ArchiveViewerTests(unittest.TestCase):
             loaded = load_archive(root)
         self.assertEqual(loaded[0].composite_id, 17)
         self.assertEqual(loaded[0].status, "passed")
+
+    def test_single_composite_viewer_uses_validated_composite_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "validated_initial_archive.json"
+            path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "composite_id": 1477,
+                            "stage_1_record_id": 33901,
+                            "stage_2_record_id": 136840,
+                            "hypothesis": {"poses": {}},
+                            "validation": {"passed": True, "quality": 0.99},
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            record = load_validated_composite(path, 1477)
+        self.assertEqual(record["composite_id"], 1477)
+        self.assertEqual(record["stage_1_record_id"], 33901)
+
+    def test_single_composite_viewer_enables_rollout_and_contacts_by_default(self):
+        defaults = parse_args([])
+        self.assertTrue(defaults.rollout)
+        self.assertTrue(defaults.mujoco_contacts)
+
+        disabled = parse_args(["--no-rollout", "--no-mujoco-contacts"])
+        self.assertFalse(disabled.rollout)
+        self.assertFalse(disabled.mujoco_contacts)
 
 
 if __name__ == "__main__":

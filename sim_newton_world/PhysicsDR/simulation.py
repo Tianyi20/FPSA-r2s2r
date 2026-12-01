@@ -1085,7 +1085,7 @@ class NewtonBatchEvaluator:
             first_world = len(body_rows)
             builder.replicate(
                 blueprint,
-                copy_count=count,
+                world_count=count,
                 label_prefixes=[f"world_{first_world + i}" for i in range(count)],
             )
             for copy_index in range(count):

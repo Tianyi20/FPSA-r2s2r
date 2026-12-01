@@ -1,0 +1,71 @@
+physics_config: sim_newton_world/PhysicsDR/Config_InitialArchive.yaml
+output: outputs/contact_pose_transfer/ExtractCupOnRack
+
+initial_archive:
+  directory: outputs/initial_archive/ExtractCupOnRack
+  # This is a composite ID, not candidate_ledger record_id 1477.
+  composite_id: 1477
+  require_validated: true
+
+contacts:
+  diagnostic_duration: 1.0
+  stable_window: 0.2
+  cluster_radius: 0.015
+  cluster_normal_angle_deg: 55.0
+  min_persistence_fraction: 0.20
+  patch_radius: 0.015
+
+optimizer:
+  hypothesis_count: 12
+  parent_hypothesis_count: 2
+  outer_iterations: 4
+  max_nfev: 100
+  gap_scale: 0.003
+  normal_scale: 0.35
+  relocation_scale: 0.015
+  relocation_weight: 0.25
+  pose_translation_scale: 0.02
+  pose_rotation_scale_deg: 15.0
+  pose_prior_weight: 1.0
+  collision_allowance: 0.0005
+  collision_scale: 0.001
+  collision_weight: 10.0
+  translation_bound: 0.05
+  rotation_bound_deg: 45.0
+  null_translation: 0.003
+  null_rotation_deg: 3.0
+  patch_samples_per_face: 4
+  patch_face_limit: 96
+  collision_vertex_limit: 96
+  dedup_translation: 0.002
+  dedup_rotation_deg: 2.0
+
+physics_validation:
+  duration: 3.0
+  quality_threshold: 0.8
+
+visualization:
+  enabled: true
+  # Stage 1: native contact samples, retained clusters, normals, and FPSA anchors.
+  source_contacts: true
+  # Stage 2: tiled optimized poses with the final relocated contact pairs.
+  optimization_hypotheses: true
+  # Stage 3a: pass/fail summary after GPU physics validation.
+  physics_validation: true
+  # Stage 3b: read-only replay of the same validation inputs and duration.
+  physics_rollout: true
+  # Visualization errors are recorded in report.json; set true to fail the run.
+  strict: false
+  headless: true
+  video_fps: 30
+  rollout_top_k: 12
+  hypothesis_top_k: 12
+  figure_dpi: 180
+  mesh_face_limit: 3000
+  contact_normal_length: 0.02
+
+run_identity: true
+geometry_pairs:
+  - name: mug_tree_000001__cup_000001
+    mug_tree_sample_id: 1
+    manipulated_cup_sample_id: 1

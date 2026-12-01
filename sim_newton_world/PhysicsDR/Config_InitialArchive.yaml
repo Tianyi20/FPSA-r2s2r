@@ -103,6 +103,19 @@ validation:
   top_k_per_stage: 64
   quality_threshold: 0.8
 
+# Post-validation CPU-only compression. This does not feed back into QD or run
+# any additional simulation. The normalized threshold is the maximum distance
+# from any discarded world to its nearest retained FPS representative.
+archive_compression:
+  enabled: true
+  size_budget: 1024
+  distance_threshold: 0.05
+  translation_scale: 0.02
+  rotation_scale_deg: 15.0
+  visualization:
+    enabled: true
+    figure_dpi: 180
+
 visualization:
   enabled: true
   source: archive_top_elites  # archive_top_elites | physics_feedback_ask
