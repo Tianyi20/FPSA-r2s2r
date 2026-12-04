@@ -157,3 +157,7 @@ default). This visibility mask is applied before ViewerGL populates geometry,
 which avoids exhausting GPU memory on a 1k-world model. `fpsa_asset_pool_size`
 and `distractor_asset_pool_size` bound one-time SDF/texture loading without
 making per-world seeds identical.
+
+## PhysicsDR geometry dataset
+
+Contact Pose Transfer 与 Geometry Sampling 统一位于 [`PhysicsDR/`](PhysicsDR/README.md)，配置位于 `PhysicsDR/configs/`。外层 `run_contact_pose_transfer.py`、`run_geometry_dataset.py`、`run_initial_archive.py` 继续作为运行入口。

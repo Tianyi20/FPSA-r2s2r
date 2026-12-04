@@ -23,7 +23,7 @@ from sim_newton_world.src.config import load_config
 
 
 REPOSITORY = Path(__file__).resolve().parents[3]
-CONFIG = REPOSITORY / "sim_newton_world/PhysicsDR/Config_InitialArchive.yaml"
+CONFIG = REPOSITORY / "sim_newton_world/PhysicsDR/configs/Config_InitialArchive.yaml"
 
 
 class _FakeCapture:

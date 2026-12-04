@@ -8,21 +8,21 @@ from types import SimpleNamespace
 import numpy as np
 import trimesh
 
-from sim_newton_world.PoseTransfer.contact_trace import NativeContactSample
-from sim_newton_world.PoseTransfer.contacts import (
+from sim_newton_world.PhysicsDR.PoseTransfer.contact_trace import NativeContactSample
+from sim_newton_world.PhysicsDR.PoseTransfer.contacts import (
     SurfaceAnchor,
     TopologyMesh,
     cluster_contacts,
     estimate_surface_stretch,
     grow_contact_patch,
 )
-from sim_newton_world.PoseTransfer.optimizer import (
+from sim_newton_world.PhysicsDR.PoseTransfer.optimizer import (
     OptimizerConfig,
     PoseCandidate,
     SelectedContact,
     filter_and_deduplicate,
 )
-from sim_newton_world.PoseTransfer.visualization import (
+from sim_newton_world.PhysicsDR.PoseTransfer.visualization import (
     PoseTransferVisualizationConfig,
     rank_scenes_by_physics_quality,
 )

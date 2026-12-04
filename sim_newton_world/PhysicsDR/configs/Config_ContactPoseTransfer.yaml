@@ -1,0 +1,32 @@
+pose_transfer_config: Config_PoseTransferShared.yaml
+physics_config: sim_newton_world/PhysicsDR/configs/Config_InitialArchive.yaml
+output: outputs/contact_pose_transfer/ExtractCupOnRack
+initial_archive:
+  directory: outputs/initial_archive/ExtractCupOnRack
+  composite_id: 1477
+  require_validated: true
+physics_validation:
+  duration: 3.0
+  quality_threshold: 0.8
+visualization:
+  enabled: true
+  source_contacts: true
+  transferred_anchors: true
+  optimization_hypotheses: true
+  physics_validation: true
+  physics_rollout: true
+  strict: false
+  headless: true
+  video_fps: 30
+  rollout_top_k: 32
+  rollout_page_size: 32
+  hypothesis_top_k: 32
+  hypothesis_page_size: 32
+  figure_dpi: 140
+  mesh_face_limit: 1200
+  contact_normal_length: 0.02
+run_identity: false
+geometry_pairs:
+- name: mug_tree_000001__cup_000001
+  mug_tree_sample_id: 1
+  manipulated_cup_sample_id: 1

@@ -1,0 +1,67 @@
+pose_transfer_config: Config_PoseTransferShared.yaml
+required_conda_environment: newton18_ab
+physics_config: sim_newton_world/PhysicsDR/configs/Config_InitialArchive.yaml
+initial_archive: outputs/initial_archive/ExtractCupOnRack/compressed_initial_archive.json
+output: outputs/geometry_dataset/ExtractCupOnRack
+expected_counts:
+  initial_seeds: 35
+  geometries:
+    mug_tree: 10
+    manipulated_cup: 125
+geometry:
+  dataset: CupOnRack
+  manifests:
+    mug_tree: source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/mug_tree/fpsa_aug_outputs/manifest.jsonl
+    manipulated_cup: source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/manipulated_cup/fpsa_aug_outputs/manifest.jsonl
+dataset_generation:
+  seed: 42
+  bootstrap_duration: 1.0
+  final_duration: 10.0
+  visualization:
+    enabled: true
+    hypotheses: true
+    rollouts: true
+    final_validation: true
+    every_dge_round: true
+    strict: false
+    headless: true
+    video_fps: 20
+    hypothesis_top_k: 32
+    rollout_top_k: 32
+    figure_dpi: 140
+    mesh_face_limit: 2000
+  batch:
+    max_geometries_per_epoch: 8
+    stage_1_max_worlds: 128
+    stage_2_max_worlds: 128
+    final_max_worlds: 128
+  dge:
+    min_rounds: 1
+    max_rounds: 5
+    patience: 5
+    top_k: 16
+    min_delta: 0.05
+    sigma: 0.01
+    bound_slack: 0.1
+    success_threshold: 0.8
+    max_pool_size: 256
+    proposals_per_round: 32
+  coverage:
+    tree_attempt_tiers:
+    - 8
+    - 16
+    - 35
+    child_attempt_tiers:
+    - 4
+    - 8
+    - 16
+    - 32
+    dedup_distance_threshold: 0.05
+    translation_scale: 0.02
+    rotation_scale_deg: 15.0
+  quality_threshold: 0.9
+sampling:
+  strategy: adaptive
+  composite_ids: null
+  sample_ids: {}
+  max_pairings: null

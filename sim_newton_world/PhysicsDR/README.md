@@ -1,3 +1,11 @@
+# PhysicsDR
+
+运行入口保留在 `sim_newton_world/run_*.py`。所有 PhysicsDR YAML 位于 [`configs/`](configs/)。Initial Archive 的 QD、objective、validation 和 compression 算法保持不变。
+
+- [PoseTransfer 接口与独立回归](PoseTransfer/README.md)
+- [GeometrySampling 批量生成与配置](GeometrySampling/README.md)
+- [重构测试与性能报告](REFACTOR_REPORT.md)
+
 
 The main idea of our paper:
 

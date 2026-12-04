@@ -8,32 +8,32 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from sim_newton_world.GeometrySampling.catalog import FPSAGeometryCatalog
-from sim_newton_world.GeometrySampling.config import (
+from sim_newton_world.PhysicsDR.GeometrySampling.catalog import FPSAGeometryCatalog
+from sim_newton_world.PhysicsDR.GeometrySampling.config import (
     DatasetVisualizationConfig,
     GeometryDatasetRuntimeConfig,
 )
-from sim_newton_world.GeometrySampling.feedback import (
+from sim_newton_world.PhysicsDR.GeometrySampling.feedback import (
     EmptyPositiveSeedPool,
     PositiveSeedPool,
     SeededPhysicsFeedbackEmitter,
 )
-from sim_newton_world.GeometrySampling.models import (
+from sim_newton_world.PhysicsDR.GeometrySampling.models import (
     BranchLineage,
     PhysicsSnapshot,
     SceneRecord,
 )
-from sim_newton_world.GeometrySampling.scheduler import (
+from sim_newton_world.PhysicsDR.GeometrySampling.scheduler import (
     AdaptiveCoverageScheduler,
     GeometryAwareDeduplicator,
     farthest_point_order,
     pack_geometry_epochs,
 )
-from sim_newton_world.GeometrySampling.visualization import (
+from sim_newton_world.PhysicsDR.GeometrySampling.visualization import (
     GeometryVisualizationManager,
 )
 from sim_newton_world.PhysicsDR.core import WorldHypothesis
-from sim_newton_world.src.config import load_config
+from sim_newton_world.PhysicsDR.PoseTransfer.config import load_config
 
 
 REPOSITORY = Path(__file__).resolve().parents[3]
@@ -128,7 +128,7 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
             )
             sample = catalog.list_samples("arbitrary_object")[0]
             self.assertEqual(sample.descriptor, (0.5, 0.5))
-            self.assertEqual(sample.key, "arbitrary:arbitrary_object:7")
+            self.assertEqual(sample.key, "arbitrary:arbitrary_object:7:" + sample.geometry_signature)
 
     def test_strict_feedback_rejects_empty_and_zero_objective_pools(self) -> None:
         pool = PositiveSeedPool(2)
@@ -219,19 +219,15 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
             translation_scale=0.02,
             rotation_scale_deg=15.0,
         )
-        self.assertTrue(
-            dedup.add(SceneRecord(0, first, {"tree": "a", "cup": "x"}, lineage, snapshot))
-        )
-        self.assertFalse(
-            dedup.add(SceneRecord(1, second, {"tree": "a", "cup": "x"}, lineage, snapshot))
-        )
-        self.assertTrue(
-            dedup.add(SceneRecord(2, second, {"tree": "b", "cup": "x"}, lineage, snapshot))
-        )
+        scenes = [SceneRecord(0, first, {"tree": "a", "cup": "x"}, lineage, snapshot),
+                  SceneRecord(1, second, {"tree": "a", "cup": "x"}, lineage, snapshot),
+                  SceneRecord(2, second, {"tree": "b", "cup": "x"}, lineage, snapshot)]
+        self.assertEqual(len(dedup.select(scenes)), 2)
+        self.assertEqual(len(dedup.select(scenes[:2])), 1)
 
     def test_production_config_matches_requested_defaults(self) -> None:
         config = load_config(
-            REPOSITORY / "sim_newton_world/PhysicsDR/Config_GeometryDataset.yaml"
+            REPOSITORY / "sim_newton_world/PhysicsDR/configs/Config_GeometryDataset.yaml"
         )
         runtime = GeometryDatasetRuntimeConfig.from_mapping(
             config["dataset_generation"]
@@ -242,14 +238,15 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
         self.assertEqual(
             config["expected_counts"]["geometries"]["manipulated_cup"], 125
         )
-        self.assertEqual(runtime.coverage.target_scenes, 500)
-        self.assertEqual(runtime.batch.hypotheses_per_pairing, 32)
-        self.assertEqual(runtime.batch.stage_1_max_worlds, 4096)
-        self.assertEqual(runtime.batch.stage_2_max_worlds, 2048)
-        self.assertEqual(runtime.batch.final_max_worlds, 1024)
-        self.assertEqual(runtime.dge.max_rounds, 20)
+        self.assertEqual(runtime.quality_threshold, 0.9)
+        self.assertEqual(config["optimizer"]["hypothesis_count"], 256)
+        self.assertEqual(runtime.batch.stage_1_max_worlds, 128)
+        self.assertEqual(runtime.batch.stage_2_max_worlds, 128)
+        self.assertEqual(runtime.batch.final_max_worlds, 128)
+        self.assertEqual(runtime.dge.max_rounds, 5)
+        self.assertEqual(runtime.dge.min_rounds, 1)
         self.assertEqual(runtime.final_duration, 10.0)
-        self.assertTrue(runtime.visualization.enabled)
+        self.assertFalse(runtime.visualization.enabled)
         self.assertTrue(runtime.visualization.every_dge_round)
         self.assertEqual(runtime.visualization.hypothesis_top_k, 32)
         self.assertEqual(runtime.visualization.rollout_top_k, 32)

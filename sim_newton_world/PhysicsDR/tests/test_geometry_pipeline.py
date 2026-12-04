@@ -1,0 +1,306 @@
+"""Quality/diversity and stage-wise DGE contracts independent of dataset assets."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+import unittest
+import numpy as np
+from sim_newton_world.PhysicsDR.core import WorldHypothesis
+from sim_newton_world.PhysicsDR.GeometrySampling.models import (
+    BranchLineage,
+    SceneRecord,
+    PhysicsSnapshot,
+)
+from sim_newton_world.PhysicsDR.GeometrySampling.selection import (
+    GeometryAwareDeduplicator,
+    passes_quality,
+)
+from sim_newton_world.PhysicsDR.GeometrySampling.pipeline import (
+    GeometryDatasetPipeline,
+    RefinementContext,
+    EvaluatedCandidate,
+)
+from sim_newton_world.PhysicsDR.GeometrySampling.config import (
+    GeometryDatasetRuntimeConfig,
+)
+from sim_newton_world.PhysicsDR.GeometrySampling.feedback import PositiveSeedPool
+
+
+def snapshot(q):
+    return PhysicsSnapshot(q, 0, 0, 0, {"a->b": True}, False)
+
+
+class SelectionTests(unittest.TestCase):
+    def scene(self, source, quality, offset=0, geometry="sample1"):
+        h = WorldHypothesis({"a": np.eye(4), "b": np.eye(4)})
+        h.poses["b"][0, 3] = offset
+        return SceneRecord(
+            0,
+            h,
+            {"a": geometry, "b": "fixed"},
+            BranchLineage(source, 1, {}, hypothesis_id=str(source)),
+            snapshot(quality),
+        )
+
+    def selector(self):
+        return GeometryAwareDeduplicator(
+            [("a", "b")],
+            distance_threshold=0.05,
+            translation_scale=0.02,
+            rotation_scale_deg=15,
+        )
+
+    def test_quality_boundary_and_constraints(self):
+        for q in (0.9, float("nan"), float("inf"), 0):
+            self.assertFalse(passes_quality(snapshot(q), 0.9))
+        self.assertTrue(passes_quality(snapshot(0.900001), 0.9))
+        self.assertFalse(
+            passes_quality(
+                replace(snapshot(0.99), forbidden_contact_detected=True), 0.9
+            )
+        )
+        self.assertFalse(
+            passes_quality(
+                replace(snapshot(0.99), required_contacts={"a->b": False}), 0.9
+            )
+        )
+
+    def test_global_high_score_replaces_and_merges_source_ids(self):
+        scenes = [
+            self.scene(192, 0.91),
+            self.scene(2510, 0.99),
+            self.scene(5, 0.95, 0.1),
+            self.scene(8, 0.92, geometry="sample2"),
+        ]
+        a = self.selector().select(scenes)
+        b = self.selector().select(scenes[::-1])
+        self.assertEqual([x.to_dict() for x in a], [x.to_dict() for x in b])
+        self.assertEqual(len(a), 3)
+        self.assertEqual(a[0].lineage.source_seed_id, 2510)
+        self.assertEqual(a[0].merged_source_ids, (192, 2510))
+        self.assertEqual(self.selector().select([]), [])
+
+    def test_global_rigid_transform_invariance_and_unbounded_count(self):
+        first = self.scene(1, 0.99)
+        other = self.scene(2, 0.98)
+        transform = np.eye(4)
+        transform[:3, :3] = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+        transform[:3, 3] = [3, 2, 1]
+        other.hypothesis.poses = {
+            k: transform @ p for k, p in other.hypothesis.poses.items()
+        }
+        self.assertEqual(len(self.selector().select([first, other])), 1)
+        self.assertEqual(
+            len(
+                self.selector().select(
+                    [self.scene(i, 0.99, i * 0.1) for i in range(50)]
+                )
+            ),
+            50,
+        )
+
+
+class DGETests(unittest.TestCase):
+    def test_active_contexts_mix_without_replaying_finished_slots(self):
+        worker = object.__new__(GeometryDatasetPipeline)
+        worker.runtime = GeometryDatasetRuntimeConfig.from_mapping(
+            {
+                "dge": {"min_rounds": 1, "max_rounds": 2, "proposals_per_round": 4},
+                "visualization": {"enabled": False, "every_dge_round": False},
+            }
+        )
+        stage = SimpleNamespace(index=1, name="child", unit=("a",))
+        worker.final_stage = stage
+        worker.failures = []
+        worker._stage_runtime = lambda _: (("a",), (), (), ())
+        calls = []
+
+        def evaluate(hypotheses, **kwargs):
+            calls.append(len(hypotheses))
+            # First context reaches success immediately; second remains active.
+            qualities = ([0.95] * 4 + [0.5] * 4) if len(calls) == 1 else [0.6] * 4
+            return SimpleNamespace(
+                qualities=qualities, settled_poses=[h.poses for h in hypotheses]
+            )
+
+        worker.batch_scheduler = SimpleNamespace(evaluate=evaluate)
+        contexts = []
+        for source in (192, 2510):
+            h = WorldHypothesis({"a": np.eye(4)})
+            pool = PositiveSeedPool(1, max_size=8)
+            pool.merge(np.array([[0.0]]), np.array([0.4]))
+            lineage = BranchLineage(source, 1, {"a": str(source)})
+            codec = SimpleNamespace(
+                solution_dim=1,
+                plan=stage,
+                decode=lambda s: WorldHypothesis({"a": np.eye(4)}),
+                encode=lambda h: np.zeros(1),
+            )
+            pairing = SimpleNamespace(
+                stage=stage,
+                pairing_id=str(source),
+                geometry_refs={"a": SimpleNamespace(key=str(source))},
+                source_seed=SimpleNamespace(seed_id=source),
+                parent_branch_id="parent",
+            )
+            contexts.append(
+                RefinementContext(
+                    SimpleNamespace(pairing=pairing, codec=codec),
+                    pool,
+                    h,
+                    snapshot(0.4),
+                    lineage,
+                    [EvaluatedCandidate(h, np.zeros(1), snapshot(0.4), lineage)],
+                    snapshot(0.4),
+                    0.4,
+                )
+            )
+        with patch(
+            "sim_newton_world.PhysicsDR.GeometrySampling.pipeline._physics_snapshot",
+            side_effect=lambda ev, i, pairs: snapshot(ev.qualities[i]),
+        ):
+            branches, final = worker._refine_contexts(contexts)
+        self.assertEqual(calls, [8, 4])
+        self.assertEqual([b.dge_rounds for b in branches], [1, 2])
+        self.assertEqual(len(final), 14)
+        ids = [c.lineage.hypothesis_id for c in final if c.lineage.dge_round]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertTrue(
+            all(
+                c.lineage.generation_method == "dge"
+                for c in final
+                if c.lineage.dge_round
+            )
+        )
+
+
+class AdaptiveAdmissionTests(unittest.TestCase):
+    def test_every_dispatched_positive_context_reaches_dge(self):
+        from unittest.mock import Mock
+        w=object.__new__(GeometryDatasetPipeline)
+        stage=SimpleNamespace(index=1,name='child')
+        w.first_stage=SimpleNamespace(index=0)
+        w.final_stage=stage
+        w.runtime=GeometryDatasetRuntimeConfig.from_mapping({})
+        w.optimizer_config=SimpleNamespace(hypothesis_count=2)
+        w.sampling={}
+        w.completed_pairings=set()
+        w.source_attempts=set()
+        w.combination_attempts=set()
+        w.epoch_metrics=[]
+        w.sampler=SimpleNamespace(evaluator=SimpleNamespace(batch_cache_stats=lambda:{'live_entries':0}))
+        w.engine=SimpleNamespace(generate_stage=lambda requests:[[] for _ in requests])
+        w.visualization=SimpleNamespace(record=lambda **kw:None,has_pending_rollouts=False,flush_rollouts=lambda:None)
+        w._visualization_meshes=lambda refs:{}
+        pairs=[SimpleNamespace(pairing_id=str(i),geometry_group_key=str(i),geometry_refs={'a':SimpleNamespace(key=str(i))},coverage_key='same_sample',source_seed=SimpleNamespace(seed_id=i)) for i in (192,2510)]
+        w._prepare_pairing=lambda p:(p,{})
+        w._generated_pairing=lambda p,c,r:SimpleNamespace(pairing=p,hypotheses=[],lineages=[])
+        contexts=[SimpleNamespace(generated=SimpleNamespace(pairing=p)) for p in pairs]
+        w._bootstrap_epoch=lambda generated,scheduler:contexts
+        w._refine_contexts=Mock(return_value=([],[]))
+        w._validate_final_candidates=Mock()
+        scheduler=SimpleNamespace(record_refinement=Mock())
+        w._run_pairings(stage,pairs,scheduler)
+        w._refine_contexts.assert_called_once_with(contexts)
+        self.assertEqual(scheduler.record_refinement.call_count,2)
+        self.assertEqual(w.completed_pairings,{'192','2510'})
+        w.sampling['max_pairings']=2
+        w._run_pairings(stage,pairs,scheduler)
+        self.assertEqual(w._refine_contexts.call_count,1)
+
+
+class RuntimeReuseTests(unittest.TestCase):
+    def test_source_cache_keys_are_per_source_and_include_inputs(self):
+        from sim_newton_world.PhysicsDR.PoseTransfer.contact_cache import (
+            SourceContactCache,
+            SourceContactEntry,
+        )
+        from sim_newton_world.PhysicsDR.PoseTransfer.config import ContactConfig
+        from sim_newton_world.PhysicsDR.core import ShapeConfig, SolverConfig
+
+        evaluator = SimpleNamespace(
+            solver_config=SolverConfig(), shape_config=ShapeConfig()
+        )
+        assets = {"a": SimpleNamespace(geometry_signature="geometry-a")}
+        seeds = [
+            SimpleNamespace(seed_id=i, hypothesis=WorldHypothesis({"a": np.eye(4)}))
+            for i in (192, 2510)
+        ]
+        cache = {}
+        calls = []
+
+        def build(**kw):
+            calls.append([s.seed_id for s in kw["seeds"]])
+            return SourceContactCache(
+                {
+                    s.seed_id: SourceContactEntry(s.seed_id, s.hypothesis.poses, {})
+                    for s in kw["seeds"]
+                }
+            )
+
+        def prepare(subset, config=ContactConfig()):
+            return SourceContactCache.prepare(
+                evaluator=evaluator,
+                seeds=subset,
+                assets=assets,
+                object_names=("a",),
+                required_pairs=(),
+                config=config,
+                cache=cache,
+            )
+
+        with patch.object(SourceContactCache, "build", side_effect=build):
+            first = prepare(seeds[:1])
+            both = prepare(seeds)
+            self.assertIs(first[192], both[192])
+            self.assertEqual(calls, [[192], [2510]])
+            seeds[0].hypothesis.poses["a"][0, 3] = 0.1
+            prepare(seeds[:1])
+            prepare(seeds[:1], replace(ContactConfig(), cluster_radius=0.02))
+            assets["a"].geometry_signature = "geometry-b"
+            prepare(seeds[:1])
+        self.assertEqual(calls, [[192], [2510], [192], [192], [192]])
+
+    def test_fixed_batches_restore_order_without_padding_candidates(self):
+        from dataclasses import fields
+        from sim_newton_world.PhysicsDR.simulation import BatchEvaluation
+        from sim_newton_world.PhysicsDR.batch_scheduler import SimulationBatchScheduler
+
+        seen = []
+
+        def evaluate(hypotheses, objects, **kwargs):
+            ids = np.array([h.index for h in hypotheses])
+            seen.append(ids.tolist())
+            return BatchEvaluation(
+                **{
+                    f.name: tuple({"a": np.eye(4) * i} for i in ids)
+                    if f.name == "settled_poses"
+                    else ids.copy()
+                    for f in fields(BatchEvaluation)
+                }
+            )
+
+        ev = SimpleNamespace(
+            device=SimpleNamespace(ordinal=0),
+            geometry_signature=lambda h, n: h.geometry,
+            evaluate=evaluate,
+        )
+        scheduler = SimulationBatchScheduler(ev)
+        event = SimpleNamespace(
+            record=lambda: None, synchronize=lambda: None, elapsed_time=lambda e: 1.0
+        )
+        hypotheses = [SimpleNamespace(index=i, geometry=i // 3) for i in range(7)]
+        with (
+            patch("torch.cuda.Event", return_value=event),
+            patch("torch.cuda.mem_get_info", return_value=(100, 200)),
+        ):
+            result = scheduler.evaluate(hypotheses, ("a",), max_worlds=3)
+        np.testing.assert_array_equal(result.qualities, np.arange(7))
+        self.assertEqual([len(x) for x in seen], [3, 3, 1])
+        self.assertGreater(scheduler.records[0]["geometry_count"], 1)
+        self.assertEqual(sum(r["valid_worlds"] for r in scheduler.records), 7)
+        self.assertEqual(sum(r["padding"] for r in scheduler.records), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

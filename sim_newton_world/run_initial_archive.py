@@ -20,7 +20,7 @@ from sim_newton_world.src.config import load_config  # noqa: E402
 
 
 DEFAULT_CONFIG = (
-    Path(__file__).resolve().parent / "PhysicsDR/Config_InitialArchive.yaml"
+    Path(__file__).resolve().parent / "PhysicsDR/configs/Config_InitialArchive.yaml"
 )
 DEFAULT_OUTPUT = REPOSITORY / "outputs/initial_archive/ExtractCupOnRack"
 

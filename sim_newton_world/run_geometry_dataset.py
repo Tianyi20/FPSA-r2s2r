@@ -12,14 +12,14 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 if str(REPOSITORY) not in sys.path:
     sys.path.insert(0, str(REPOSITORY))
 
-from sim_newton_world.GeometrySampling.pipeline import (  # noqa: E402
+from sim_newton_world.PhysicsDR.GeometrySampling.pipeline import (  # noqa: E402
     GeometryDatasetPipeline,
 )
-from sim_newton_world.src.config import load_config  # noqa: E402
+from sim_newton_world.PhysicsDR.PoseTransfer.config import load_config  # noqa: E402
 
 
 DEFAULT_CONFIG = (
-    Path(__file__).resolve().parent / "PhysicsDR/Config_GeometryDataset.yaml"
+    Path(__file__).resolve().parent / "PhysicsDR/configs/Config_GeometryDataset.yaml"
 )
 
 
@@ -29,8 +29,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--target-scenes", type=int)
+    parser.add_argument('--composite-ids', type=lambda s: [int(x) for x in s.split(',')])
+    parser.add_argument('--mug-tree-samples', type=lambda s: [int(x) for x in s.split(',')])
+    parser.add_argument('--cup-samples', type=lambda s: [int(x) for x in s.split(',')])
+    parser.add_argument('--strategy', choices=('adaptive', 'exhaustive'))
+    parser.add_argument('--no-visualization', action='store_true')
     parser.add_argument(
         "--smoke",
         action="store_true",
@@ -42,8 +45,16 @@ def parse_args() -> argparse.Namespace:
 def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
     values = copy.deepcopy(config)
     generation = values.setdefault("dataset_generation", {})
-    if args.target_scenes is not None:
-        generation.setdefault("coverage", {})["target_scenes"] = args.target_scenes
+    sampling = values.setdefault('sampling', {})
+    if args.composite_ids is not None:
+        sampling['composite_ids'] = args.composite_ids
+    for name, ids in (('mug_tree', args.mug_tree_samples), ('manipulated_cup', args.cup_samples)):
+        if ids is not None:
+            sampling.setdefault('sample_ids', {})[name] = ids
+    if args.strategy is not None:
+        sampling['strategy'] = args.strategy
+    if args.no_visualization:
+        generation.setdefault('visualization', {})['enabled'] = False
     if args.smoke:
         values["limits"] = {
             "tree_samples": 2,
@@ -53,7 +64,6 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
         values.setdefault("optimizer", {})["hypothesis_count"] = 4
         generation.setdefault("batch", {}).update(
             {
-                "hypotheses_per_pairing": 4,
                 "max_geometries_per_epoch": 2,
                 "stage_1_max_worlds": 32,
                 "stage_2_max_worlds": 32,
@@ -61,14 +71,12 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
             }
         )
         generation.setdefault("dge", {}).update(
-            {"min_rounds": 1, "max_rounds": 2, "patience": 1, "top_k": 4}
+            {"min_rounds": 1, "max_rounds": 2, "patience": 1, "top_k": 4, "proposals_per_round": 4}
         )
         generation.setdefault("coverage", {}).update(
             {
-                "target_scenes": 1,
                 "tree_attempt_tiers": [2],
                 "child_attempt_tiers": [2],
-                "final_candidates_per_branch": 1,
             }
         )
         generation["final_duration"] = 1.0
@@ -91,7 +99,6 @@ def main() -> None:
         config,
         repository=REPOSITORY,
         output=args.output,
-        resume=args.resume,
     )
     output = pipeline.run()
     report = json.loads((output / "coverage_report.json").read_text(encoding="utf-8"))

@@ -11,11 +11,11 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 if str(REPOSITORY) not in sys.path:
     sys.path.insert(0, str(REPOSITORY))
 
-from sim_newton_world.PoseTransfer.pipeline import run_experiment  # noqa: E402
-from sim_newton_world.src.config import load_config  # noqa: E402
+from sim_newton_world.PhysicsDR.PoseTransfer.pipeline import run_experiment  # noqa: E402
+from sim_newton_world.PhysicsDR.PoseTransfer.config import load_config  # noqa: E402
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parent / "PhysicsDR/Config_ContactPoseTransfer.yaml"
+DEFAULT_CONFIG = Path(__file__).resolve().parent / "PhysicsDR/configs/Config_ContactPoseTransfer.yaml"
 
 
 def parse_args() -> argparse.Namespace:
@@ -26,7 +26,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--composite-id", type=int)
     parser.add_argument("--hypotheses", type=int)
-    parser.add_argument("--optimizer-backend", choices=("warp", "cpu"))
     parser.add_argument("--profile", action="store_true", help="Write cProfile data and phase timing JSON")
     parser.add_argument("--mug-tree-sample", type=int)
     parser.add_argument("--cup-sample", type=int)
@@ -59,8 +58,6 @@ def main() -> None:
         config["output"] = str(args.output)
     if args.composite_id is not None:
         config.setdefault("initial_archive", {})["composite_id"] = args.composite_id
-    if args.optimizer_backend is not None:
-        config.setdefault("optimizer", {})["backend"] = args.optimizer_backend
     if args.hypotheses is not None:
         config.setdefault("optimizer", {})["hypothesis_count"] = args.hypotheses
     if args.identity_only:
@@ -83,7 +80,7 @@ def main() -> None:
             pair["manipulated_cup_sample_id"] = args.cup_sample
     if args.profile:
         import cProfile
-        from sim_newton_world.PoseTransfer.profiling import summarize_profile
+        from sim_newton_world.PhysicsDR.PoseTransfer.profiling import summarize_profile
         profiler = cProfile.Profile()
         profile_dir = Path(config.get("output", "outputs/contact_pose_transfer/ExtractCupOnRack"))
         if not profile_dir.is_absolute():

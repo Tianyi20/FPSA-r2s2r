@@ -36,10 +36,7 @@ from sim_newton_world.PhysicsDR.simulation import confirmed_terminal_contacts
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 DATASET = REPOSITORY / "source_worlds/WorldSampler/dataset/ExtractCupOnRack"
-RECONSTRUCTION = DATASET / (
-    "ExtractCupOnRack_manipulated_cup_mug_tree_static_cup_multiobj_"
-    "s1a30_s2e30_20261107_150347"
-)
+RECONSTRUCTION = DATASET / "MV_SAM3D"
 SCENE_OBJECT_IDS = SceneGraphPlan(
     DATASET / "scene_graph_artifacts/optimization_plan.json"
 ).object_names
