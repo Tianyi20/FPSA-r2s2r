@@ -13,20 +13,49 @@ contacts:
   cluster_radius: 0.015
   cluster_normal_angle_deg: 55.0
   min_persistence_fraction: 0.20
+  # Geodesic mesh-region growth; no Euclidean-radius face collection.
   patch_radius: 0.015
+  child_patch_radius: 0.025
+  parent_patch_radius: 0.030
+  global_patch_radius: 0.015
+  # These millimetre values are only lower bounds for the source semantic
+  # region. The actual maximum also covers 75% of the source mesh diagonal.
+  child_global_patch_radius: 0.080
+  parent_global_patch_radius: 0.120
+  child_global_patch_extent_fraction: 0.75
+  parent_global_patch_extent_fraction: 0.75
+  # Target radii follow the q90 corresponding-edge stretch of each FPSA patch.
+  # The clamp protects against degenerate edges while still allowing strong
+  # local compression or elongation.
+  stretch_quantile: 0.90
+  stretch_ratio_min: 0.50
+  stretch_ratio_max: 2.50
+  patch_normal_angle_deg: 35.0
+  patch_global_normal_angle_deg: 60.0
+  patch_curvature_weight: 1.0
+  patch_curvature_scale_deg: 15.0
 
 optimizer:
-  hypothesis_count: 12
-  parent_hypothesis_count: 2
+  backend: warp
+  gpu_batch_size: 128
+  collision_metric_samples: 4
+  # Solver convergence is tighter than final contact admission (2 mm / 15 deg).
+  refinement_gap_tolerance: 0.00025
+  refinement_normal_tolerance_deg: 3.0
+  # Simplify only persistent physics contacts sharing a plane and normals.
+  planar_coplanarity_tolerance: 0.005
+  planar_normal_tolerance_deg: 15.0
+  # Parent-only and parent+intra-node modes share the budget below.
+  # Additional optional-anchor subsets are bounded to avoid a powerset blowup.
+  max_contact_modes: 16
+  hypothesis_count: 256
+  parent_hypothesis_count: 1
   outer_iterations: 4
   max_nfev: 100
-  gap_scale: 0.003
-  normal_scale: 0.35
+  gap_scale: 0.001
+  normal_scale: 0.25
   relocation_scale: 0.015
   relocation_weight: 0.25
-  pose_translation_scale: 0.02
-  pose_rotation_scale_deg: 15.0
-  pose_prior_weight: 1.0
   collision_allowance: 0.0005
   collision_scale: 0.001
   collision_weight: 10.0
@@ -36,6 +65,17 @@ optimizer:
   null_rotation_deg: 3.0
   patch_samples_per_face: 4
   patch_face_limit: 96
+  global_samples_per_face: 1
+  global_patch_face_limit: 256
+  global_samples_per_contact: 96
+  global_region_scales: [0.375, 0.625, 1.0]
+  multi_combination_limit: 4096
+  twist_samples: 12
+  geometric_match_limit: 8192
+  max_refinement_candidates: 256
+  matching_normal_weight: 1.0
+  contact_gap_tolerance: 0.002
+  contact_normal_tolerance_deg: 15.0
   collision_vertex_limit: 96
   dedup_translation: 0.002
   dedup_rotation_deg: 2.0
@@ -48,6 +88,8 @@ visualization:
   enabled: true
   # Stage 1: native contact samples, retained clusters, normals, and FPSA anchors.
   source_contacts: true
+  # Source/target anchor faces, region-grown patches, normals, and reference gaps.
+  transferred_anchors: true
   # Stage 2: tiled optimized poses with the final relocated contact pairs.
   optimization_hypotheses: true
   # Stage 3a: pass/fail summary after GPU physics validation.
@@ -58,13 +100,19 @@ visualization:
   strict: false
   headless: true
   video_fps: 30
-  rollout_top_k: 12
-  hypothesis_top_k: 12
-  figure_dpi: 180
-  mesh_face_limit: 3000
+  # Match initial-archive replay semantics: rank by finite physics quality and
+  # replay only the best N environments.
+  rollout_top_k: 32
+  rollout_page_size: 32
+  # Static diagnostics are deliberately a single 4x4 summary page rather than
+  # an exhaustive image export. Full candidates remain in JSON.
+  hypothesis_top_k: 32
+  hypothesis_page_size: 32
+  figure_dpi: 140
+  mesh_face_limit: 1200
   contact_normal_length: 0.02
 
-run_identity: true
+run_identity: false
 geometry_pairs:
   - name: mug_tree_000001__cup_000001
     mug_tree_sample_id: 1

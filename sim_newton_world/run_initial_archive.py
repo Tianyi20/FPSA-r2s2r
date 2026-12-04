@@ -12,6 +12,10 @@ if str(REPOSITORY) not in sys.path:
     sys.path.insert(0, str(REPOSITORY))
 
 from sim_newton_world.PhysicsDR import QD_Sampling  # noqa: E402
+from sim_newton_world.archive_compression import (  # noqa: E402
+    ArchiveCompressionConfig,
+    compress_initial_archive,
+)
 from sim_newton_world.src.config import load_config  # noqa: E402
 
 
@@ -57,6 +61,9 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
         config["visualization"]["enabled"] = False
         config["visualization"]["archive_heatmaps"] = False
         config["visualization"]["quality_landscape"] = False
+        config.setdefault("archive_compression", {}).setdefault(
+            "visualization", {}
+        )["enabled"] = False
     return config
 
 
@@ -87,6 +94,36 @@ def main() -> None:
     print(f"Composed hypotheses: {composite_count}")
     print(f"Validated initial hypotheses: {len(validated)}")
     print(f"Archive written to: {output}")
+
+    compression_config = ArchiveCompressionConfig.from_mapping(
+        config.get("archive_compression", {})
+    )
+    if compression_config.enabled:
+        if not bool(config.get("validation", {}).get("enabled", True)):
+            print(
+                "Archive compression skipped: physics validation is disabled.",
+                flush=True,
+            )
+        else:
+            optimization_plan_path = Path(
+                config["scene_graph"]["optimization_plan_path"]
+            ).expanduser()
+            if not optimization_plan_path.is_absolute():
+                optimization_plan_path = REPOSITORY / optimization_plan_path
+            compression = compress_initial_archive(
+                output,
+                optimization_plan_path,
+                compression_config,
+            )
+            print(
+                "Compressed initial hypotheses: "
+                f"{compression.report['selected_count']}/"
+                f"{compression.report['source_count']} "
+                f"(reason={compression.report['termination_reason']}, "
+                "covering_radius="
+                f"{compression.report['final_covering_radius']:.6g})"
+            )
+            print(f"Compressed archive written to: {compression.compressed_path}")
 
 
 if __name__ == "__main__":

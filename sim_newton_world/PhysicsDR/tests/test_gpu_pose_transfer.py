@@ -1,0 +1,420 @@
+"""CUDA numerical and integration regressions (run in newton18_ab)."""
+
+from dataclasses import replace
+from unittest.mock import patch
+import unittest
+
+import newton
+import numpy as np
+import torch
+import trimesh
+import warp as wp
+
+from sim_newton_world.PhysicsDR.core import (
+    ObjectGeometry,
+    ShapeConfig,
+    SolverConfig,
+    MotionObjectiveConfig,
+    WorldHypothesis,
+)
+from sim_newton_world.PhysicsDR.simulation import NewtonBatchEvaluator
+from sim_newton_world.PhysicsDR.tests import (
+    test_simultaneous_joint_optimizer as fixtures,
+)
+from sim_newton_world.PoseTransfer.batch_collision import NewtonBatchCollisionEvaluator
+from sim_newton_world.PoseTransfer.gpu_matching import generate_seeds, tensor, exp_so3
+from sim_newton_world.PoseTransfer.gpu_optimizer import (
+    BatchedHypothesisEngine,
+    SolveRequest,
+    SeedRecord,
+    contact_system,
+)
+from sim_newton_world.PoseTransfer.optimizer import OptimizerConfig, _multi_contact_pose
+
+
+def box_geometry(size=0.1):
+    box = trimesh.creation.box(extents=[size] * 3)
+    mesh = newton.Mesh(
+        np.asarray(box.vertices, np.float32), np.asarray(box.faces, np.int32).flatten()
+    )
+    return ObjectGeometry(
+        mesh, (mesh,), 1.0, np.zeros(3), np.eye(3) * 0.01, np.full(3, size)
+    )
+
+
+def evaluator():
+    return NewtonBatchEvaluator(
+        {},
+        ShapeConfig(),
+        SolverConfig(nconmax=64),
+        MotionObjectiveConfig(),
+        device=wp.get_device("cuda:0"),
+    )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class GPUHypothesisTests(unittest.TestCase):
+    def test_collision_only_pairs_pose_updates_and_no_rollout(self):
+        geometry = box_geometry()
+        poses = np.tile(np.eye(4), (2, 1, 1))
+        poses[:, 2, 3] = 0.2
+        poses[1, 0, 3] = 0.08
+        hypothesis = WorldHypothesis(
+            dict(zip(("a", "b"), poses)), geometries={"a": geometry, "b": geometry}
+        )
+        ev = evaluator()
+        session = NewtonBatchCollisionEvaluator(ev, hypothesis, ("a", "b"), capacity=2)
+        worlds = tensor(np.tile(poses, (2, 1, 1, 1)))
+        worlds[1, 1, 0, 3] = 0.2
+        before = session.batch.solver.mjw_data.time.numpy().copy()
+        with patch.object(
+            session.batch.solver,
+            "step",
+            side_effect=AssertionError("No rollout allowed"),
+        ):
+            depths, points, normals = session.evaluate(worlds)
+            np.testing.assert_allclose(depths[:, 0].cpu(), [0.02, 0], atol=2e-5)
+            self.assertGreater(float(normals[0, 0, 0]), 0.99)
+            self.assertTrue(torch.isfinite(points).all())
+            worlds[:, 1, 0, 3] = 0.3
+            depths, _, _ = session.evaluate(worlds)
+            np.testing.assert_allclose(depths.cpu(), 0, atol=1e-6)
+        np.testing.assert_array_equal(
+            session.batch.solver.mjw_data.time.numpy(), before
+        )
+        self.assertEqual(ev.batch_cache_stats()["topology_builds"], 1)
+        ev.close()
+
+    def test_contact_jacobian_both_moving_endpoints(self):
+        torch.manual_seed(4)
+        b, c, n = 2, 3, 3
+        poses = torch.eye(4, device="cuda").repeat(b, n, 1, 1)
+        poses[..., :3, :3] = exp_so3(torch.randn(b, n, 3, device="cuda") * 0.2)
+        poses[..., :3, 3] = torch.randn(b, n, 3, device="cuda") * 0.1
+        cp, pp = [torch.randn(b, c, 3, device="cuda") * 0.1 for _ in range(2)]
+        cn, pn = [
+            torch.nn.functional.normalize(torch.randn(b, c, 3, device="cuda"), dim=-1)
+            for _ in range(2)
+        ]
+        child = torch.tensor([[0, 1, 2]] * b, device="cuda")
+        parent = torch.tensor([[1, 2, 0]] * b, device="cuda")
+        weights = torch.ones(b, c, device="cuda")
+        config = OptimizerConfig(gap_scale=1, normal_scale=1)
+        residual, jac, *_ = contact_system(
+            poses, cp, cn, pp, pn, child, parent, weights, config, n
+        )
+        eps = 1e-3
+        for k in range(6 * n):
+            plus, minus = poses.clone(), poses.clone()
+            obj, axis = divmod(k, 6)
+            if axis < 3:
+                plus[:, obj, axis, 3] += eps
+                minus[:, obj, axis, 3] -= eps
+            else:
+                delta = torch.zeros(b, 3, device="cuda")
+                delta[:, axis - 3] = eps
+                plus[:, obj, :3, :3] = exp_so3(delta) @ poses[:, obj, :3, :3]
+                minus[:, obj, :3, :3] = exp_so3(-delta) @ poses[:, obj, :3, :3]
+            rp = contact_system(
+                plus, cp, cn, pp, pn, child, parent, weights, config, n
+            )[0]
+            rm = contact_system(
+                minus, cp, cn, pp, pn, child, parent, weights, config, n
+            )[0]
+            torch.testing.assert_close(
+                jac[..., k], (rp - rm) / (2 * eps), atol=2e-4, rtol=2e-3
+            )
+
+    def test_warp_svd_matches_cpu_fit_and_parent_equivariance(self):
+        targets, poses, _, fixed, config = (
+            fixtures.SimultaneousJointOptimizerTest().fixture()
+        )
+        anchors = [t for t in targets if t.mandatory and t.cluster.child == "child"]
+        parents = {
+            name: np.eye(4) if obj.pose is None else obj.pose
+            for name, obj in fixed.items()
+        }
+        pool = generate_seeds(anchors, poses["child"], parents, config)
+        expected = _multi_contact_pose(anchors, [(0, 0)] * len(anchors), parents)
+        np.testing.assert_allclose(pool.poses[0].cpu(), expected, atol=3e-5)
+        engine = BatchedHypothesisEngine(evaluator(), capacity=4)
+        a = engine.seed_pool(anchors, poses["child"], parents, config)
+        transform = np.eye(4)
+        transform[:3, :3] = exp_so3(tensor([0.2, -0.3, 0.1])).cpu()
+        transform[:3, 3] = [0.3, -0.2, 0.5]
+        other = {name: transform @ p for name, p in parents.items()}
+        d = engine.seed_pool(anchors, transform @ poses["child"], other, config)
+        torch.testing.assert_close(
+            d.poses, tensor(transform)[None] @ a.poses, atol=3e-5, rtol=3e-5
+        )
+        self.assertEqual(engine.seed_cache_hits, 1)
+        engine.evaluator.close()
+
+    def test_simultaneous_refinement_and_feasible_seed_preservation(self):
+        targets, poses, collisions, fixed, config = (
+            fixtures.SimultaneousJointOptimizerTest().fixture()
+        )
+        config = replace(
+            config, max_nfev=20, outer_iterations=2, collision_metric_samples=0
+        )
+        # Place the complete fixture above ground; tree/child boxes touch at z=.15.
+        fixed["tree"] = replace(fixed["tree"], pose=np.eye(4))
+        fixed["tree"].pose[2, 3] = 0.1
+        for pose in poses.values():
+            pose[2, 3] += 0.1
+        geometry = box_geometry()
+        request = SolveRequest(
+            targets,
+            poses,
+            collisions,
+            fixed,
+            config,
+            {name: geometry for name in (*poses, "tree")},
+        )
+        perturbed = {name: p.copy() for name, p in poses.items()}
+        for i, p in enumerate(perturbed.values()):
+            p[2, 3] += 0.004 * (i + 1)
+        records = [
+            SeedRecord(
+                request, targets, state, tuple([(0, 0)] * len(targets)), 1, 1.0, ()
+            )
+            for state in (poses, perturbed)
+        ]
+        engine = BatchedHypothesisEngine(evaluator(), capacity=4)
+        with patch(
+            "sim_newton_world.PoseTransfer.gpu_optimizer._localized_targets",
+            side_effect=lambda ts, *_: ts,
+        ):
+            values = engine.refine(records)
+        self.assertTrue(
+            all(v.contact_feasible for v in values), [v.gap_errors for v in values]
+        )
+        self.assertIn("retained", values[0].message)
+        for name in poses:
+            np.testing.assert_allclose(values[0].poses[name], poses[name], atol=1e-7)
+            self.assertLess(abs(values[1].poses[name][2, 3] - 0.2), 0.002)
+        engine.evaluator.close()
+
+    def test_correspondence_search_matches_cpu_normal_and_relocation_cost(self):
+        from sim_newton_world.PoseTransfer.optimizer import (
+            PatchSamples,
+            _select_relocations,
+        )
+
+        targets, poses, _, fixed, config = (
+            fixtures.SimultaneousJointOptimizerTest().fixture()
+        )
+        target = targets[0]
+        rng = np.random.default_rng(8)
+
+        def samples(count):
+            points = rng.normal(size=(count, 3)) * 0.01
+            normals = rng.normal(size=(count, 3))
+            normals /= np.linalg.norm(normals, axis=1)[:, None]
+            return PatchSamples(
+                points, normals, np.linalg.norm(points, axis=1), np.arange(count)
+            )
+
+        child, parent = samples(17), samples(13)
+        target = replace(
+            target, child=child, parent=parent, child_global=child, parent_global=parent
+        )
+        engine = BatchedHypothesisEngine(evaluator(), capacity=4)
+        names = ("child", "tree")
+        world = tensor([[poses["child"], fixed["tree"].pose, np.eye(4)]])
+        actual = engine.search(target, world, names, config=config).cpu().tolist()[0]
+        expected = _select_relocations(
+            [target], poses["child"], {"tree": fixed["tree"].pose}, config
+        )[0]
+        self.assertEqual(tuple(actual), expected)
+        engine.close()
+        engine.evaluator.close()
+
+    def test_collision_analytic_translation_gradient(self):
+        from sim_newton_world.PoseTransfer.gpu_optimizer import collision_system
+
+        geometry = box_geometry()
+        poses = np.tile(np.eye(4), (2, 1, 1))
+        poses[:, 2, 3] = 0.2
+        poses[1, 0, 3] = 0.08
+        ev = evaluator()
+        hypothesis = WorldHypothesis(
+            dict(zip(("a", "b"), poses)), geometries={"a": geometry, "b": geometry}
+        )
+        session = NewtonBatchCollisionEvaluator(ev, hypothesis, ("a", "b"), capacity=2)
+        world = tensor([[*poses, np.eye(4)]])
+        cfg = OptimizerConfig(collision_weight=1.0, collision_scale=1.0)
+        _, jac, _ = collision_system(world, session, 2, cfg)
+        for body in range(2):
+            for axis in range(3):
+                plus, minus = world.clone(), world.clone()
+                plus[:, body, axis, 3] += 1e-4
+                minus[:, body, axis, 3] -= 1e-4
+                rp = collision_system(plus, session, 2, cfg)[0]
+                rm = collision_system(minus, session, 2, cfg)[0]
+                torch.testing.assert_close(
+                    jac[..., body * 6 + axis], (rp - rm) / 2e-4, atol=2e-3, rtol=2e-3
+                )
+        ev.close()
+
+    def test_optional_modes_shared_pool_and_explicit_gpu_entrypoint(self):
+        from sim_newton_world.PoseTransfer.joint_optimizer import (
+            optimize_joint_pose_hypotheses,
+        )
+
+        targets, poses, collisions, fixed, config = (
+            fixtures.SimultaneousJointOptimizerTest().fixture()
+        )
+        config = replace(config, backend="warp", max_nfev=8, collision_metric_samples=0)
+        for pose in poses.values():
+            pose[2, 3] += 0.1
+        fixed["tree"].pose[2, 3] += 0.1
+        geometry = box_geometry()
+        engine = BatchedHypothesisEngine(evaluator(), capacity=4)
+        with self.assertRaisesRegex(ValueError, "no CPU fallback"):
+            optimize_joint_pose_hypotheses(targets, poses, collisions, fixed, config)
+        with patch(
+            "sim_newton_world.PoseTransfer.gpu_optimizer._scaled_global_targets",
+            side_effect=lambda ts, *_: ts,
+        ), patch(
+            "sim_newton_world.PoseTransfer.gpu_optimizer._localized_targets",
+            side_effect=lambda ts, *_: ts,
+        ):
+            values = optimize_joint_pose_hypotheses(
+                targets,
+                poses,
+                collisions,
+                fixed,
+                config,
+                batch_engine=engine,
+                geometries={name: geometry for name in (*poses, "tree")},
+            )
+        self.assertEqual(
+            {v.contact_relation_mode for v in values},
+            {"parent_only", "parent_plus_intra_node"},
+        )
+        self.assertTrue(all(v.contact_feasible for v in values))
+        self.assertGreater(engine.shared_mode_pools, 0)
+        self.assertTrue(
+            all(len(set(v.contact_subset)) == len(v.contact_subset) for v in values)
+        )
+        engine.close()
+        engine.evaluator.close()
+
+    def test_single_object_entrypoint_uses_gpu_and_returns_pose_candidates(self):
+        from sim_newton_world.PoseTransfer.optimizer import (
+            optimize_pose_hypotheses,
+            PoseCandidate,
+        )
+
+        targets, poses, collisions, fixed, config = (
+            fixtures.SimultaneousJointOptimizerTest().fixture()
+        )
+        targets = [t for t in targets if t.mandatory and t.cluster.child == "child"]
+        config = replace(config, backend="warp", max_nfev=8, collision_metric_samples=0)
+        poses["child"][2, 3] += 0.1
+        fixed["tree"].pose[2, 3] += 0.1
+        geometry = box_geometry()
+        engine = BatchedHypothesisEngine(evaluator(), capacity=4)
+        with self.assertRaisesRegex(ValueError, "no CPU fallback"):
+            optimize_pose_hypotheses(
+                targets,
+                poses["child"],
+                child_collision=collisions["child"],
+                fixed_objects=fixed,
+                config=config,
+            )
+        with patch(
+            "sim_newton_world.PoseTransfer.gpu_optimizer._scaled_global_targets",
+            side_effect=lambda ts, *_: ts,
+        ), patch(
+            "sim_newton_world.PoseTransfer.gpu_optimizer._localized_targets",
+            side_effect=lambda ts, *_: ts,
+        ):
+            values = optimize_pose_hypotheses(
+                targets,
+                poses["child"],
+                child_collision=collisions["child"],
+                fixed_objects=fixed,
+                config=config,
+                batch_engine=engine,
+                geometries={"child": geometry, "tree": geometry},
+            )
+        self.assertTrue(values)
+        self.assertTrue(
+            all(type(v) is PoseCandidate and v.contact_feasible for v in values)
+        )
+        self.assertTrue(all(v.strategy.startswith("gpu_") for v in values))
+        engine.close()
+        engine.evaluator.close()
+
+    def test_empty_geometry_result_does_not_abort_other_stage_jobs(self):
+        from sim_newton_world.PoseTransfer import pipeline
+        from types import SimpleNamespace
+
+        calls = []
+
+        def job(label):
+            parent = yield [label + ":parent"]
+            if label == "empty":
+                return []
+            children = yield [label + ":child"]
+            return parent + children
+
+        def solve(requests):
+            calls.append(list(requests))
+            return requests
+
+        with patch.object(pipeline, "_build_scene_candidates_iter", side_effect=job):
+            output = pipeline._build_scene_candidates_batched(
+                [("empty",), ("valid",)], SimpleNamespace(solve=solve)
+            )
+        self.assertEqual(output, [[], ["valid:parent", "valid:child"]])
+        self.assertEqual(calls[-1], ["valid:child"])
+        self.assertEqual(
+            pipeline._physics_validate(None, [], duration=3, quality_threshold=0.8), []
+        )
+        summary = pipeline._experiment_summary("empty", [], 1, 0, {}, 32, {})
+        self.assertEqual(summary["physics_pass_count"], 0)
+        self.assertFalse(summary["success_at_k"])
+        self.assertIsNone(summary["contact_gap_mean"])
+
+    def test_stage_scheduler_batches_ready_geometries_and_parent_branches(self):
+        from sim_newton_world.PoseTransfer import pipeline
+        from types import SimpleNamespace
+
+        calls = []
+
+        def job(label):
+            parent = yield [label + ":parent"]
+            children = yield [label + ":child0", label + ":child1"]
+            return parent + children
+
+        def solve(requests):
+            calls.append(list(requests))
+            return ["done:" + request for request in requests]
+
+        with patch.object(pipeline, "_build_scene_candidates_iter", side_effect=job):
+            output = pipeline._build_scene_candidates_batched(
+                [("A",), ("B",)], SimpleNamespace(solve=solve)
+            )
+        self.assertEqual(
+            calls,
+            [
+                ["A:parent", "B:parent"],
+                ["A:child0", "A:child1", "B:child0", "B:child1"],
+            ],
+        )
+        self.assertEqual(output[1], ["done:B:parent", "done:B:child0", "done:B:child1"])
+
+    def test_cartesian_sampling_handles_large_products(self):
+        from sim_newton_world.PoseTransfer.optimizer import _bounded_combinations
+
+        values = _bounded_combinations([range(100)] * 12, 11)
+        self.assertEqual(values[0], (0,) * 12)
+        self.assertEqual(values[-1], (99,) * 12)
+        self.assertEqual(len(set(values)), 11)
+
+
+if __name__ == "__main__":
+    unittest.main()

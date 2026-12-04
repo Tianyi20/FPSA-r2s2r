@@ -1,0 +1,75 @@
+physics_config: sim_newton_world/PhysicsDR/Config_InitialArchive.yaml
+output: outputs/contact_pose_transfer/post_transfer_sweep
+
+initial_archive:
+  directory: outputs/initial_archive/ExtractCupOnRack
+  composite_id: 192
+  require_validated: true
+
+contacts:
+  diagnostic_duration: 1.0
+  stable_window: 0.2
+  cluster_radius: 0.015
+  cluster_normal_angle_deg: 55.0
+  min_persistence_fraction: 0.20
+  # Geodesic mesh-region growth; no Euclidean-radius face collection.
+  patch_radius: 0.015
+  child_patch_radius: 0.015
+  parent_patch_radius: 0.015
+  global_patch_radius: 0.015
+  child_global_patch_radius: 0.030
+  parent_global_patch_radius: 0.060
+  child_global_patch_extent_fraction: 0.75
+  parent_global_patch_extent_fraction: 0.75
+  stretch_quantile: 0.90
+  stretch_ratio_min: 0.50
+  stretch_ratio_max: 2.50
+  patch_normal_angle_deg: 35.0
+  patch_global_normal_angle_deg: 60.0
+  patch_curvature_weight: 1.0
+  patch_curvature_scale_deg: 15.0
+
+optimizer:
+  hypothesis_count: 12
+  parent_hypothesis_count: 2
+  outer_iterations: 4
+  max_nfev: 100
+  gap_scale: 0.001
+  normal_scale: 0.25
+  relocation_scale: 0.015
+  relocation_weight: 0.25
+  collision_allowance: 0.0005
+  collision_scale: 0.001
+  collision_weight: 10.0
+  translation_bound: 0.05
+  rotation_bound_deg: 45.0
+  null_translation: 0.003
+  null_rotation_deg: 3.0
+  patch_samples_per_face: 4
+  patch_face_limit: 96
+  global_samples_per_face: 1
+  global_patch_face_limit: 256
+  global_samples_per_contact: 64
+  multi_combination_limit: 4096
+  twist_samples: 12
+  geometric_match_limit: 8192
+  max_refinement_candidates: 128
+  matching_normal_weight: 1.0
+  contact_gap_tolerance: 0.002
+  contact_normal_tolerance_deg: 15.0
+  collision_vertex_limit: 96
+  dedup_translation: 0.002
+  dedup_rotation_deg: 2.0
+
+physics_validation:
+  duration: 3.0
+  quality_threshold: 0.8
+
+visualization:
+  enabled: false
+
+run_identity: false
+geometry_pairs:
+  - name: post_transfer_candidate
+    mug_tree_sample_id: 2
+    manipulated_cup_sample_id: 31

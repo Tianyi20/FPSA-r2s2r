@@ -318,6 +318,20 @@ class NewtonBatchEvaluator:
         self.sim_time = 0.0
         self._viewer_camera_initialized = False
         self._batch_cache: OrderedDict[tuple, _BatchCacheEntry] = OrderedDict()
+        self._batch_cache_hits = 0
+        self._batch_cache_misses = 0
+        self._batch_topology_builds = 0
+        self._batch_topology_build_seconds = 0.0
+
+    def batch_cache_stats(self) -> dict[str, float | int]:
+        """Return cumulative topology-cache counters for run diagnostics."""
+        return {
+            "hits": self._batch_cache_hits,
+            "misses": self._batch_cache_misses,
+            "topology_builds": self._batch_topology_builds,
+            "topology_build_seconds": self._batch_topology_build_seconds,
+            "live_entries": len(self._batch_cache),
+        }
 
     def evaluate(
         self,
@@ -900,10 +914,12 @@ class NewtonBatchEvaluator:
         cache_enabled = self.solver_config.batch_cache_max_entries > 0
         cache_hit = cache_enabled and entry is not None
         if cache_hit:
+            self._batch_cache_hits += 1
             assert entry is not None
             self._batch_cache.move_to_end(topology_key)
             build_elapsed = 0.0
         else:
+            self._batch_cache_misses += 1
             if cache_enabled:
                 while len(self._batch_cache) >= self.solver_config.batch_cache_max_entries:
                     _, evicted = self._batch_cache.popitem(last=False)
@@ -927,6 +943,8 @@ class NewtonBatchEvaluator:
             )
             wp.synchronize_device(self.device)
             build_elapsed = time.perf_counter() - build_start
+            self._batch_topology_builds += 1
+            self._batch_topology_build_seconds += build_elapsed
             if cache_enabled:
                 self._batch_cache[topology_key] = entry
 
