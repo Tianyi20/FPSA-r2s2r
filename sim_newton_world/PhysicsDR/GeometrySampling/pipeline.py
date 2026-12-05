@@ -248,24 +248,6 @@ class GeometryDatasetPipeline:
         self.child_object = self.stage_focus[self.final_stage.index]
         self.tree_samples = list(self.catalog.list_samples(self.tree_object))
         self.child_samples = list(self.catalog.list_samples(self.child_object))
-        expected_counts = config.get("expected_counts", {})
-        expected_geometries = expected_counts.get("geometries", {})
-        for object_name, samples in (
-            (self.tree_object, self.tree_samples),
-            (self.child_object, self.child_samples),
-        ):
-            if object_name in expected_geometries and len(samples) != int(
-                expected_geometries[object_name]
-            ):
-                raise ValueError(
-                    f"Expected {expected_geometries[object_name]} geometries for "
-                    f"{object_name}, found {len(samples)}"
-                )
-        limits = config.get("limits", {})
-        if limits.get("tree_samples") is not None:
-            self.tree_samples = self.tree_samples[: int(limits["tree_samples"])]
-        if limits.get("child_samples") is not None:
-            self.child_samples = self.child_samples[: int(limits["child_samples"])]
         for name, attr in (
             (self.tree_object, "tree_samples"),
             (self.child_object, "child_samples"),
@@ -303,13 +285,6 @@ class GeometryDatasetPipeline:
                 "Geometry datasets require compressed_initial_archive.json"
             )
         self.seeds = self._load_archive_seeds(archive_path)
-        if "initial_seeds" in expected_counts and len(self.seeds) != int(
-            expected_counts["initial_seeds"]
-        ):
-            raise ValueError(
-                f"Expected {expected_counts['initial_seeds']} initial seeds, "
-                f"found {len(self.seeds)}"
-            )
         self.sampling = dict(config.get("sampling", {}))
         if self.sampling.get("strategy", "adaptive") not in ("adaptive", "exhaustive"):
             raise ValueError("sampling.strategy must be adaptive or exhaustive")
@@ -327,8 +302,6 @@ class GeometryDatasetPipeline:
                     f"Composite IDs absent from compressed archive: {sorted(missing)}"
                 )
             self.seeds = [available[i] for i in selected_ids]
-        if limits.get("initial_seeds") is not None:
-            self.seeds = self.seeds[: int(limits["initial_seeds"])]
         if not self.seeds:
             raise ValueError("No initial archive seeds were loaded")
         self.seed_by_id = {seed.seed_id: seed for seed in self.seeds}
@@ -374,6 +347,8 @@ class GeometryDatasetPipeline:
             translation_scale=self.runtime.coverage.translation_scale,
             rotation_scale_deg=self.runtime.coverage.rotation_scale_deg,
         )
+        # extract source contact pairs 
+        print("Extracting source contact pairs for pose transfer")
         self.contact_cache = self._load_or_build_contact_cache()
 
     def scene_graph_path(self, physics_config: Mapping[str, Any]) -> Path:

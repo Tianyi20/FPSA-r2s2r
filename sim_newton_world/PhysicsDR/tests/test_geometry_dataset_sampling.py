@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -33,7 +35,8 @@ from sim_newton_world.PhysicsDR.GeometrySampling.visualization import (
     GeometryVisualizationManager,
 )
 from sim_newton_world.PhysicsDR.core import WorldHypothesis
-from sim_newton_world.PhysicsDR.PoseTransfer.config import load_config
+from sim_newton_world.PhysicsDR.PoseTransfer.config import ContactConfig, load_config
+from sim_newton_world.PhysicsDR.GeometrySampling.pipeline import GeometryDatasetPipeline
 
 
 REPOSITORY = Path(__file__).resolve().parents[3]
@@ -232,12 +235,6 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
         runtime = GeometryDatasetRuntimeConfig.from_mapping(
             config["dataset_generation"]
         )
-        self.assertEqual(config["required_conda_environment"], "newton18_ab")
-        self.assertEqual(config["expected_counts"]["initial_seeds"], 35)
-        self.assertEqual(config["expected_counts"]["geometries"]["mug_tree"], 10)
-        self.assertEqual(
-            config["expected_counts"]["geometries"]["manipulated_cup"], 125
-        )
         self.assertEqual(runtime.quality_threshold, 0.9)
         self.assertEqual(config["optimizer"]["hypothesis_count"], 256)
         self.assertEqual(runtime.batch.stage_1_max_worlds, 128)
@@ -246,7 +243,7 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
         self.assertEqual(runtime.dge.max_rounds, 5)
         self.assertEqual(runtime.dge.min_rounds, 1)
         self.assertEqual(runtime.final_duration, 10.0)
-        self.assertFalse(runtime.visualization.enabled)
+        self.assertTrue(runtime.visualization.enabled)
         self.assertTrue(runtime.visualization.every_dge_round)
         self.assertEqual(runtime.visualization.hypothesis_top_k, 32)
         self.assertEqual(runtime.visualization.rollout_top_k, 32)
@@ -297,6 +294,89 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
     def test_visualization_config_rejects_unknown_fields(self) -> None:
         with self.assertRaises(ValueError):
             DatasetVisualizationConfig.from_mapping({"unknown": True})
+
+
+class InputSelectionTest(unittest.TestCase):
+    def build_pipeline(self, sampling):
+        # Small arbitrary catalogs exercise selection without GPU initialization.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        plan = root / "plan.json"
+        plan.write_text("{}")
+        names = ("tree", "cup")
+        stages = [SimpleNamespace(index=i, name=name, unit=(name,))
+                  for i, name in enumerate(names)]
+        samples = {
+            name: [SimpleNamespace(sample_id=i, key=f"{name}:{i}",
+                                   object_name=name, descriptor=(float(i),))
+                   for i in ids]
+            for name, ids in (("tree", (7, 42, 99)), ("cup", (8, 101)))
+        }
+        sampler = SimpleNamespace(
+            scene_graph=SimpleNamespace(stages=stages, object_names=names),
+            assets={}, mesh_config={}, evaluator=SimpleNamespace(),
+        )
+        module = "sim_newton_world.PhysicsDR.GeometrySampling.pipeline."
+        replacements = {
+            "load_config": {"scene_graph": {"optimization_plan_path": str(plan)}},
+            "QD_Sampling": sampler,
+            "PoseTransferEngine": SimpleNamespace(contacts=ContactConfig(), parent_hypothesis_count=1),
+            "SimulationBatchScheduler": SimpleNamespace(),
+            "MeshCatalog": SimpleNamespace(),
+            "FPSAGeometryCatalog": SimpleNamespace(
+                list_samples=lambda name: samples[name],
+                identity=lambda name: SimpleNamespace(key=f"{name}:identity")),
+            "derive_relative_pose_edges": [],
+        }
+        with ExitStack() as stack:
+            for name, result in replacements.items():
+                stack.enter_context(patch(module + name, return_value=result))
+            stack.enter_context(patch.object(
+                GeometryDatasetPipeline, "_load_archive_seeds",
+                return_value=[SimpleNamespace(seed_id=i) for i in (192, 2510, 3001)]))
+            stack.enter_context(patch.object(
+                GeometryDatasetPipeline, "_load_or_build_contact_cache", return_value={}))
+            return GeometryDatasetPipeline(
+                {"geometry": {"manifests": {name: name for name in names}},
+                 "sampling": sampling}, repository=root)
+
+    def test_all_available_inputs_without_fixed_counts(self):
+        for sampling in ({}, {"composite_ids": None, "sample_ids": {"tree": None}}):
+            with self.subTest(sampling=sampling):
+                pipeline = self.build_pipeline(sampling)
+                self.assertEqual([s.seed_id for s in pipeline.seeds], [192, 2510, 3001])
+                self.assertEqual([s.sample_id for s in pipeline.tree_samples], [7, 42, 99])
+                self.assertEqual([s.sample_id for s in pipeline.child_samples], [8, 101])
+
+    def test_explicit_ids_select_from_entire_catalog(self):
+        pipeline = self.build_pipeline({
+            "composite_ids": [3001, 192],
+            "sample_ids": {"tree": [99], "cup": [101]},
+        })
+        self.assertEqual([s.seed_id for s in pipeline.seeds], [3001, 192])
+        self.assertEqual([s.sample_id for s in pipeline.tree_samples], [99])
+        self.assertEqual([s.sample_id for s in pipeline.child_samples], [101])
+
+    def test_smoke_preserves_explicit_sample_selection(self):
+        from sim_newton_world.run_geometry_dataset import apply_overrides
+        args = SimpleNamespace(
+            composite_ids=[3001], mug_tree_samples=[99], cup_samples=[101],
+            strategy="exhaustive", no_visualization=True, smoke=True,
+        )
+        config = apply_overrides({}, args)
+        self.assertEqual(config["sampling"]["composite_ids"], [3001])
+        self.assertEqual(config["sampling"]["sample_ids"],
+                         {"mug_tree": [99], "manipulated_cup": [101]})
+        self.assertNotIn("limits", config)
+        self.assertEqual(config["optimizer"]["hypothesis_count"], 4)
+
+    def test_unknown_selected_ids_fail(self):
+        for sampling, message in (
+            ({"composite_ids": [9999]}, "Composite IDs absent"),
+            ({"sample_ids": {"tree": [9999]}}, "Unknown samples for tree"),
+            ({"sample_ids": {"cup": [9999]}}, "Unknown samples for cup"),
+        ):
+            with self.subTest(sampling=sampling), self.assertRaisesRegex(ValueError, message):
+                self.build_pipeline(sampling)
 
 
 if __name__ == "__main__":

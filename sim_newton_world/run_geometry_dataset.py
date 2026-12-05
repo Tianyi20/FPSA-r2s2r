@@ -37,7 +37,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--smoke",
         action="store_true",
-        help="Run a 2-tree/4-child/2-seed GPU integration smoke test.",
+        help="Reduce generation/DGE/validation budgets; select inputs with sampling or ID flags.",
     )
     return parser.parse_args()
 
@@ -56,11 +56,6 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
     if args.no_visualization:
         generation.setdefault('visualization', {})['enabled'] = False
     if args.smoke:
-        values["limits"] = {
-            "tree_samples": 2,
-            "child_samples": 4,
-            "initial_seeds": 2,
-        }
         values.setdefault("optimizer", {})["hypothesis_count"] = 4
         generation.setdefault("batch", {}).update(
             {
@@ -86,15 +81,6 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
 def main() -> None:
     args = parse_args()
     config = apply_overrides(load_config(args.config), args)
-    required_environment = config.get("required_conda_environment")
-    active_environment = Path(sys.prefix).name
-    if required_environment and active_environment != required_environment:
-        raise RuntimeError(
-            f"This run requires conda environment {required_environment!r}; "
-            f"active prefix is {active_environment!r}. Use: "
-            f"conda run -n {required_environment} python -m "
-            "sim_newton_world.run_geometry_dataset"
-        )
     pipeline = GeometryDatasetPipeline(
         config,
         repository=REPOSITORY,

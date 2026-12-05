@@ -15,15 +15,31 @@ Dataset 严格使用 compressed archive。当前文件不含 1477；回归使用
 ## 运行
 
 ```bash
-conda run -n newton18_ab python -m sim_newton_world.run_geometry_dataset \
+python -m sim_newton_world.run_geometry_dataset \
   --composite-ids 192,2510 --mug-tree-samples 1,2 --cup-samples 5,10 \
   --strategy exhaustive --no-visualization \
   --output outputs/geometry_dataset/regression
 ```
 
-生产默认 `adaptive`：FPS/尝试 tiers 优先覆盖尚未成功的 object samples，直到样本均成功或尝试预算耗尽。组合覆盖单独统计；不要求穷举，不要求固定输出数量。`sampling.max_pairings` 可设置全局尝试上限。`--strategy exhaustive` 仅用于小集合回归。`--smoke` 使用缩小预算及仿真时长，不能代替生产质量验证。
+生产默认 `adaptive`：FPS/尝试 tiers 优先覆盖尚未成功的 object samples，直到样本均成功或尝试预算耗尽。组合覆盖单独统计；不要求穷举，不要求固定输出数量。`sampling.max_pairings` 可设置全局尝试上限。`--strategy exhaustive` 仅用于小集合回归。`--smoke` 只缩小计算预算及仿真时长，不截断样本；请用 ID 参数明确选择小集合，不能代替生产质量验证。
+
+使用当前 `python` 环境运行，需已安装 Newton/Warp 等依赖，不限制 Conda 环境名称。
 
 ## 配置
+
+输入数量从 compressed archive 和 geometry manifests 自动识别，没有固定数量要求。`sampling` 统一控制样本选择，CLI 的 ID 参数覆盖对应 YAML 设置：
+
+```yaml
+sampling:
+  strategy: adaptive
+  composite_ids: [192, 2510]  # null 或省略：使用全部有效 seeds
+  sample_ids:
+    mug_tree: [1, 2]
+    manipulated_cup: [5, 10]  # 某对象省略或设为 null：使用该对象全部有效 samples
+  max_pairings: null
+```
+
+使用全部输入时，设置 `composite_ids: null` 和 `sample_ids: {}`。所选 ID 必须存在于有效输入中；不要求 archive 或 manifest 恰好具有某个总数量。
 
 [`../configs/Config_GeometryDataset.yaml`](../configs/Config_GeometryDataset.yaml) 引用共享 contacts/optimizer，独立管理 manifests、source/sample IDs、策略、DGE、质量、多样性与输出。
 
@@ -34,7 +50,7 @@ conda run -n newton18_ab python -m sim_newton_world.run_geometry_dataset \
 - `dge.proposals_per_round`：每 context 每轮真实提案数，默认 32。沿用旧 positive seed pool、seed replay、扰动、top-k 与早停；默认至少 1、最多 5 轮。空正池失败，不回退随机搜索。
 - `quality_threshold`：严格大于 0.9，并满足 required contacts / forbidden contacts 条件。
 - `coverage.dedup_distance_threshold`、`translation_scale`、`rotation_scale_deg`：默认 0.05、0.02 m、15°，复用 Initial Archive compression 的非 Plane 相对 SE(3) 边与距离。
-- visualization 默认关闭；启用时只保存有界的可视化样本。`debug_profiling: true` 额外输出逐 batch/epoch 诊断。
+- visualization 由配置控制，也可用 `--no-visualization` 关闭；启用时只保存有界的可视化样本。`debug_profiling: true` 额外输出逐 batch/epoch 诊断。
 
 ## 批处理与候选管理
 

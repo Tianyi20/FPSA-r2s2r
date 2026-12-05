@@ -21,14 +21,16 @@ contacts:
   patch_curvature_scale_deg: 15.0
 optimizer:
   backend: warp
-  gpu_batch_size: 128
+  # expected total number of hypotheses per pair 
+  hypothesis_count: 256
+  # number of hypotheses that can be calculated per optimizer iteration 
+  gpu_batch_size: 256
   collision_metric_samples: 4
   refinement_gap_tolerance: 0.00025
   refinement_normal_tolerance_deg: 3.0
   planar_coplanarity_tolerance: 0.005
   planar_normal_tolerance_deg: 15.0
   max_contact_modes: 16
-  hypothesis_count: 256
   parent_hypothesis_count: 1
   outer_iterations: 4
   max_nfev: 100

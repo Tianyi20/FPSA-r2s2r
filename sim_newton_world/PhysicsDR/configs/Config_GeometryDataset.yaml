@@ -1,40 +1,37 @@
 pose_transfer_config: Config_PoseTransferShared.yaml
-required_conda_environment: newton18_ab
 physics_config: sim_newton_world/PhysicsDR/configs/Config_InitialArchive.yaml
 initial_archive: outputs/initial_archive/ExtractCupOnRack/compressed_initial_archive.json
 output: outputs/geometry_dataset/ExtractCupOnRack
-expected_counts:
-  initial_seeds: 35
-  geometries:
-    mug_tree: 10
-    manipulated_cup: 125
 geometry:
   dataset: CupOnRack
   manifests:
     mug_tree: source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/mug_tree/fpsa_aug_outputs/manifest.jsonl
     manipulated_cup: source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/manipulated_cup/fpsa_aug_outputs/manifest.jsonl
+
+# sampling:
+#   strategy: adaptive
+#   composite_ids: null  # null: all validated seeds in the compressed archive
+#   sample_ids: {}  # omitted object or null IDs: all available manifest samples
+#   max_pairings: null
+
+sampling:
+  strategy: adaptive
+  composite_ids: [192, 2510]
+  sample_ids:
+    mug_tree: [1, 2]
+    manipulated_cup: [5, 10]
+  max_pairings: null
+
 dataset_generation:
   seed: 42
   bootstrap_duration: 1.0
   final_duration: 10.0
-  visualization:
-    enabled: true
-    hypotheses: true
-    rollouts: true
-    final_validation: true
-    every_dge_round: true
-    strict: false
-    headless: true
-    video_fps: 20
-    hypothesis_top_k: 32
-    rollout_top_k: 32
-    figure_dpi: 140
-    mesh_face_limit: 2000
+  quality_threshold: 0.9
   batch:
-    max_geometries_per_epoch: 8
-    stage_1_max_worlds: 128
-    stage_2_max_worlds: 128
-    final_max_worlds: 128
+    max_geometries_per_epoch: 10
+    stage_1_max_worlds: 2560
+    stage_2_max_worlds: 2560
+    final_max_worlds: 2560
   dge:
     min_rounds: 1
     max_rounds: 5
@@ -59,9 +56,16 @@ dataset_generation:
     dedup_distance_threshold: 0.05
     translation_scale: 0.02
     rotation_scale_deg: 15.0
-  quality_threshold: 0.9
-sampling:
-  strategy: adaptive
-  composite_ids: null
-  sample_ids: {}
-  max_pairings: null
+  visualization:
+    enabled: true
+    hypotheses: true
+    rollouts: true
+    final_validation: true
+    every_dge_round: true
+    strict: false
+    headless: true
+    video_fps: 20
+    hypothesis_top_k: 32
+    rollout_top_k: 32
+    figure_dpi: 140
+    mesh_face_limit: 2000
