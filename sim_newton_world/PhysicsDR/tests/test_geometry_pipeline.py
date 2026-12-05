@@ -76,6 +76,7 @@ class SelectionTests(unittest.TestCase):
         b = self.selector().select(scenes[::-1])
         self.assertEqual([x.to_dict() for x in a], [x.to_dict() for x in b])
         self.assertEqual(len(a), 3)
+        self.assertEqual([scene.scene_id for scene in a], list(range(len(a))))
         self.assertEqual(a[0].lineage.source_seed_id, 2510)
         self.assertEqual(a[0].merged_source_ids, (192, 2510))
         self.assertEqual(self.selector().select([]), [])
@@ -177,36 +178,28 @@ class DGETests(unittest.TestCase):
 class AdaptiveAdmissionTests(unittest.TestCase):
     def test_every_dispatched_positive_context_reaches_dge(self):
         from unittest.mock import Mock
-        w=object.__new__(GeometryDatasetPipeline)
-        stage=SimpleNamespace(index=1,name='child')
-        w.first_stage=SimpleNamespace(index=0)
-        w.final_stage=stage
-        w.runtime=GeometryDatasetRuntimeConfig.from_mapping({})
-        w.optimizer_config=SimpleNamespace(hypothesis_count=2)
-        w.sampling={}
-        w.completed_pairings=set()
-        w.source_attempts=set()
-        w.combination_attempts=set()
-        w.epoch_metrics=[]
-        w.sampler=SimpleNamespace(evaluator=SimpleNamespace(batch_cache_stats=lambda:{'live_entries':0}))
-        w.engine=SimpleNamespace(generate_stage=lambda requests:[[] for _ in requests])
-        w.visualization=SimpleNamespace(record=lambda **kw:None,has_pending_rollouts=False,flush_rollouts=lambda:None)
-        w._visualization_meshes=lambda refs:{}
-        pairs=[SimpleNamespace(pairing_id=str(i),geometry_group_key=str(i),geometry_refs={'a':SimpleNamespace(key=str(i))},coverage_key='same_sample',source_seed=SimpleNamespace(seed_id=i)) for i in (192,2510)]
-        w._prepare_pairing=lambda p:(p,{})
-        w._generated_pairing=lambda p,c,r:SimpleNamespace(pairing=p,hypotheses=[],lineages=[])
-        contexts=[SimpleNamespace(generated=SimpleNamespace(pairing=p)) for p in pairs]
-        w._bootstrap_epoch=lambda generated,scheduler:contexts
-        w._refine_contexts=Mock(return_value=([],[]))
-        w._validate_final_candidates=Mock()
-        scheduler=SimpleNamespace(record_refinement=Mock())
-        w._run_pairings(stage,pairs,scheduler)
+        w = object.__new__(GeometryDatasetPipeline)
+        stage = SimpleNamespace(index=1, name="stage", unit=("a",))
+        w.runtime = GeometryDatasetRuntimeConfig.from_mapping({})
+        w.optimizer_config = SimpleNamespace(hypothesis_count=2)
+        w.stage_cache = {}
+        w.epoch_metrics = []
+        w.sampler = SimpleNamespace(evaluator=SimpleNamespace(
+            batch_cache_stats=lambda: {"live_entries": 0}))
+        w.engine = SimpleNamespace(generate_stage=lambda requests: [[] for _ in requests])
+        w.visualization = SimpleNamespace(record=lambda **kw: None,
+            has_pending_rollouts=False, flush_rollouts=lambda: None)
+        w._visualization_meshes = lambda refs: {}
+        pairs = [SimpleNamespace(pairing_id=str(i), geometry_group_key=str(i),
+            geometry_refs={}, source_seed=SimpleNamespace(seed_id=i)) for i in (192, 2510)]
+        w._prepare_pairing = lambda p: (p, {})
+        w._generated_pairing = lambda p,c,r: SimpleNamespace(pairing=p, hypotheses=[], lineages=[])
+        contexts = [SimpleNamespace(generated=SimpleNamespace(pairing=p)) for p in pairs]
+        w._bootstrap_epoch = lambda generated: contexts
+        w._refine_contexts = Mock(return_value=([], []))
+        w._run_pairings(stage, pairs)
         w._refine_contexts.assert_called_once_with(contexts)
-        self.assertEqual(scheduler.record_refinement.call_count,2)
-        self.assertEqual(w.completed_pairings,{'192','2510'})
-        w.sampling['max_pairings']=2
-        w._run_pairings(stage,pairs,scheduler)
-        self.assertEqual(w._refine_contexts.call_count,1)
+        self.assertEqual(w.stage_cache, {"192": None, "2510": None})
 
 
 class RuntimeReuseTests(unittest.TestCase):

@@ -695,7 +695,7 @@ class PoseTransferEngine:
                     item.asset.geometry, vertex_limit=config.collision_vertex_limit
                 )
             collisions[name] = self.collision_cache[key]
-        parent = stage.conditioned_on[0]
+        parent = next((name for name in stage.conditioned_on if name != PLANE), PLANE)
         references = {name: pose.copy() for name, pose in base.poses.items()}
         for name in stage.unit:
             references[name] = source.source_poses[name].copy()

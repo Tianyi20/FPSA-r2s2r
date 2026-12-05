@@ -30,9 +30,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--output", type=Path)
     parser.add_argument('--composite-ids', type=lambda s: [int(x) for x in s.split(',')])
-    parser.add_argument('--mug-tree-samples', type=lambda s: [int(x) for x in s.split(',')])
-    parser.add_argument('--cup-samples', type=lambda s: [int(x) for x in s.split(',')])
-    parser.add_argument('--strategy', choices=('adaptive', 'exhaustive'))
+    parser.add_argument('--target-num-scenes', type=int)
+    parser.add_argument('--test-mode', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--no-visualization', action='store_true')
     parser.add_argument(
         "--smoke",
@@ -48,31 +47,25 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
     sampling = values.setdefault('sampling', {})
     if args.composite_ids is not None:
         sampling['composite_ids'] = args.composite_ids
-    for name, ids in (('mug_tree', args.mug_tree_samples), ('manipulated_cup', args.cup_samples)):
-        if ids is not None:
-            sampling.setdefault('sample_ids', {})[name] = ids
-    if args.strategy is not None:
-        sampling['strategy'] = args.strategy
+    if args.target_num_scenes is not None:
+        sampling['target_num_scenes'] = args.target_num_scenes
+    if args.test_mode is not None:
+        sampling['test_mode'] = args.test_mode
     if args.no_visualization:
         generation.setdefault('visualization', {})['enabled'] = False
     if args.smoke:
         values.setdefault("optimizer", {})["hypothesis_count"] = 4
         generation.setdefault("batch", {}).update(
             {
-                "max_geometries_per_epoch": 2,
-                "stage_1_max_worlds": 32,
-                "stage_2_max_worlds": 32,
+                "max_geometries_per_normal_epoch": 2,
+                "max_geometries_per_joint_epoch": 2,
+                "max_normal_worlds": 32,
+                "max_joint_worlds": 32,
                 "final_max_worlds": 32,
             }
         )
         generation.setdefault("dge", {}).update(
             {"min_rounds": 1, "max_rounds": 2, "patience": 1, "top_k": 4, "proposals_per_round": 4}
-        )
-        generation.setdefault("coverage", {}).update(
-            {
-                "tree_attempt_tiers": [2],
-                "child_attempt_tiers": [2],
-            }
         )
         generation["final_duration"] = 1.0
     return values
@@ -90,8 +83,7 @@ def main() -> None:
     report = json.loads((output / "coverage_report.json").read_text(encoding="utf-8"))
     print(
         f"Geometry dataset written to {output}: scenes={report['scene_count']}, "
-        f"tree_resolved={report['tree_resolved']}, "
-        f"child_resolved={report['child_resolved']}"
+        f"status={report['status']}"
     )
 
 

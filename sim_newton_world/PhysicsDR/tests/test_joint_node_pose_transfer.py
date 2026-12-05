@@ -236,7 +236,6 @@ class JointNodePoseTransferTest(unittest.TestCase):
             SimpleNamespace(seed_id=1),
             WorldHypothesis(poses=poses),
             {name: SimpleNamespace(key=name) for name in poses},
-            "coverage",
         )
         moved = reference.copy()
         moved[0, 3] += 0.001

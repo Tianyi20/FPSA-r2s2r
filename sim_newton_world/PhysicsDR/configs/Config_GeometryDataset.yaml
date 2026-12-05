@@ -8,64 +8,55 @@ geometry:
     mug_tree: source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/mug_tree/fpsa_aug_outputs/manifest.jsonl
     manipulated_cup: source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/manipulated_cup/fpsa_aug_outputs/manifest.jsonl
 
-# sampling:
-#   strategy: adaptive
-#   composite_ids: null  # null: all validated seeds in the compressed archive
-#   sample_ids: {}  # omitted object or null IDs: all available manifest samples
-#   max_pairings: null
-
 sampling:
-  strategy: adaptive
-  composite_ids: [192, 2510]
+  target_num_scenes: 1000
+  test_mode: true
+
+  composite_ids: [192, 2510]  # 测试时按此顺序循环；null 表示全部有效 composite
   sample_ids:
     mug_tree: [1, 2]
     manipulated_cup: [5, 10]
-  max_pairings: null
 
 dataset_generation:
   seed: 42
-  bootstrap_duration: 1.0
-  final_duration: 10.0
+  bootstrap_duration: 1.0  # Bootstrap / DGE 每次物理评估的仿真秒数
+  final_duration: 10.0  # 最终完整场景验证时长；
   quality_threshold: 0.9
+  # normal: Stage 只有一个对象；joint: Stage 同时优化多个对象
   batch:
-    max_geometries_per_epoch: 10
-    stage_1_max_worlds: 2560
-    stage_2_max_worlds: 2560
+    max_geometries_per_normal_epoch: 20  # 单物体阶段每个生成批次的组合数上限
+    max_geometries_per_joint_epoch: 10
+    max_normal_worlds: 5120
+    max_joint_worlds: 2560
     final_max_worlds: 2560
   dge:
     min_rounds: 1
     max_rounds: 5
-    patience: 5
-    top_k: 16
-    min_delta: 0.05
-    sigma: 0.01
-    bound_slack: 0.1
-    success_threshold: 0.8
-    max_pool_size: 256
-    proposals_per_round: 32
-  coverage:
-    tree_attempt_tiers:
-    - 8
-    - 16
-    - 35
-    child_attempt_tiers:
-    - 4
-    - 8
-    - 16
-    - 32
-    dedup_distance_threshold: 0.05
-    translation_scale: 0.02
-    rotation_scale_deg: 15.0
+    patience: 5    # early stop patience 轮次
+    top_k: 16      # 计算上述质量总和时取前 k 个解
+    min_delta: 0.05  # 质量总和至少提升此值才算有进展
+    sigma: 0.01     # DGE 扰动尺度
+    bound_slack: 0.1  # 归一化搜索边界的扩展量（±1 → ±1.1）
+    success_threshold: 0.8  # DGE 成功/中间阶段保留阈值，不代替最终 quality_threshold
+    max_pool_size: 256  # 每个 context 的正质量 seed pool 上限
+    proposals_per_round: 32  # 每个 active context 每轮提出的候选数
+  coverage:  # 沿用旧配置名，仅配置去重距离；没有独立 Coverage Phase
+    # deduplication
+    dedup_distance_threshold: 0.05  # 同 Geometry 的归一化相对位姿距离低于此值视为重复
+    translation_scale: 0.02  # 平移距离归一化尺度，单位 m
+    rotation_scale_deg: 15.0 # 旋转距离归一化尺度，单位度
+
   visualization:
-    enabled: true
-    hypotheses: true
-    rollouts: true
-    final_validation: true
-    every_dge_round: true
-    strict: false
-    headless: true
-    video_fps: 20
-    hypothesis_top_k: 32
-    rollout_top_k: 32
-    figure_dpi: 140
-    mesh_face_limit: 2000
+    enabled: true          
+    transferred_anchors: true # FPSA anchor、patch、
+    hypotheses: false      # raw hypotheses
+    final_validation: true # final validation rollout.mp4 and JSON；
+    every_dge_round: false # DGE rollout video
+    strict: false          
+    headless: true         # offscreen rendering
+    video_fps: 20          
+    hypothesis_top_k: 32   # Top K hypotheses
+    rollout_top_k: 32      
+    figure_dpi: 140        
+    mesh_face_limit: 2000 
+  # 最终验证视频是验证候选的只读重放（每个 Geometry 组一个视频），不是最终去重 Dataset 的全集。

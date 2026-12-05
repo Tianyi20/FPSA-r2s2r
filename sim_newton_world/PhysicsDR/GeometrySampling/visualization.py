@@ -25,6 +25,10 @@ from sim_newton_world.PhysicsDR.PoseTransfer.contacts import (
     TopologyMesh,
     transform_points,
 )
+from sim_newton_world.PhysicsDR.PoseTransfer.visualization import (
+    PoseTransferVisualizationConfig,
+    render_transferred_contact_anchors,
+)
 from sim_newton_world.src.viewer import LimitedWorldViewerGL
 
 from .config import DatasetVisualizationConfig
@@ -407,6 +411,49 @@ class GeometryVisualizationManager:
         self.entries: dict[str, dict[str, Any]] = {}
         self.pending: list[RolloutReplayEvent] = []
         self._renderer: GeometryRolloutVideoRenderer | None = None
+        print(
+            f"[visualization] enabled={config.enabled}, images={config.hypotheses}, "
+            f"anchors={config.transferred_anchors}, "
+            f"dge_videos={config.every_dge_round}, final_videos={config.final_validation}",
+            flush=True,
+        )
+
+    def record_anchors(
+        self, *, stage_name, group_id, clusters, source_meshes, target_meshes,
+        reference_poses,
+    ) -> None:
+        """Use the standalone Pose Transfer renderer, independently of grids/videos."""
+        if not self.config.enabled or not self.config.transferred_anchors or not clusters:
+            return
+        event_id = f"{stage_name}:anchors:{group_id}"
+        output = (
+            self.output_dir / _slug(stage_name, limit=36) / "anchors"
+            / _slug(group_id) / "transferred_contact_anchors.png"
+        )
+        entry = {
+            "event_id": event_id, "stage": stage_name, "phase": "anchors",
+            "group_id": group_id, "image": str(output),
+            "data": str(output.with_suffix(".json")),
+            "image_status": "failed", "video": None, "video_status": "disabled",
+        }
+        try:
+            render_transferred_contact_anchors(
+                output, f"{stage_name} / {group_id}", clusters,
+                source_meshes, target_meshes, reference_poses,
+                PoseTransferVisualizationConfig(
+                    figure_dpi=self.config.figure_dpi,
+                    mesh_face_limit=self.config.mesh_face_limit,
+                ),
+            )
+            entry["image_status"] = "complete"
+        except Exception as exc:
+            entry["image_error"] = f"{type(exc).__name__}: {exc}"
+            print(f"[visualization] Anchor rendering failed: {entry['image_error']}", flush=True)
+            if self.config.strict:
+                raise
+        finally:
+            self.entries[event_id] = entry
+            self._write_manifest()
 
     def record(
         self,
@@ -426,6 +473,11 @@ class GeometryVisualizationManager:
     ) -> str | None:
         if not self.config.enabled or not hypotheses:
             return None
+        # Each physics phase controls its own replay; optimizer events have no video.
+        record_video = queue_rollout and (
+            (phase == "dge" and self.config.every_dge_round)
+            or (phase == "final_validation" and self.config.final_validation)
+        )
         count = len(hypotheses)
         if snapshots is None:
             snapshots = [None] * count
@@ -483,13 +535,9 @@ class GeometryVisualizationManager:
             "hypothesis_count": count,
             "data": str(data_path),
             "image": str(image_path) if self.config.hypotheses else None,
-            "video": (
-                str(video_path) if queue_rollout and self.config.rollouts else None
-            ),
+            "video": str(video_path) if record_video else None,
             "image_status": "disabled",
-            "video_status": "queued"
-            if queue_rollout and self.config.rollouts
-            else "disabled",
+            "video_status": "queued" if record_video else "disabled",
         }
         if self.config.hypotheses:
             try:
@@ -509,7 +557,8 @@ class GeometryVisualizationManager:
                 if self.config.strict:
                     raise
         self.entries[event_id] = entry
-        if queue_rollout and self.config.rollouts:
+        # Replays are deferred until sampling releases its GPU topology cache.
+        if record_video:
             if video_path.is_file():
                 entry["video_status"] = "complete"
             else:
@@ -532,6 +581,7 @@ class GeometryVisualizationManager:
     def flush_rollouts(self) -> None:
         if not self.pending:
             return
+        print(f"[visualization] Rendering {len(self.pending)} rollout videos...", flush=True)
         if self._renderer is None:
             try:
                 self._renderer = GeometryRolloutVideoRenderer(
@@ -544,6 +594,11 @@ class GeometryVisualizationManager:
                     entry["video_status"] = "failed"
                     entry["video_error"] = f"{type(exc).__name__}: {exc}"
                 self._write_manifest()
+                print(
+                    f"[visualization] Video renderer failed: {type(exc).__name__}: {exc}. "
+                    f"Details: {self.manifest_path}",
+                    flush=True,
+                )
                 if self.config.strict:
                     raise
                 return
@@ -578,6 +633,15 @@ class GeometryVisualizationManager:
                     self._write_manifest()
                     raise
             self._write_manifest()
+        failed = [self.entries[event.event_id] for event in pending
+                  if self.entries[event.event_id]["video_status"] == "failed"]
+        print(
+            f"[visualization] Videos complete: saved={len(pending) - len(failed)}, "
+            f"failed={len(failed)}. Paths/status: {self.manifest_path}",
+            flush=True,
+        )
+        if failed:
+            print(f"[visualization] First video error: {failed[0]['video_error']}", flush=True)
 
     @property
     def has_pending_rollouts(self) -> bool:

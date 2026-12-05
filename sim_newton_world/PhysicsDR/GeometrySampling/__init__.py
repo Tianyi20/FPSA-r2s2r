@@ -15,9 +15,7 @@ from ..PoseTransfer.contact_cache import SourceContactCache, SourceContactEntry
 from .config import DatasetVisualizationConfig
 from .models import BranchLineage
 from .scheduler import (
-    AdaptiveCoverageScheduler,
     GeometryAwareDeduplicator,
-    farthest_point_order,
     pack_geometry_epochs,
 )
 from .visualization import GeometryVisualizationManager
@@ -34,9 +32,7 @@ __all__ = [
     "SourceContactCache",
     "SourceContactEntry",
     "DatasetVisualizationConfig",
-    "AdaptiveCoverageScheduler",
     "GeometryAwareDeduplicator",
-    "farthest_point_order",
     "pack_geometry_epochs",
     "GeometryVisualizationManager",
 ]

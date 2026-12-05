@@ -86,16 +86,17 @@ class GeometryAwareDeduplicator:
                     ),
                     None,
                 )
-                origin = scene.lineage.source_seed_id
+                origins = set(scene.merged_source_ids) | {scene.lineage.source_seed_id}
                 if duplicate is None:
                     selected.append(scene)
-                    provenance.append([origin])
-                elif origin not in provenance[duplicate]:
-                    provenance[duplicate].append(origin)
+                    provenance.append(origins)
+                else:
+                    provenance[duplicate].update(origins)
+            start_id = len(output)
             output.extend(
                 replace(
                     scene,
-                    scene_id=len(output) + i,
+                    scene_id=start_id + i,
                     merged_source_ids=tuple(sorted(provenance[i])),
                 )
                 for i, scene in enumerate(selected)

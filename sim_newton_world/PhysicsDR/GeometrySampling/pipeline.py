@@ -12,31 +12,29 @@ import hashlib
 import json
 import math
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass, replace
-from itertools import combinations
+from itertools import product
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from sim_newton_world.PhysicsDR import QD_Sampling
 from sim_newton_world.PhysicsDR.core import (
     PLANE,
     HypothesisCodec,
     MeshCatalog,
-    SceneGraphPlan,
     SearchBounds,
     StagePlan,
     WorldHypothesis,
 )
 from sim_newton_world.PhysicsDR.simulation import BatchEvaluation
-from sim_newton_world.PhysicsDR.PoseTransfer.contacts import TopologyMesh
 from sim_newton_world.archive_compression import derive_relative_pose_edges
 from sim_newton_world.src.config import load_config
 
 from .catalog import FPSAGeometryCatalog, GeometrySampleRef, LoadedGeometrySample
-from .config import GeometryDatasetRuntimeConfig
+from .config import GeometryDatasetRuntimeConfig, _positive_int
 from .feedback import PositiveSeedPool, SeededPhysicsFeedbackEmitter
 from .models import (
     ArchiveSeed,
@@ -48,9 +46,7 @@ from .models import (
     hypothesis_from_poses,
 )
 from .scheduler import (
-    AdaptiveCoverageScheduler,
     GeometryAwareDeduplicator,
-    farthest_point_order,
     pack_geometry_epochs,
 )
 from .visualization import GeometryVisualizationManager
@@ -90,32 +86,6 @@ def _physics_snapshot(
     )
 
 
-def _archive_descriptor(
-    hypothesis: WorldHypothesis, scene_graph: SceneGraphPlan
-) -> tuple[float, ...]:
-    values: list[float] = []
-    for stage in scene_graph.stages:
-        for name in stage.unit:
-            for parent in stage.conditioned_on:
-                relative = (
-                    hypothesis.poses[name]
-                    if parent == PLANE
-                    else np.linalg.inv(hypothesis.poses[parent])
-                    @ hypothesis.poses[name]
-                )
-                values.extend((relative[:3, 3] / 0.02).tolist())
-                values.extend(
-                    (
-                        Rotation.from_matrix(relative[:3, :3]).as_rotvec()
-                        / math.radians(15.0)
-                    ).tolist()
-                )
-        for first, second in combinations(stage.unit, 2):
-            relative = np.linalg.inv(hypothesis.poses[first]) @ hypothesis.poses[second]
-            values.extend((relative[:3, 3] / 0.02).tolist())
-    return tuple(values)
-
-
 @dataclass(frozen=True)
 class GeometryPairing:
     pairing_id: str
@@ -123,7 +93,6 @@ class GeometryPairing:
     source_seed: ArchiveSeed
     base_hypothesis: WorldHypothesis
     geometry_refs: Mapping[str, GeometrySampleRef]
-    coverage_key: str
     parent_branch_id: str | None = None
 
     @property
@@ -174,7 +143,7 @@ class FinalCandidate:
 
 
 class GeometryDatasetPipeline:
-    """Generate a quality/diversity-selected, geometry-covered physics dataset."""
+    """Generate a target-sized, physics-validated geometry dataset."""
 
     def __init__(
         self,
@@ -189,6 +158,26 @@ class GeometryDatasetPipeline:
         self.runtime = GeometryDatasetRuntimeConfig.from_mapping(
             config.get("dataset_generation", {})
         )
+        self.sampling = {
+            "target_num_scenes": 1000,
+            "test_mode": False,
+            "composite_ids": None,
+            "sample_ids": {},
+            **config.get("sampling", {}),
+        }
+        unknown = set(self.sampling) - {
+            "target_num_scenes", "test_mode", "composite_ids", "sample_ids"
+        }
+        if unknown:
+            raise ValueError(f"Unknown sampling fields: {sorted(unknown)}")
+        self.test_mode = self.sampling["test_mode"]
+        if not isinstance(self.test_mode, bool):
+            raise ValueError("sampling.test_mode must be a boolean")
+        self.target_num_scenes = (
+            None if self.test_mode else _positive_int(
+                self.sampling["target_num_scenes"], "sampling.target_num_scenes"
+            )
+        )
         self.optimizer_config = optimizer_config(config.get("optimizer", {}))
         physics_path = _repository_path(
             self.repository,
@@ -200,6 +189,7 @@ class GeometryDatasetPipeline:
         physics_config = load_config(physics_path)
         physics_config.setdefault("visualization", {})["enabled"] = False
         physics_config["visualization"]["archive_heatmaps"] = False
+        print("[geometry_dataset] Initializing physics and pose transfer...", flush=True)
         self.sampler = QD_Sampling(physics_config, repository=self.repository)
         self.engine = PoseTransferEngine(
             self.sampler,
@@ -211,15 +201,7 @@ class GeometryDatasetPipeline:
         )
         self.batch_scheduler = SimulationBatchScheduler(self.sampler.evaluator)
         self.scene_graph = self.sampler.scene_graph
-        if len(self.scene_graph.stages) != 2:
-            raise ValueError(
-                "The v1 dataset controller requires exactly two SceneGraph stages"
-            )
         self.assets = self.sampler.assets
-        self.source_meshes = {
-            name: TopologyMesh.load(name, asset.source_path, asset.scale)
-            for name, asset in self.assets.items()
-        }
         geometry_config = config.get("geometry", {})
         dataset = str(geometry_config.get("dataset", "geometry_dataset"))
         raw_manifests = geometry_config.get("manifests", {})
@@ -233,46 +215,39 @@ class GeometryDatasetPipeline:
             base_assets=self.assets,
             manifest_paths=manifests,
         )
-        self.randomized_objects = tuple(manifests)
-        self.stage_focus: dict[int, str] = {}
-        for stage in self.scene_graph.stages:
-            randomized = tuple(name for name in stage.unit if name in manifests)
-            if len(randomized) != 1:
-                raise ValueError(
-                    f"{stage.name} must contain exactly one manifest-backed object; "
-                    f"got {randomized}"
-                )
-            self.stage_focus[stage.index] = randomized[0]
-        self.first_stage, self.final_stage = self.scene_graph.stages
-        self.tree_object = self.stage_focus[self.first_stage.index]
-        self.child_object = self.stage_focus[self.final_stage.index]
-        self.tree_samples = list(self.catalog.list_samples(self.tree_object))
-        self.child_samples = list(self.catalog.list_samples(self.child_object))
-        for name, attr in (
-            (self.tree_object, "tree_samples"),
-            (self.child_object, "child_samples"),
-        ):
-            ids = config.get("sampling", {}).get("sample_ids", {}).get(name)
+        unknown = set(manifests) - set(self.scene_graph.object_names)
+        if unknown:
+            raise ValueError(f"Unknown manifest objects: {sorted(unknown)}")
+        self.final_stage = self.scene_graph.stages[-1]
+        self.samples_by_object = {
+            name: list(self.catalog.list_samples(name))
+            for name in self.scene_graph.object_names
+            if name in manifests
+        }
+        selected_samples = self.sampling["sample_ids"] if self.test_mode else {}
+        unknown = set(selected_samples) - set(self.samples_by_object)
+        if unknown:
+            raise ValueError(f"Unknown sample objects: {sorted(unknown)}")
+        for name, samples in self.samples_by_object.items():
+            ids = selected_samples.get(name)
             if ids is not None:
-                available = {ref.sample_id: ref for ref in getattr(self, attr)}
-                if set(ids) - set(available):
-                    raise ValueError(
-                        f"Unknown samples for {name}: {set(ids) - set(available)}"
-                    )
-                setattr(self, attr, [available[i] for i in ids])
-        self.tree_scheduler = AdaptiveCoverageScheduler(self.tree_samples)
-        self.child_scheduler = AdaptiveCoverageScheduler(self.child_samples)
+                available = {ref.sample_id: ref for ref in samples}
+                missing = set(ids) - set(available)
+                if missing:
+                    raise ValueError(f"Unknown samples for {name}: {missing}")
+                samples = [available[i] for i in dict.fromkeys(ids)]
+                self.samples_by_object[name] = samples
+            if not samples:
+                raise ValueError(f"No geometry samples selected for {name}")
         self.identity_refs = {
             name: self.catalog.identity(name) for name in self.scene_graph.object_names
         }
-        self.references = {
-            reference.key: reference
-            for reference in (
-                *self.identity_refs.values(),
-                *self.tree_samples,
-                *self.child_samples,
-            )
-        }
+        self.references = {ref.key: ref for ref in self.identity_refs.values()}
+        self.references.update(
+            (ref.key, ref)
+            for samples in self.samples_by_object.values()
+            for ref in samples
+        )
         archive_path = _repository_path(
             self.repository,
             config.get(
@@ -285,15 +260,7 @@ class GeometryDatasetPipeline:
                 "Geometry datasets require compressed_initial_archive.json"
             )
         self.seeds = self._load_archive_seeds(archive_path)
-        self.sampling = dict(config.get("sampling", {}))
-        if self.sampling.get("strategy", "adaptive") not in ("adaptive", "exhaustive"):
-            raise ValueError("sampling.strategy must be adaptive or exhaustive")
-        budget = self.sampling.get("max_pairings")
-        if budget is not None and (
-            isinstance(budget, bool) or int(budget) != budget or budget < 1
-        ):
-            raise ValueError("sampling.max_pairings must be a positive integer")
-        selected_ids = self.sampling.get("composite_ids")
+        selected_ids = self.sampling["composite_ids"] if self.test_mode else None
         if selected_ids is not None:
             available = {seed.seed_id: seed for seed in self.seeds}
             missing = set(selected_ids) - set(available)
@@ -301,16 +268,15 @@ class GeometryDatasetPipeline:
                 raise ValueError(
                     f"Composite IDs absent from compressed archive: {sorted(missing)}"
                 )
-            self.seeds = [available[i] for i in selected_ids]
+            self.seeds = [available[i] for i in dict.fromkeys(selected_ids)]
         if not self.seeds:
             raise ValueError("No initial archive seeds were loaded")
-        self.seed_by_id = {seed.seed_id: seed for seed in self.seeds}
-        self.seed_rank = {seed.seed_id: rank for rank, seed in enumerate(self.seeds)}
         self.output = _repository_path(
             self.repository,
             output or config.get("output", "outputs/geometry_dataset/ExtractCupOnRack"),
         )
         self.raw_config.update(
+            sampling=self.sampling,
             output=str(self.output),
             optimizer={
                 **asdict(self.optimizer_config),
@@ -328,13 +294,25 @@ class GeometryDatasetPipeline:
         )
         self.rng = np.random.default_rng(self.runtime.seed)
         self.failures: list[FailureRecord] = []
-        self.stage1_branches: list[StageBranch] = []
         self.scenes: list[SceneRecord] = []
         self.qualified_scenes: list[SceneRecord] = []
         self.selection_counts = {"validated": 0, "quality_passed": 0}
-        self.combination_attempts = set()
         self.source_attempts = set()
-        self.completed_pairings: set[str] = set()
+        self.attempted_combinations: set[tuple] = set()
+        self.stage_cache: dict[str, StageBranch | None] = {}
+        self.geometry_counts: Counter[str] = Counter()
+        self.cache_hits = 0
+        self.composite_cursor = 0
+        self.combination_count = len(self.seeds) * math.prod(
+            len(samples) for samples in self.samples_by_object.values()
+        )
+        self.fallback_combinations = (
+            (seed, dict(zip(self.samples_by_object, refs)))
+            for refs in product(*self.samples_by_object.values())
+            for seed in self.seeds
+        )
+        self.exhausted = False
+        self.stop_reason = "combinations_exhausted"
         self.epoch_metrics: list[dict[str, Any]] = []
         optimization_plan = json.loads(
             self.scene_graph_path(physics_config).read_text(encoding="utf-8")
@@ -347,8 +325,11 @@ class GeometryDatasetPipeline:
             translation_scale=self.runtime.coverage.translation_scale,
             rotation_scale_deg=self.runtime.coverage.rotation_scale_deg,
         )
-        # extract source contact pairs 
-        print("Extracting source contact pairs for pose transfer")
+        # Source contacts are prepared once and reused by all sampled geometries.
+        print(
+            f"[geometry_dataset] Preparing source contacts: {len(self.seeds)} composites...",
+            flush=True,
+        )
         self.contact_cache = self._load_or_build_contact_cache()
 
     def scene_graph_path(self, physics_config: Mapping[str, Any]) -> Path:
@@ -372,16 +353,9 @@ class GeometryDatasetPipeline:
                     seed_id=int(row["composite_id"]),
                     hypothesis=hypothesis,
                     quality=float(validation["quality"]),
-                    descriptor=_archive_descriptor(hypothesis, self.scene_graph),
                 )
             )
-        if not seeds:
-            return []
-        best = int(np.argmax([seed.quality for seed in seeds]))
-        order = farthest_point_order(
-            [seed.descriptor for seed in seeds], first_index=best
-        )
-        return [seeds[index] for index in order]
+        return seeds
 
     def _write_static_manifests(self) -> None:
         manifest = self.catalog.manifest_snapshot()
@@ -517,7 +491,6 @@ class GeometryDatasetPipeline:
     def _bootstrap_epoch(
         self,
         generated: Sequence[GeneratedPairing],
-        scheduler: AdaptiveCoverageScheduler,
     ) -> list[RefinementContext]:
         if not generated:
             return []
@@ -526,14 +499,14 @@ class GeometryDatasetPipeline:
         hypotheses = [
             hypothesis for item in generated for hypothesis in item.hypotheses
         ]
+        print(
+            f"[geometry_dataset] {stage.name}: Bootstrap, {len(hypotheses)} hypotheses",
+            flush=True,
+        )
         evaluation = self.batch_scheduler.evaluate(
             hypotheses,
             phase="bootstrap",
-            max_worlds=(
-                self.runtime.batch.stage_1_max_worlds
-                if stage.index == 0
-                else self.runtime.batch.stage_2_max_worlds
-            ),
+            max_worlds=self.runtime.batch.stage_limits(stage)[1],
             simulated_objects=simulated,
             objective_objects=stage.unit,
             kinematic_objects=kinematic,
@@ -550,24 +523,25 @@ class GeometryDatasetPipeline:
             snapshots = [
                 _physics_snapshot(evaluation, index, required) for index in local
             ]
-            self.visualization.record(
-                stage_name=stage.name,
-                phase="bootstrap",
-                group_id=item.pairing.pairing_id,
-                iteration=0,
-                hypotheses=item.hypotheses,
-                meshes=self._visualization_meshes(item.pairing.geometry_refs),
-                snapshots=snapshots,
-                lineages=item.lineages,
-                simulated_objects=simulated,
-                kinematic_objects=kinematic,
-                duration=self.runtime.bootstrap_duration,
-                queue_rollout=True,
-            )
+            # Bootstrap initializes the DGE pool: visualize it as DGE round 0.
+            if self.runtime.visualization.every_dge_round:
+                self.visualization.record(
+                    stage_name=stage.name,
+                    phase="dge",
+                    group_id=item.pairing.pairing_id,
+                    iteration=0,
+                    hypotheses=item.hypotheses,
+                    meshes=self._visualization_meshes(item.pairing.geometry_refs),
+                    snapshots=snapshots,
+                    lineages=item.lineages,
+                    simulated_objects=simulated,
+                    kinematic_objects=kinematic,
+                    duration=self.runtime.bootstrap_duration,
+                    queue_rollout=True,
+                )
             positive = [
                 index for index, snapshot in enumerate(snapshots) if snapshot.positive
             ]
-            scheduler.record_attempt(pairing.coverage_key, positive=bool(positive))
             if not positive:
                 best_snapshot = max(snapshots, key=lambda value: value.quality)
                 self.failures.append(
@@ -665,8 +639,7 @@ class GeometryDatasetPipeline:
             if key != "live_entries"
         } | {"live_entries": after["live_entries"]}
 
-    def _record_generation_failure(self, pairing, scheduler, exc):
-        scheduler.record_attempt(pairing.coverage_key, positive=False)
+    def _record_generation_failure(self, pairing, exc):
         self.failures.append(
             FailureRecord(
                 phase="optimizer",
@@ -682,46 +655,53 @@ class GeometryDatasetPipeline:
         )
 
     def _run_pairings(
-        self,
-        stage: StagePlan,
-        pairings: Sequence[GeometryPairing],
-        scheduler: AdaptiveCoverageScheduler,
-    ) -> list[StageBranch]:
-        pending = [
-            pairing
-            for pairing in pairings
-            if pairing.pairing_id not in self.completed_pairings
-        ]
-        budget = self.sampling.get("max_pairings")
-        if budget is not None:
-            pending = pending[: max(0, int(budget) - len(self.completed_pairings))]
-        if not pending:
-            return []
-        max_worlds = (
-            self.runtime.batch.stage_1_max_worlds
-            if stage.index == self.first_stage.index
-            else self.runtime.batch.stage_2_max_worlds
-        )
+        self, stage: StagePlan, pairings: Sequence[GeometryPairing]
+    ) -> list[FinalCandidate]:
+        """Run uncached stage work in mixed-geometry batches."""
+        max_geometries, max_worlds = self.runtime.batch.stage_limits(stage)
         epochs = pack_geometry_epochs(
-            pending,
+            pairings,
             geometry_key=lambda value: value.geometry_group_key,
-            max_geometries=self.runtime.batch.max_geometries_per_epoch,
-            max_worlds=self.runtime.batch.max_geometries_per_epoch
-            * self.optimizer_config.hypothesis_count,
+            max_geometries=max_geometries,
+            max_worlds=max_geometries * self.optimizer_config.hypothesis_count,
             worlds_per_pairing=self.optimizer_config.hypothesis_count,
         )
-        all_branches = []
+        final_candidates = []
         for packed in epochs:
             start = time.perf_counter()
+            print(
+                f"[geometry_dataset] {stage.name}: Pose Transfer "
+                f"chunk {packed.epoch_id + 1}/{len(epochs)}, "
+                f"{len(packed.pairings)} pairings, rollout capacity={max_worlds}",
+                flush=True,
+            )
             before = self.sampler.evaluator.batch_cache_stats()
             generated, prepared = [], []
             for pairing in packed.pairings:
-                self.source_attempts.add(pairing.source_seed.seed_id)
+                # None is the cached failure result unless refinement succeeds.
+                self.stage_cache[pairing.pairing_id] = None
                 try:
                     request, references = self._prepare_pairing(pairing)
-                    prepared.append((pairing, request, references))
                 except (ValueError, RuntimeError) as exc:
-                    self._record_generation_failure(pairing, scheduler, exc)
+                    self._record_generation_failure(pairing, exc)
+                    continue
+                # Reuse the exact transfer contacts. Cached stage prefixes do not
+                # reach this loop, so their anchor figures are not rendered again.
+                if (
+                    self.runtime.visualization.enabled
+                    and self.runtime.visualization.transferred_anchors
+                ):
+                    self.visualization.record_anchors(
+                        stage_name=stage.name,
+                        group_id=pairing.pairing_id,
+                        clusters=[target.cluster for target in request.targets],
+                        source_meshes=self.engine.source_meshes,
+                        target_meshes=self._visualization_meshes(pairing.geometry_refs),
+                        reference_poses=self.contact_cache[
+                            pairing.source_seed.seed_id
+                        ].source_poses,
+                    )
+                prepared.append((pairing, request, references))
             results = self.engine.generate_stage([item[1] for item in prepared])
             for (pairing, request, references), candidates in zip(prepared, results):
                 try:
@@ -737,39 +717,13 @@ class GeometryDatasetPipeline:
                         lineages=item.lineages,
                     )
                 except ValueError as exc:
-                    self._record_generation_failure(pairing, scheduler, exc)
-                if stage.index == self.final_stage.index:
-                    self.combination_attempts.add(
-                        tuple(
-                            sorted((n, r.key) for n, r in pairing.geometry_refs.items())
-                        )
-                    )
-            before_bootstrap = self.sampler.evaluator.batch_cache_stats()
-            contexts = self._bootstrap_epoch(generated, scheduler)
-            after_bootstrap = self.sampler.evaluator.batch_cache_stats()
-            for context in contexts:
-                scheduler.record_refinement(context.generated.pairing.coverage_key)
-            before_dge = self.sampler.evaluator.batch_cache_stats()
-            branches, final_candidates = self._refine_contexts(contexts)
-            after_dge = self.sampler.evaluator.batch_cache_stats()
-            all_branches.extend(branches)
-            if stage.index == self.first_stage.index:
-                self.stage1_branches.extend(branches)
-            else:
-                self._validate_final_candidates(final_candidates)
-            after_final = self.sampler.evaluator.batch_cache_stats()
-            # Rollout replay uses a separate evaluator and is deliberately delayed
-            # until all sampling evaluations in this epoch are complete.  This
-            # preserves DGE topology-cache hits across refinement rounds.  The
-            # next epoch needs a different topology anyway, so release the large
-            # sampling batch before allocating the small replay batch.
-            if self.visualization.has_pending_rollouts:
-                self.sampler.evaluator.clear_batch_cache()
-            self.visualization.flush_rollouts()
-            self.completed_pairings.update(
-                pairing.pairing_id for pairing in packed.pairings
-            )
-            after = after_final
+                    self._record_generation_failure(pairing, exc)
+            contexts = self._bootstrap_epoch(generated)
+            branches, candidates = self._refine_contexts(contexts)
+            final_candidates.extend(candidates)
+            self.stage_cache.update((branch.branch_id, branch) for branch in branches)
+            after = self.sampler.evaluator.batch_cache_stats()
+            self._flush_rollouts()
             self.epoch_metrics.append(
                 {
                     "epoch": len(self.epoch_metrics),
@@ -782,20 +736,25 @@ class GeometryDatasetPipeline:
                     "world_limit": max_worlds,
                     "wall_seconds": time.perf_counter() - start,
                     "batch_cache": self._stats_delta(before, after),
-                    "phase_batch_cache": {
-                        "bootstrap": self._stats_delta(
-                            before_bootstrap, after_bootstrap
-                        ),
-                        "dge": self._stats_delta(before_dge, after_dge),
-                        "final_validation": self._stats_delta(after_dge, after_final),
-                    },
                 }
             )
-        return all_branches
+        return final_candidates
+
+    def _flush_rollouts(self) -> None:
+        # Replay uses a separate evaluator. Release the sampling batch first.
+        if self.visualization.has_pending_rollouts:
+            self.sampler.evaluator.clear_batch_cache()
+        self.visualization.flush_rollouts()
 
     def _validate_final_candidates(self, candidates: Sequence[FinalCandidate]) -> None:
         if not candidates:
+            print("[geometry_dataset] Final validation skipped: no candidates", flush=True)
             return
+        print(
+            f"[geometry_dataset] Final validation: {len(candidates)} candidates, "
+            f"duration={self.runtime.final_duration:g}s",
+            flush=True,
+        )
         constraints = self.scene_graph.contact_constraints(
             (*self.scene_graph.object_names, PLANE)
         )
@@ -816,6 +775,8 @@ class GeometryDatasetPipeline:
             _physics_snapshot(evaluation, index, constraints.required)
             for index in range(len(batch))
         ]
+        # Final-validation replay is independent of DGE visualization.
+        # It covers validation candidates, before deduplication.
         if self.runtime.visualization.final_validation:
             grouped: dict[tuple[tuple[str, str], ...], list[int]] = {}
             for index, candidate in enumerate(batch):
@@ -872,245 +833,174 @@ class GeometryDatasetPipeline:
                 },
             )
             self.qualified_scenes.append(scene)
-            self.tree_scheduler.record_scene(scene.geometry_keys[self.tree_object])
-            self.child_scheduler.record_scene(scene.geometry_keys[self.child_object])
             self.selection_counts["quality_passed"] += 1
 
-    def _select_scenes(self):
-        self.scenes = self.deduplicator.select(self.qualified_scenes)
-        for scheduler in (self.tree_scheduler, self.child_scheduler):
-            for record in scheduler.records.values():
-                record.final_scenes = 0
-                if record.status == "success":
-                    record.status = "attempted"
-        for scene in self.scenes:
-            self.tree_scheduler.record_scene(scene.geometry_keys[self.tree_object])
-            self.child_scheduler.record_scene(scene.geometry_keys[self.child_object])
-
-    def _base_geometry_refs(self) -> dict[str, GeometrySampleRef]:
-        return dict(self.identity_refs)
-
-    def _stage1_pairing(
-        self, sample: GeometrySampleRef, seed: ArchiveSeed
-    ) -> GeometryPairing:
-        references = self._base_geometry_refs()
-        references[self.tree_object] = sample
-        return GeometryPairing(
-            pairing_id=f"s1:{sample.key}:seed-{seed.seed_id}",
-            stage=self.first_stage,
-            source_seed=seed,
-            base_hypothesis=seed.hypothesis.copy(),
-            geometry_refs=references,
-            coverage_key=sample.key,
+    def _select_scenes(self) -> None:
+        # Target checks and sampling weights must use the deduplicated dataset.
+        self.scenes = self.deduplicator.select(self.scenes + self.qualified_scenes)
+        self.qualified_scenes.clear()
+        self.geometry_counts = Counter(
+            key for scene in self.scenes for key in scene.geometry_keys.values()
         )
 
-    def _branch_reference(self, branch: StageBranch, name: str) -> GeometrySampleRef:
-        return self.references[branch.geometry_keys[name]]
-
-    def _stage2_pairing(
-        self,
-        sample: GeometrySampleRef,
-        parent: StageBranch,
-        *,
-        coverage_key: str | None = None,
-    ) -> GeometryPairing:
-        references = {
-            name: self._branch_reference(parent, name)
-            for name in self.scene_graph.object_names
-        }
-        references[self.child_object] = sample
-        seed = self.seed_by_id[parent.source_seed_id]
-        return GeometryPairing(
-            pairing_id=f"s2:{parent.branch_id}:{sample.key}",
-            stage=self.final_stage,
-            source_seed=seed,
-            base_hypothesis=parent.hypothesis.copy(),
-            geometry_refs=references,
-            coverage_key=sample.key if coverage_key is None else coverage_key,
-            parent_branch_id=parent.lineage.hypothesis_id,
+    @staticmethod
+    def _combination_key(seed, references) -> tuple:
+        return seed.seed_id, tuple(
+            sorted((name, ref.key) for name, ref in references.items())
         )
 
-    def _branches_for_tree(self, key: str) -> list[StageBranch]:
-        return [
-            branch
-            for branch in self.stage1_branches
-            if branch.geometry_keys.get(self.tree_object) == key
-        ]
-
-    def _ordered_parent_branches(self) -> list[StageBranch]:
-        grouped = {
-            sample.key: sorted(
-                self._branches_for_tree(sample.key),
-                key=lambda branch: (
-                    self.seed_rank[branch.source_seed_id],
-                    -branch.quality,
-                    branch.branch_id,
-                ),
-            )
-            for sample in self.tree_scheduler.ordered_samples()
-        }
-        keys = sorted(
-            grouped,
-            key=lambda key: (
-                self.tree_scheduler.records[key].final_scenes,
-                self.tree_scheduler.records[key].attempts,
-                key,
-            ),
+    def _sample_batch(self) -> list[tuple[ArchiveSeed, dict[str, GeometrySampleRef]]]:
+        """Weighted geometries, cyclic composites, then a linear exhaustion scan."""
+        if self.exhausted:
+            return []
+        batch_size = max(
+            self.runtime.batch.stage_limits(stage)[0] for stage in self.scene_graph.stages
         )
-        output = []
-        depth = 0
-        while True:
-            added = False
-            for key in keys:
-                values = grouped[key]
-                if depth < len(values):
-                    output.append(values[depth])
-                    added = True
-            if not added:
+        probabilities = {}
+        for name, samples in self.samples_by_object.items():
+            weights = np.array([
+                1.0 / (1 + self.geometry_counts[ref.key]) for ref in samples
+            ])
+            probabilities[name] = weights / weights.sum()
+        batch = []
+
+        def admit(seed, references):
+            key = self._combination_key(seed, references)
+            if key not in self.attempted_combinations:
+                self.attempted_combinations.add(key)
+                self.source_attempts.add(seed.seed_id)
+                batch.append((seed, references))
+
+        for _ in range(10 * batch_size):
+            seed = self.seeds[self.composite_cursor % len(self.seeds)]
+            self.composite_cursor += 1
+            references = {
+                name: samples[self.rng.choice(len(samples), p=probabilities[name])]
+                for name, samples in self.samples_by_object.items()
+            }
+            admit(seed, references)
+            if len(batch) == batch_size:
                 break
-            depth += 1
-        return output
+        # Random repeats do not imply exhaustion. Scan the remaining product
+        # lazily so rare untried combinations are eventually reached.
+        while len(batch) < batch_size:
+            try:
+                seed, references = next(self.fallback_combinations)
+            except StopIteration:
+                self.exhausted = True
+                break
+            admit(seed, references)
+        self.exhausted |= len(self.attempted_combinations) == self.combination_count
+        return batch
 
-    def _run_stage1_coverage(self) -> None:
-        tiers = tuple(
-            min(value, len(self.seeds))
-            for value in self.runtime.coverage.tree_attempt_tiers
+    def _stage_pairing(self, stage, seed, selected, parent) -> GeometryPairing:
+        references = (
+            dict(self.identity_refs)
+            if parent is None else {
+                name: self.references[key] for name, key in parent.geometry_keys.items()
+            }
         )
-        tiers = tuple(dict.fromkeys(tiers))
-        for target in tiers:
-            pairings = []
-            for sample in self.tree_scheduler.ordered_samples():
-                if self._branches_for_tree(sample.key):
-                    continue
-                record = self.tree_scheduler.records[sample.key]
-                if record.status == "exhausted":
-                    continue
-                needed = max(0, target - record.attempts)
-                if needed == 0:
-                    continue
-                sample_offset = int(sample.sample_id or 0) % len(self.seeds)
-                ordered_seeds = self.seeds[sample_offset:] + self.seeds[:sample_offset]
-                for seed in ordered_seeds:
-                    pairing = self._stage1_pairing(sample, seed)
-                    if pairing.pairing_id in self.completed_pairings:
-                        continue
-                    pairings.append(pairing)
-                    needed -= 1
-                    if needed == 0:
-                        break
-            self._run_pairings(
-                self.first_stage,
-                pairings,
-                self.tree_scheduler,
-            )
-        for sample in self.tree_samples:
-            if not self._branches_for_tree(sample.key):
-                self.tree_scheduler.exhaust(
-                    sample.key,
-                    f"no stage-1 success after {self.tree_scheduler.records[sample.key].attempts} seeds",
-                )
+        # Geometry changes only when its object enters the plan. Condition-only
+        # objects are fixed inputs and must be installed before the first stage.
+        optimized = {name for item in self.scene_graph.stages for name in item.unit}
+        for name, ref in selected.items():
+            if name in stage.unit or name not in optimized:
+                references[name] = ref
+        parent_id = None if parent is None else parent.lineage.hypothesis_id
+        identity = json.dumps([
+            seed.seed_id, stage.index, parent_id,
+            sorted((name, ref.key) for name, ref in references.items()),
+        ])
+        pairing_id = hashlib.sha256(identity.encode()).hexdigest()
+        return GeometryPairing(
+            pairing_id=pairing_id,
+            stage=stage,
+            source_seed=seed,
+            base_hypothesis=(
+                seed.hypothesis.copy() if parent is None else parent.hypothesis.copy()
+            ),
+            geometry_refs=references,
+            parent_branch_id=parent_id,
+        )
 
-    def _run_child_coverage(self) -> None:
-        parents = self._ordered_parent_branches()
-        if not parents:
-            return
-        for target in self.runtime.coverage.child_attempt_tiers:
-            pairings = []
-            for sample in self.child_scheduler.ordered_samples():
-                record = self.child_scheduler.records[sample.key]
-                if record.status in {"success", "exhausted"}:
-                    continue
-                needed = max(0, target - record.attempts)
-                if needed == 0:
-                    continue
-                offset = int(sample.sample_id or 0) % len(parents)
-                ordered = parents[offset:] + parents[:offset]
-                for parent in ordered:
-                    pairing = self._stage2_pairing(sample, parent)
-                    if pairing.pairing_id in self.completed_pairings:
-                        continue
-                    pairings.append(pairing)
-                    needed -= 1
-                    if needed == 0:
-                        break
-            self._run_pairings(
-                self.final_stage,
-                pairings,
-                self.child_scheduler,
-            )
-        for sample in self.child_samples:
-            record = self.child_scheduler.records[sample.key]
-            if record.final_scenes == 0:
-                self.child_scheduler.exhaust(
-                    sample.key,
-                    f"no final-valid scene after {record.attempts} diverse parent branches",
+    def _generate_through_stages(self, combinations) -> list[FinalCandidate]:
+        active = [(seed, selected, None) for seed, selected in combinations]
+        for stage in self.scene_graph.stages:
+            pairings = [
+                self._stage_pairing(stage, seed, selected, parent)
+                for seed, selected, parent in active
+            ]
+            pending = {}
+            for pairing in pairings:
+                if (
+                    pairing.pairing_id in self.stage_cache
+                    or pairing.pairing_id in pending
+                ):
+                    self.cache_hits += 1
+                else:
+                    pending[pairing.pairing_id] = pairing
+            if len(pending) < len(pairings):
+                print(
+                    f"[geometry_dataset] {stage.name}: {len(pending)} new pairings, "
+                    f"{len(pairings) - len(pending)} cached/shared prefixes",
+                    flush=True,
                 )
-
-    def _cover_tree_geometries(self) -> None:
-        cup_candidates = [
-            sample
-            for sample in self.child_scheduler.ordered_samples()
-            if self.child_scheduler.records[sample.key].status == "success"
-        ]
-        if not cup_candidates:
-            cup_candidates = list(self.child_scheduler.ordered_samples())
-        for tree in self.tree_samples:
-            record = self.tree_scheduler.records[tree.key]
-            if record.status in {"success", "exhausted"}:
-                continue
-            parents = self._branches_for_tree(tree.key)
-            pairings = []
-            for parent in parents:
-                for cup in cup_candidates:
-                    pairing = self._stage2_pairing(cup, parent, coverage_key=tree.key)
-                    if pairing.pairing_id in self.completed_pairings:
-                        continue
-                    pairings.append(pairing)
-                    if len(pairings) >= 32:
-                        break
-                if len(pairings) >= 32:
-                    break
-            self._run_pairings(self.final_stage, pairings, self.tree_scheduler)
-            if self.tree_scheduler.records[tree.key].final_scenes == 0:
-                self.tree_scheduler.exhaust(
-                    tree.key,
-                    "no full-scene success after diverse child-geometry refinement",
-                )
+            candidates = self._run_pairings(stage, list(pending.values()))
+            if stage.index == self.final_stage.index:
+                return candidates
+            active = [
+                (seed, selected, self.stage_cache[pairing.pairing_id])
+                for (seed, selected, _), pairing in zip(active, pairings)
+                if self.stage_cache[pairing.pairing_id] is not None
+            ]
+            if not active:
+                break
+        return []
 
     def run(self):
         try:
-            if self.sampling.get("strategy", "adaptive") == "exhaustive":
-                parents = [
-                    self._stage1_pairing(sample, seed)
-                    for sample in self.tree_samples
-                    for seed in self.seeds
-                ]
-                self._run_pairings(
-                    self.first_stage,
-                    parents,
-                    self.tree_scheduler,
+            target = "exhaust selected inputs (test mode)" if self.test_mode else str(self.target_num_scenes)
+            print(f"[geometry_dataset] Sampling started: target={target}, output={self.output}", flush=True)
+            batch_index = 0
+            while self.test_mode or len(self.scenes) < self.target_num_scenes:
+                combinations = self._sample_batch()
+                if not combinations:
+                    break
+                batch_index += 1
+                batch_start = time.perf_counter()
+                previous_count = len(self.scenes)
+                print(
+                    f"[geometry_dataset] Batch {batch_index}: {len(combinations)} combinations, "
+                    f"dataset={previous_count}",
+                    flush=True,
                 )
-                children = [
-                    self._stage2_pairing(sample, branch)
-                    for branch in self.stage1_branches
-                    for sample in self.child_samples
-                ]
-                self._run_pairings(
-                    self.final_stage,
-                    children,
-                    self.child_scheduler,
+                candidates = self._generate_through_stages(combinations)
+                self._validate_final_candidates(candidates)
+                passed_count = len(self.qualified_scenes)
+                start = time.perf_counter()
+                self._select_scenes()
+                self.engine.timings["deduplication"] += time.perf_counter() - start
+                self._flush_rollouts()
+                print(
+                    f"[geometry_dataset] Batch {batch_index} complete: "
+                    f"quality_passed={passed_count}, dataset={len(self.scenes)} "
+                    f"(net {len(self.scenes) - previous_count:+d}), "
+                    f"combinations={len(self.attempted_combinations)}/{self.combination_count}, "
+                    f"elapsed={time.perf_counter() - batch_start:.1f}s",
+                    flush=True,
                 )
-            else:
-                self._run_stage1_coverage()
-                self._run_child_coverage()
-                self._cover_tree_geometries()
-            for scheduler in (self.tree_scheduler, self.child_scheduler):
-                for ref in scheduler.unresolved():
-                    scheduler.exhaust(ref.key, "attempt_budget_exhausted")
-            start = time.perf_counter()
-            self._select_scenes()
-            self.engine.timings["deduplication"] += time.perf_counter() - start
+            self.stop_reason = (
+                "target_reached"
+                if not self.test_mode and len(self.scenes) >= self.target_num_scenes
+                else "combinations_exhausted"
+            )
+            print(
+                f"[geometry_dataset] {self.stop_reason}: {len(self.scenes)} scenes. "
+                f"Exporting to {self.output}...",
+                flush=True,
+            )
             self._export()
+            print("[geometry_dataset] Export complete", flush=True)
             return self.output
         finally:
             try:
@@ -1150,7 +1040,7 @@ class GeometryDatasetPipeline:
             padding=sum(r["padding"] for r in records),
             validation_success_rate=self.selection_counts["quality_passed"]
             / max(1, self.selection_counts["validated"]),
-            before_deduplication=len(self.qualified_scenes),
+            before_deduplication=self.selection_counts["quality_passed"],
             after_deduplication=len(self.scenes),
         )
         metrics["batch_utilization"] = metrics["valid_slots"] / max(
@@ -1192,23 +1082,22 @@ class GeometryDatasetPipeline:
                 "after_deduplication": len(self.scenes),
             },
             "quality_threshold": self.runtime.quality_threshold,
-            "combination_attempts": len(self.combination_attempts),
-            "combination_count": len(self.tree_samples) * len(self.child_samples),
-            "successful_combinations": len(
-                {tuple(sorted(x.geometry_keys.items())) for x in self.scenes}
-            ),
-            "status": "covered"
-            if all(
-                r.final_scenes > 0
-                for scheduler in (self.tree_scheduler, self.child_scheduler)
-                for r in scheduler.records.values()
-            )
-            else "budget_exhausted",
+            "combination_attempts": len(self.attempted_combinations),
+            "combination_count": self.combination_count,
+            "successful_combinations": len({
+                (source, tuple(sorted(scene.geometry_keys.items())))
+                for scene in self.scenes for source in scene.merged_source_ids
+            }),
+            "test_mode": self.test_mode,
+            "target_num_scenes": self.target_num_scenes,
+            "status": self.stop_reason,
             "scene_count": len(self.scenes),
-            "tree": self.tree_scheduler.to_dict(),
-            "child": self.child_scheduler.to_dict(),
-            "tree_resolved": self.tree_scheduler.coverage_resolved(),
-            "child_resolved": self.child_scheduler.coverage_resolved(),
+            "stage_cache_entries": len(self.stage_cache),
+            "stage_cache_hits": self.cache_hits,
+            "geometry_counts": {
+                name: {ref.key: self.geometry_counts[ref.key] for ref in samples}
+                for name, samples in self.samples_by_object.items()
+            },
         }
         (self.output / "coverage_report.json").write_text(
             json.dumps(coverage, indent=2), encoding="utf-8"
@@ -1233,6 +1122,11 @@ class GeometryDatasetPipeline:
         if not contexts:
             return [], []
         stage = contexts[0].generated.pairing.stage
+        print(
+            f"[geometry_dataset] {stage.name}: DGE, {len(contexts)} positive contexts, "
+            f"up to {self.runtime.dge.max_rounds} rounds",
+            flush=True,
+        )
         simulated, kinematic, required, forbidden = self._stage_runtime(stage)
         count = self.runtime.dge.proposals_per_round
         slack = 1.0 + self.runtime.dge.bound_slack
@@ -1274,11 +1168,7 @@ class GeometryDatasetPipeline:
             evaluation = self.batch_scheduler.evaluate(
                 hypotheses,
                 phase="dge",
-                max_worlds=(
-                    self.runtime.batch.stage_1_max_worlds
-                    if stage.index == 0
-                    else self.runtime.batch.stage_2_max_worlds
-                ),
+                max_worlds=self.runtime.batch.stage_limits(stage)[1],
                 simulated_objects=simulated,
                 objective_objects=stage.unit,
                 kinematic_objects=kinematic,
@@ -1401,7 +1291,7 @@ class GeometryDatasetPipeline:
                 )
                 continue
             branch = StageBranch(
-                branch_id=f"stage{stage.index + 1}:{pairing.pairing_id}",
+                branch_id=pairing.pairing_id,
                 stage_index=stage.index,
                 source_seed_id=pairing.source_seed.seed_id,
                 hypothesis=context.best_hypothesis.copy(),

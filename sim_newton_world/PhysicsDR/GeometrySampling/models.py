@@ -54,7 +54,6 @@ class ArchiveSeed:
     seed_id: int
     hypothesis: WorldHypothesis
     quality: float
-    descriptor: tuple[float, ...]
 
 
 @dataclass
@@ -115,35 +114,6 @@ class FailureRecord:
     bootstrap_best: float | None = None
     dge_best: float | None = None
     detail: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass
-class CoverageRecord:
-    geometry_key: str
-    object_name: str
-    attempts: int = 0
-    positive_bootstraps: int = 0
-    refinements: int = 0
-    final_scenes: int = 0
-    status: str = "untried"
-    exhaustion_reason: str | None = None
-
-    def update_status(self) -> None:
-        if self.final_scenes > 0:
-            self.status = "success"
-        elif self.status != "exhausted" and self.positive_bootstraps > 0:
-            self.status = "positive_pending"
-        elif self.status != "exhausted" and self.attempts > 0:
-            self.status = "attempted"
-
-    def exhaust(self, reason: str) -> None:
-        if self.final_scenes:
-            raise ValueError("A successful geometry cannot be exhausted")
-        self.status = "exhausted"
-        self.exhaustion_reason = reason
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

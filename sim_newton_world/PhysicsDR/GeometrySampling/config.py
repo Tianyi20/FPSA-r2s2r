@@ -9,17 +9,27 @@ import numpy as np
 
 
 def _positive_int(value: Any, name: str) -> int:
-    if isinstance(value, bool) or int(value) != value or int(value) < 1:
+    try:
+        integer = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be a positive integer") from None
+    if isinstance(value, bool) or integer != value or integer < 1:
         raise ValueError(f"{name} must be a positive integer")
-    return int(value)
+    return integer
 
 
 @dataclass(frozen=True)
 class BatchConfig:
-    max_geometries_per_epoch: int = 8
-    stage_1_max_worlds: int = 128
-    stage_2_max_worlds: int = 128
-    final_max_worlds: int = 128
+    max_geometries_per_normal_epoch: int = 20
+    max_geometries_per_joint_epoch: int = 10
+    max_normal_worlds: int = 5120
+    max_joint_worlds: int = 2560
+    final_max_worlds: int = 2560
+
+    def stage_limits(self, stage) -> tuple[int, int]:
+        if len(stage.unit) > 1:
+            return self.max_geometries_per_joint_epoch, self.max_joint_worlds
+        return self.max_geometries_per_normal_epoch, self.max_normal_worlds
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any] | None) -> "BatchConfig":
@@ -77,8 +87,6 @@ class DGEConfig:
 
 @dataclass(frozen=True)
 class CoverageConfig:
-    tree_attempt_tiers: tuple[int, ...] = (8, 16, 35)
-    child_attempt_tiers: tuple[int, ...] = (4, 8, 16, 32)
     dedup_distance_threshold: float = 0.05
     translation_scale: float = 0.02
     rotation_scale_deg: float = 15.0
@@ -89,19 +97,7 @@ class CoverageConfig:
         unknown = set(values) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f"Unknown coverage fields: {sorted(unknown)}")
-        if "tree_attempt_tiers" in values:
-            values["tree_attempt_tiers"] = tuple(values["tree_attempt_tiers"])
-        if "child_attempt_tiers" in values:
-            values["child_attempt_tiers"] = tuple(values["child_attempt_tiers"])
         output = cls(**values)
-        for name, tiers in (
-            ("tree_attempt_tiers", output.tree_attempt_tiers),
-            ("child_attempt_tiers", output.child_attempt_tiers),
-        ):
-            if not tiers or any(_positive_int(value, name) < 1 for value in tiers):
-                raise ValueError(f"coverage.{name} must be non-empty")
-            if tuple(sorted(set(tiers))) != tiers:
-                raise ValueError(f"coverage.{name} must be strictly increasing")
         for name in (
             "dedup_distance_threshold",
             "translation_scale",
@@ -118,8 +114,8 @@ class DatasetVisualizationConfig:
     """Read-only diagnostics for every optimizer and physics hypothesis set."""
 
     enabled: bool = False
+    transferred_anchors: bool = True
     hypotheses: bool = True
-    rollouts: bool = True
     final_validation: bool = True
     every_dge_round: bool = True
     strict: bool = False

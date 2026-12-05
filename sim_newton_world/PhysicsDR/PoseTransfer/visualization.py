@@ -360,7 +360,7 @@ def render_source_contacts(
 
 def _draw_anchor_patch(
     ax,
-    mesh: TopologyMesh,
+    mesh: TopologyMesh | None,
     anchor: SurfaceAnchor,
     pose: np.ndarray,
     config: PoseTransferVisualizationConfig,
@@ -370,6 +370,17 @@ def _draw_anchor_patch(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Draw one mesh plus its region-grown patch, seed face, point, and normal."""
     _, poly_collection = _matplotlib()
+    if anchor.is_plane:
+        # Plane anchors are world-space contacts, with no mesh or face topology.
+        point = anchor.local_point
+        radius = max(anchor.patch_radius, config.contact_normal_length)
+        _draw_plane(ax, point - radius, point + radius)
+        ax.scatter(*point, color=(0.05, 0.05, 0.05), marker=marker, s=40)
+        ax.quiver(
+            *point, *(anchor.local_normal * config.contact_normal_length),
+            color=(0.05, 0.05, 0.05), linewidth=1.5,
+        )
+        return point - radius, point + radius
     _draw_mesh(
         ax,
         mesh,
@@ -513,7 +524,7 @@ def _draw_anchor_pair_world(
     ax,
     cluster: ContactCluster,
     child_mesh: TopologyMesh,
-    parent_mesh: TopologyMesh,
+    parent_mesh: TopologyMesh | None,
     child_anchor: SurfaceAnchor,
     parent_anchor: SurfaceAnchor,
     poses: Mapping[str, np.ndarray],
@@ -528,11 +539,12 @@ def _draw_anchor_pair_world(
         color=(0.95, 0.48, 0.08),
         marker="x",
     )
+    parent_pose = np.eye(4) if parent_anchor.is_plane else poses[cluster.parent]
     parent_bounds = _draw_anchor_patch(
         ax,
         parent_mesh,
         parent_anchor,
-        poses[cluster.parent],
+        parent_pose,
         config,
         color=(0.12, 0.55, 0.90),
         marker="^",
@@ -541,7 +553,7 @@ def _draw_anchor_pair_world(
         poses[cluster.child], child_anchor.local_point[None]
     )[0]
     parent_point = transform_points(
-        poses[cluster.parent], parent_anchor.local_point[None]
+        parent_pose, parent_anchor.local_point[None]
     )[0]
     ax.plot(
         [child_point[0], parent_point[0]],
@@ -584,8 +596,10 @@ def render_transferred_contact_anchors(
         target_child = source_child.transfer(
             target_meshes[cluster.child], source_meshes[cluster.child]
         )
-        target_parent = source_parent.transfer(
-            target_meshes[cluster.parent], source_meshes[cluster.parent]
+        target_parent = (
+            source_parent if source_parent.is_plane else source_parent.transfer(
+                target_meshes[cluster.parent], source_meshes[cluster.parent]
+            )
         )
         records.append(
             _anchor_transfer_record(
@@ -601,8 +615,8 @@ def render_transferred_contact_anchors(
         local_panels = (
             ("Source child", source_meshes[cluster.child], source_child, "x"),
             ("FPSA child", target_meshes[cluster.child], target_child, "x"),
-            ("Source parent", source_meshes[cluster.parent], source_parent, "^"),
-            ("FPSA parent", target_meshes[cluster.parent], target_parent, "^"),
+            ("Source parent", source_meshes.get(cluster.parent), source_parent, "^"),
+            ("FPSA parent", target_meshes.get(cluster.parent), target_parent, "^"),
         )
         for column, (label, mesh, anchor, marker) in enumerate(local_panels):
             ax = figure.add_subplot(
@@ -623,7 +637,7 @@ def render_transferred_contact_anchors(
             _set_equal_bounds(ax, *bounds, padding_fraction=0.02)
             _style_axis(
                 ax,
-                f"C{cluster.cluster_id} {label}: {mesh.name}\n"
+                f"C{cluster.cluster_id} {label}: {anchor.object_name}\n"
                 f"face={anchor.face_id}, patch={len(anchor.patch_face_ids)}",
             )
 
@@ -634,7 +648,7 @@ def render_transferred_contact_anchors(
             source_ax,
             cluster,
             source_meshes[cluster.child],
-            source_meshes[cluster.parent],
+            source_meshes.get(cluster.parent),
             source_child,
             source_parent,
             reference_poses,
@@ -653,7 +667,7 @@ def render_transferred_contact_anchors(
             target_ax,
             cluster,
             target_meshes[cluster.child],
-            target_meshes[cluster.parent],
+            target_meshes.get(cluster.parent),
             target_child,
             target_parent,
             reference_poses,
