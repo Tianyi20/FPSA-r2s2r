@@ -1,97 +1,74 @@
-"""Quality-first selection using Initial Archive's relative SE(3) metric."""
+"""Geometry-group adapter for the shared relative-pose FPS compression."""
 
 from __future__ import annotations
 import hashlib
-import math
 from collections import defaultdict
 from dataclasses import replace
 import numpy as np
-from sim_newton_world.archive_compression import relative_pose_distance
-
-
-def relative_scene_distance(
-    first, second, edges, *, translation_scale, rotation_scale_deg
-):
-    if not edges:
-        return 0.0
-    poses = np.asarray(
-        [
-            [np.linalg.inv(h.poses[a]) @ h.poses[b] for a, b in edges]
-            for h in (first, second)
-        ]
-    )
-    return float(
-        relative_pose_distance(
-            poses[:, :, :3, 3],
-            poses[:, :, :3, :3],
-            0,
-            translation_scale=translation_scale,
-            rotation_scale_rad=math.radians(rotation_scale_deg),
-        )[1]
-    )
+from sim_newton_world.PhysicsDR.archive_compression import (
+    ArchiveCompressionConfig,
+    RelativePoseEdge,
+    _farthest_point_sample,
+    _relative_poses,
+)
 
 
 def stable_scene_id(scene):
-    if scene.lineage.hypothesis_id:
-        return scene.lineage.hypothesis_id
     digest = hashlib.sha256(str(scene.lineage.source_seed_id).encode())
     for name, pose in sorted(scene.hypothesis.poses.items()):
         digest.update(name.encode())
         digest.update(np.asarray(pose, dtype=np.float64).tobytes())
-    return digest.hexdigest()
+    return scene.lineage.hypothesis_id or "", digest.hexdigest(), -scene.validation.quality
 
 
 class GeometryAwareDeduplicator:
     def __init__(
-        self, edges, *, distance_threshold, translation_scale, rotation_scale_deg
+        self, edges, *, distance_threshold, translation_scale, rotation_scale_deg,
+        max_scenes_per_geometry=5,
     ):
-        self.edges = tuple(edges)
-        self.distance_threshold = float(distance_threshold)
-        self.translation_scale = float(translation_scale)
-        self.rotation_scale_deg = float(rotation_scale_deg)
-        if (
-            self.distance_threshold < 0
-            or min(self.translation_scale, self.rotation_scale_deg) <= 0
-        ):
-            raise ValueError("Invalid diversity distance/scales")
+        self.edges = tuple(RelativePoseEdge(a, b, "geometry") for a, b in edges)
+        self.config = ArchiveCompressionConfig.from_mapping(dict(
+            size_budget=max_scenes_per_geometry,
+            distance_threshold=distance_threshold,
+            translation_scale=translation_scale,
+            rotation_scale_deg=rotation_scale_deg,
+        ))
+        self.group_reports = []
 
     @staticmethod
     def geometry_key(geometry_keys):
         return tuple(sorted(geometry_keys.items()))
 
     def select(self, scenes):
+        # Reports describe this call's incremental pool, not discarded history.
+        self.group_reports = []
         groups = defaultdict(list)
         for scene in scenes:
             if np.isfinite(scene.validation.quality):
                 groups[self.geometry_key(scene.geometry_keys)].append(scene)
         output = []
         for key in sorted(groups):
-            selected = []
-            provenance = []
-            for scene in sorted(
-                groups[key], key=lambda s: (-s.validation.quality, stable_scene_id(s))
-            ):
-                duplicate = next(
-                    (
-                        i
-                        for i, kept in enumerate(selected)
-                        if relative_scene_distance(
-                            kept.hypothesis,
-                            scene.hypothesis,
-                            self.edges,
-                            translation_scale=self.translation_scale,
-                            rotation_scale_deg=self.rotation_scale_deg,
-                        )
-                        < self.distance_threshold
-                    ),
-                    None,
-                )
-                origins = set(scene.merged_source_ids) | {scene.lineage.source_seed_id}
-                if duplicate is None:
-                    selected.append(scene)
-                    provenance.append(origins)
-                else:
-                    provenance[duplicate].update(origins)
+            candidates = sorted(groups[key], key=stable_scene_id)
+            translations, rotations = _relative_poses(
+                [scene.hypothesis.poses for scene in candidates], self.edges
+            )
+            # Source IDs can repeat; stable ranks supply FPS's deterministic tie-break.
+            fps = _farthest_point_sample(
+                translations, rotations,
+                np.asarray([scene.validation.quality for scene in candidates]),
+                np.arange(len(candidates)), self.config,
+            )
+            selected = [candidates[index] for index in fps.selected_indices]
+            provenance = [set() for _ in selected]
+            for scene, rank in zip(candidates, fps.nearest_selected_ranks):
+                provenance[rank].update(scene.merged_source_ids)
+                provenance[rank].add(scene.lineage.source_seed_id)
+            self.group_reports.append(dict(
+                geometry_keys=dict(key), input_count=len(candidates),
+                selected_count=len(selected),
+                coverage_radius=float(np.max(fps.nearest_distances)),
+                termination_reason=fps.termination_reason,
+            ))
             start_id = len(output)
             output.extend(
                 replace(

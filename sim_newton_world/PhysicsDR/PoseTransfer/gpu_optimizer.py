@@ -61,6 +61,21 @@ class SolveRequest:
         ]
 
 
+def uses_support_shortcut(request):
+    """Use the same eligibility check for batch sizing and analytic support."""
+    from .contacts import detect_planar_support
+
+    return (
+        len(request.reference_poses) == 1
+        and set(request.fixed_objects) == {PLANE}
+        and detect_planar_support(
+            [target.cluster for target in request.targets],
+            distance_tolerance=request.config.planar_coplanarity_tolerance,
+            normal_tolerance_deg=request.config.planar_normal_tolerance_deg,
+        ) is not None
+    )
+
+
 @dataclass
 class SeedRecord:
     request: SolveRequest
@@ -519,22 +534,12 @@ class BatchedHypothesisEngine:
 
     def _planar_support_iter(self, request):
         """Analytic ground support shortcut, with native GPU collision validation."""
-        from .contacts import detect_planar_support
         from .joint_optimizer import JointPoseCandidate
         from .optimizer import SelectedContact
 
-        if len(request.reference_poses) != 1 or set(request.fixed_objects) != {PLANE}:
+        if not uses_support_shortcut(request):
             return None
         config = request.config
-        if (
-            detect_planar_support(
-                [t.cluster for t in request.targets],
-                distance_tolerance=config.planar_coplanarity_tolerance,
-                normal_tolerance_deg=config.planar_normal_tolerance_deg,
-            )
-            is None
-        ):
-            return None
         name = next(iter(request.reference_poses))
         reference = request.reference_poses[name]
         pose = tensor(reference, self.device).clone()
@@ -731,7 +736,7 @@ class BatchedHypothesisEngine:
     def generate(self, request):
         return self._drive_generators([self._generate_iter(request)])[0]
 
-    def solve(self, requests):
+    def solve(self, requests, *, max_complex_requests=None):
         groups = defaultdict(list)
         output = {id(r): [] for r in requests}
         for request in requests:
@@ -755,40 +760,43 @@ class BatchedHypothesisEngine:
                     output[id(request)].append(planar)
                 else:
                     pending.append(request)
-            with self.profiler.section("seed_generation_total"):
-                generated = self._drive_generators(
-                    [self._generate_iter(r) for r in pending]
-                )
-            records = [
-                record
-                for column in itertools.zip_longest(*generated)
-                for record in column
-                if record is not None
-            ]
-            for start in range(0, len(records), self.capacity):
-                batch = records[start : start + self.capacity]
-                with self.profiler.section("joint_refinement_total"):
-                    candidates = self.refine(batch)
-                self.batch_records.append(
-                    dict(
-                        phase="refinement",
-                        valid_worlds=len(batch),
-                        capacity=len(batch),
-                        padding=0,
-                        geometry_count=len(
-                            {
-                                tuple(
-                                    r.request.geometries[n].signature
-                                    for n in self.request_layout(r.request).names
-                                )
-                                for r in batch
-                            }
-                        ),
+            # Failed analytic shortcuts must also obey the complex generation cap.
+            complex_limit = max_complex_requests or max(1, len(pending))
+            for offset in range(0, len(pending), complex_limit):
+                with self.profiler.section("seed_generation_total"):
+                    generated = self._drive_generators(
+                        [self._generate_iter(r) for r in pending[offset : offset + complex_limit]]
                     )
-                )
-                for record, candidate in zip(batch, candidates):
-                    values = output[id(record.request)]
-                    values.append(replace(candidate, candidate_id=len(values)))
+                records = [
+                    record
+                    for column in itertools.zip_longest(*generated)
+                    for record in column
+                    if record is not None
+                ]
+                for start in range(0, len(records), self.capacity):
+                    batch = records[start : start + self.capacity]
+                    with self.profiler.section("joint_refinement_total"):
+                        candidates = self.refine(batch)
+                    self.batch_records.append(
+                        dict(
+                            phase="refinement",
+                            valid_worlds=len(batch),
+                            capacity=len(batch),
+                            padding=0,
+                            geometry_count=len(
+                                {
+                                    tuple(
+                                        r.request.geometries[n].signature
+                                        for n in self.request_layout(r.request).names
+                                    )
+                                    for r in batch
+                                }
+                            ),
+                        )
+                    )
+                    for record, candidate in zip(batch, candidates):
+                        values = output[id(record.request)]
+                        values.append(replace(candidate, candidate_id=len(values)))
         for request in requests:
             for mode in request.mode_diagnostics:
                 if mode.get("backend") == "warp":
@@ -798,11 +806,21 @@ class BatchedHypothesisEngine:
                     )
         return [output[id(r)] for r in requests]
 
-    def close(self):
+    def clear_cache(self):
+        """Release reusable GPU sessions/tensors, retaining cumulative statistics."""
+        if self.sessions:
+            torch.cuda.synchronize(self.device)
+            self.retired_collision_calls += sum(s.calls for s in self.sessions.values())
+            self.retired_collision_seconds += sum(
+                a.elapsed_time(b) for s in self.sessions.values() for a, b in s.timings
+            ) / 1000
         self.sessions.clear()
         self.seed_cache.clear()
         self.scaled_cache.clear()
         self.local_cache.clear()
+
+    def close(self):
+        self.clear_cache()
 
     def report(self):
         torch.cuda.synchronize(self.device)

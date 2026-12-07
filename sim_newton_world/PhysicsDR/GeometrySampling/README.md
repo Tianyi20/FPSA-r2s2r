@@ -21,6 +21,7 @@ python -m sim_newton_world.run_geometry_dataset \
 ```yaml
 sampling:
   target_num_scenes: 1000
+  batch_size: 500  # 每轮完整组合数；独立于 Stage 内的求解小批上限
   test_mode: false
   composite_ids: null
   sample_ids: {}
@@ -53,7 +54,9 @@ python -m sim_newton_world.run_geometry_dataset \
 
 每个对象的 Geometry 按 `1 / (1 + count)` 加权随机抽取，count 来自当前去重后的 Dataset。Composite 按 archive 中的有效记录顺序循环；测试指定 composite IDs 时按指定顺序循环。随机种子由 `dataset_generation.seed` 控制。
 
-`attempted_combinations` 记录 source composite 和全部可变对象的 Geometry identity，成功及失败组合均不重复执行。每轮最多做 `10 × batch_size` 次随机提议，未填满时使用保留游标的惰性组合遍历补齐，保证接近耗尽时也能结束。
+`sampling.batch_size`（默认 500）限制每轮抽取的完整组合数；每轮完成最终验证、FPS 压缩和可视化后检查目标。Stage 内的 support / complex 小批上限只控制求解分块，不改变外层采样数量。`--smoke` 将外层采样上限也缩小为 2。
+
+`attempted_combinations` 记录 source composite 和全部可变对象的 Geometry identity，成功及失败组合均不重复执行。每轮最多做 `10 × sampling.batch_size` 次随机提议，未填满时使用保留游标的惰性组合遍历补齐，保证接近耗尽时也能结束。
 
 控制器直接循环 SceneGraph stages，支持单阶段、多阶段、每阶段多个对象及没有可变 Geometry 的阶段。没有 manifest 的对象使用 identity Geometry。`stage_cache` 记录成功分支或失败标记，按 source、stage、父分支和该阶段实际使用的 Geometry 配置复用；失败前缀直接跳过后续阶段。缓存仅在本次运行使用，不支持 checkpoint/resume。
 
@@ -64,28 +67,35 @@ python -m sim_newton_world.run_geometry_dataset \
 ```yaml
 dataset_generation:
   batch:
-    max_geometries_per_normal_epoch: 20
-    max_geometries_per_joint_epoch: 10
-    max_normal_worlds: 5120
-    max_joint_worlds: 2560
+    max_geometries_per_support_epoch: 500
+    max_geometries_per_complex_epoch: 10
+    stage_max_worlds: 2560
     final_max_worlds: 2560
 ```
 
-`len(stage.unit) == 1` 使用 normal 配置，多对象 Joint Stage 使用 joint 配置。外层完整组合 batch 上限取当前计划各阶段 Geometry 上限的最大值，各阶段再按自己的上限分批：例如一轮 20 个组合在单物体阶段最多一起执行，在 Joint Stage 拆成最多 10 个的批次。world 上限控制真实物理 rollout 的分块，不丢弃候选。
+按实际 Solver Complexity 分批：可走平面支撑 shortcut 的请求每批最多 500 个，成功时每个请求只生成 1 个 hypothesis；复杂接触生成每批最多 10 个请求，单物体复杂接触也使用这个上限。shortcut 碰撞验证失败后的复杂回退同样每批最多 10 个。`hypothesis_count: 256` 时，10 个复杂请求约对应 2560 个初始假设，过滤/去重后可能更少；复杂根阶段也使用该预算。
+
+外层完整组合 batch 上限取两种生成上限的最大值，各 Stage 内按请求的实际求解路径分批。`stage_max_worlds` 独立限制 Bootstrap/DGE 物理 rollout 的环境数，`final_max_worlds` 限制最终验证，不丢弃候选。
 
 - `optimizer.hypothesis_count`：共享 generation 预算；`optimizer.gpu_batch_size` 控制生成/碰撞/优化容量。
 - `dge`：沿用 positive seed pool、扰动、top-k 和早停。空正池失败，不回退随机位姿搜索。
 - `quality_threshold`：最终 objective 严格大于阈值，默认 0.9，同时满足 required / forbidden contacts 条件。
-- `coverage`：仅保留现有去重距离参数 `dedup_distance_threshold`、`translation_scale`、`rotation_scale_deg`，默认 0.05、0.02 m、15°；不执行独立覆盖阶段。
+- `coverage`：每个完整 Geometry identity 组合独立执行 FPS，`max_scenes_per_geometry` 默认为 5；`dedup_distance_threshold` 是覆盖半径停止阈值，默认 0.5，距离归一化尺度 `translation_scale`、`rotation_scale_deg` 默认为 0.02 m、15°；不执行独立覆盖阶段。
 - visualization 由配置或 `--no-visualization` 控制；`debug_profiling: true` 额外输出 batch/epoch/GPU 诊断。
 - `visualization.every_dge_round` 同时控制 Bootstrap（DGE iteration 0）和后续 DGE 轮次，视频和 JSON 统一保存在各 Stage 的 `dge` 目录。最终验证视频由 `final_validation` 独立控制，不再使用 `rollouts` 总开关。只录最终验证视频时设置 `final_validation: true`、`every_dge_round: false`。
 - `visualization.transferred_anchors` 独立控制源/FPSA anchor、patch、法线对照图和 JSON，复用独立 Pose Transfer 的绘图函数；位于各 Stage 的 `anchors` 目录，具体路径见可视化 manifest。`hypotheses: false` 不会关闭 anchor 图，命中阶段缓存时不重复绘制。
 
-每批将已有 Dataset 与新通过场景合并，按完整 Geometry identity 分组，沿用质量降序、稳定 ID 破同分和相对位姿距离去重。不同 Geometry identity 不相互去重；同 Geometry 可跨 composite 合并，保留累积 `merged_source_ids`。
+最终 Dataset 的静态检查使用独立的顶层 `scene_visualization`，默认关闭。开启后每批去重完成会用独立 Blender 进程渲染本批新产出且经 FPS 保留的全部 scenes，输出 `scene_visualization/batch_XXXX/`；各批 Gallery 相互独立，不重复渲染前批保留场景。独立入口可直接读取已有导出并渲染完整 Dataset，无需重新采样；参见 [独立入口、配置和 Gallery 说明](../../scene_visualization/README.md)。
+
+每批将已有 Dataset 与新通过场景合并，按完整 Geometry identity 分组，直接复用 `PhysicsDR/archive_compression.py` 中 Initial Archive 使用的 FPS 和 Relative SE(3) Distance。先选质量最高的场景，随后选离已选集合最远的场景；等距按质量和稳定场景排序破同分。同 source 的不同场景可独立参加选择，不同 Geometry identity 不相互压缩。所有输入的累积 `merged_source_ids` 及自身来源合并到最近代表。
+
+每组达到数量上限，或所有候选到最近代表的最大距离（Coverage Radius）不超过阈值时停止。上限不是配额，允许不足 5 个；达到上限时也允许半径超过阈值。候选池仅包含上批保留场景和本批新合格场景，不保留全部历史位姿。因此压缩结果和实际覆盖半径针对当前增量候选池，不保证与全部历史一次性 FPS 相同。达到每组上限可能使 Dataset target 不可达，此时仍在组合耗尽时停止。
 
 ## 产物
 
 结束后写出 `scenes.jsonl`、`failures.jsonl`、`geometry_manifest.json`、`run_config.json`、`coverage_report.json` 和 `metrics.json`。
+
+`coverage_report.json` 的 `geometry_compression` 记录 `algorithm: fps`、`candidate_scope: previous_survivors_plus_new` 和各组 `geometry_keys`、`input_count`、`selected_count`、`coverage_radius`、`termination_reason`。统计对应最近一次压缩输入，不表示历史累计覆盖半径。
 
 报告记录 test mode、有效 target（测试模式为 null）、实际数量、已尝试/总组合数、缓存命中及各对象 Geometry 在最终 Dataset 中的次数。`status` 为 `target_reached` 或 `combinations_exhausted`。组合计数包含 source composite 维度，失败组合计入已尝试数量。
 

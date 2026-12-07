@@ -10,7 +10,8 @@ geometry:
 
 sampling:
   target_num_scenes: 1000
-  test_mode: true
+  batch_size: 500 # 每轮抽取的完整组合数上限；整轮验证、FPS 压缩后检查目标，与 Stage 求解小批独立
+  test_mode: false
 
   composite_ids: [192, 2510]  # 测试时按此顺序循环；null 表示全部有效 composite
   sample_ids:
@@ -22,13 +23,12 @@ dataset_generation:
   bootstrap_duration: 1.0  # Bootstrap / DGE 每次物理评估的仿真秒数
   final_duration: 10.0  # 最终完整场景验证时长；
   quality_threshold: 0.9
-  # normal: Stage 只有一个对象；joint: Stage 同时优化多个对象
+  # Stage 内按实际求解路径分小批；不决定 sampling.batch_size
   batch:
-    max_geometries_per_normal_epoch: 20  # 单物体阶段每个生成批次的组合数上限
-    max_geometries_per_joint_epoch: 10
-    max_normal_worlds: 5120
-    max_joint_worlds: 2560
-    final_max_worlds: 2560
+    max_geometries_per_support_epoch: 500 # 平面支撑 shortcut；成功时每个组合仅 1 个 hypothesis
+    max_geometries_per_complex_epoch: 20 # 复杂接触生成；每组合使用 hypothesis_count 预算，含 shortcut 失败回退
+    stage_max_worlds: 2560 # Bootstrap/DGE 每次物理 rollout 的环境数上限，与生成批次独立
+    final_max_worlds: 1024
   dge:
     min_rounds: 1
     max_rounds: 5
@@ -40,17 +40,17 @@ dataset_generation:
     success_threshold: 0.8  # DGE 成功/中间阶段保留阈值，不代替最终 quality_threshold
     max_pool_size: 256  # 每个 context 的正质量 seed pool 上限
     proposals_per_round: 32  # 每个 active context 每轮提出的候选数
-  coverage:  # 沿用旧配置名，仅配置去重距离；没有独立 Coverage Phase
-    # deduplication
-    dedup_distance_threshold: 0.05  # 同 Geometry 的归一化相对位姿距离低于此值视为重复
+  coverage:  # 每个完整 Geometry Identity 组合独立执行 FPS；没有独立 Coverage Phase
+    max_scenes_per_geometry: 8  # 每组最多保留数量；达到上限时允许覆盖半径超过阈值
+    dedup_distance_threshold: 1.5  # 所有候选到最近代表的最大归一化距离不超过此值时提前停止
     translation_scale: 0.02  # 平移距离归一化尺度，单位 m
     rotation_scale_deg: 15.0 # 旋转距离归一化尺度，单位度
 
   visualization:
-    enabled: true          
-    transferred_anchors: true # FPSA anchor、patch、
+    enabled: false
+    transferred_anchors: false # FPSA anchor、patch、
     hypotheses: false      # raw hypotheses
-    final_validation: true # final validation rollout.mp4 and JSON；
+    final_validation: false # final validation rollout.mp4 and JSON；
     every_dge_round: false # DGE rollout video
     strict: false          
     headless: true         # offscreen rendering
@@ -60,3 +60,15 @@ dataset_generation:
     figure_dpi: 140        
     mesh_face_limit: 2000 
   # 最终验证视频是验证候选的只读重放（每个 Geometry 组一个视频），不是最终去重 Dataset 的全集。
+
+# 每批仅渲染本批新产出且经 FPS 保留的全部场景；各批 Gallery 独立，不重渲染前批场景。
+# 与 final_validation 调试视频完全独立。
+scene_visualization:
+  enabled: true # 可选依赖；关闭时不会启动或检查 Blender
+  render_modes: [edgeNormals] # 示例浅蓝细分风格 / OBJ 材质纹理；缺纹理记录在 manifest 中
+  resolution: [512, 512] # 每张图片的宽、高
+  views: [[45, 25]] # [方位角, 仰角]，单位度，Z 轴向上；所有场景使用统一取景
+  gallery: true # 各 Geometry 组合的拼图及 index.html
+  workers: 2 # 同时运行的 Blender GPU 进程数；1 为串行，均结束后才继续物理采样
+  samples: 100 # 与 BlenderToolbox demo 一致；降低可加速，但阴影噪声会增加
+  edge_normals_subdivision: 2 # 复现示例的二级细分，仅渲染副本；0 用于检查原始几何

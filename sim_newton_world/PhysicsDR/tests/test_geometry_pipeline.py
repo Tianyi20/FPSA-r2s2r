@@ -21,6 +21,7 @@ from sim_newton_world.PhysicsDR.GeometrySampling.pipeline import (
     EvaluatedCandidate,
 )
 from sim_newton_world.PhysicsDR.GeometrySampling.config import (
+    CoverageConfig,
     GeometryDatasetRuntimeConfig,
 )
 from sim_newton_world.PhysicsDR.GeometrySampling.feedback import PositiveSeedPool
@@ -31,6 +32,13 @@ def snapshot(q):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_group_budget_configuration(self):
+        self.assertEqual(CoverageConfig.from_mapping({}).max_scenes_per_geometry, 5)
+        self.assertEqual(CoverageConfig.from_mapping({}).dedup_distance_threshold, 0.5)
+        for value in (0, -1, True, 1.5, None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'positive integer'):
+                CoverageConfig.from_mapping({'max_scenes_per_geometry': value})
+
     def scene(self, source, quality, offset=0, geometry="sample1"):
         h = WorldHypothesis({"a": np.eye(4), "b": np.eye(4)})
         h.poses["b"][0, 3] = offset
@@ -42,13 +50,10 @@ class SelectionTests(unittest.TestCase):
             snapshot(quality),
         )
 
-    def selector(self):
-        return GeometryAwareDeduplicator(
-            [("a", "b")],
-            distance_threshold=0.05,
-            translation_scale=0.02,
-            rotation_scale_deg=15,
-        )
+    def selector(self, **overrides):
+        settings = dict(distance_threshold=0.05, translation_scale=0.02, rotation_scale_deg=15)
+        settings.update(overrides)
+        return GeometryAwareDeduplicator([("a", "b")], **settings)
 
     def test_quality_boundary_and_constraints(self):
         for q in (0.9, float("nan"), float("inf"), 0):
@@ -81,7 +86,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(a[0].merged_source_ids, (192, 2510))
         self.assertEqual(self.selector().select([]), [])
 
-    def test_global_rigid_transform_invariance_and_unbounded_count(self):
+    def test_global_rigid_transform_invariance_and_count_limit(self):
         first = self.scene(1, 0.99)
         other = self.scene(2, 0.98)
         transform = np.eye(4)
@@ -97,8 +102,75 @@ class SelectionTests(unittest.TestCase):
                     [self.scene(i, 0.99, i * 0.1) for i in range(50)]
                 )
             ),
-            50,
+            5,
         )
+
+    def test_fps_prefers_distant_pose_and_matches_shared_core(self):
+        from sim_newton_world.PhysicsDR.archive_compression import (
+            _farthest_point_sample, _relative_poses,
+        )
+        from sim_newton_world.PhysicsDR.GeometrySampling.selection import stable_scene_id
+        candidates = [self.scene(1, 1.0), self.scene(2, 0.99, 0.001),
+                      self.scene(3, 0.98, 0.002), self.scene(4, 0.91, 0.1)]
+        selector = self.selector(max_scenes_per_geometry=2, distance_threshold=0.01)
+        selected = selector.select(candidates)
+        self.assertEqual([s.lineage.source_seed_id for s in selected], [1, 4])
+        ordered = sorted(candidates, key=stable_scene_id)
+        t, r = _relative_poses([s.hypothesis.poses for s in ordered], selector.edges)
+        fps = _farthest_point_sample(t, r, np.array([s.validation.quality for s in ordered]),
+                                    np.arange(len(ordered)), selector.config)
+        self.assertEqual([s.lineage.source_seed_id for s in selected],
+                         [ordered[i].lineage.source_seed_id for i in fps.selected_indices])
+        report = selector.group_reports[0]
+        self.assertEqual((report['input_count'], report['selected_count']), (4, 2))
+        self.assertAlmostEqual(report['coverage_radius'], 0.1)
+        self.assertEqual(report['termination_reason'], 'budget')
+
+    def test_threshold_is_coverage_radius_including_boundary(self):
+        selector = self.selector(distance_threshold=0.5)
+        selected = selector.select([self.scene(1, 0.99), self.scene(2, 0.98, 0.01)])
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0].merged_source_ids, (1, 2))
+        self.assertAlmostEqual(selector.group_reports[0]['coverage_radius'], 0.5)
+        self.assertEqual(selector.group_reports[0]['termination_reason'], 'distance_threshold')
+
+    def test_nearest_representative_and_incremental_provenance(self):
+        selector = self.selector(max_scenes_per_geometry=2)
+        first = selector.select([self.scene(1, 0.99), self.scene(2, 0.98, 0.1),
+            replace(self.scene(3, 0.97, 0.09), merged_source_ids=(10, 11))])
+        self.assertEqual(first[0].merged_source_ids, (1,))
+        self.assertEqual(first[1].merged_source_ids, (2, 3, 10, 11))
+        second = selector.select(first + [self.scene(4, 1.0, 0.12)])
+        self.assertEqual(second[0].merged_source_ids, (2, 3, 4, 10, 11))
+        self.assertEqual(second[1].merged_source_ids, (1,))
+        self.assertEqual(selector.group_reports[0]['input_count'], 3)
+        self.assertAlmostEqual(selector.group_reports[0]['coverage_radius'], 1.0)
+
+    def test_group_caps_and_repeated_source_ids_are_deterministic(self):
+        candidates = [self.scene(7, 0.99, i * 0.1, geometry=geometry)
+                      for geometry in ('sample1', 'sample2') for i in range(12)]
+        selector = self.selector()
+        selected = selector.select(candidates)
+        self.assertEqual(len(selected), 10)
+        self.assertTrue(all(g['selected_count'] == 5 for g in selector.group_reports))
+        rng = np.random.default_rng(42)
+        for _ in range(4):
+            rng.shuffle(candidates)
+            self.assertEqual([s.to_dict() for s in selector.select(candidates)],
+                             [s.to_dict() for s in selected])
+
+    def test_empty_identical_and_no_edges(self):
+        selector = self.selector()
+        self.assertEqual(len(selector.select([self.scene(1, 0.99), self.scene(2, 0.98)])), 1)
+        self.assertEqual(selector.group_reports[0]['coverage_radius'], 0)
+        self.assertEqual(selector.select([]), [])
+        self.assertEqual(selector.group_reports, [])
+        self.assertEqual(selector.select([self.scene(1, float('nan'))]), [])
+        selector = GeometryAwareDeduplicator([], distance_threshold=0.5,
+            translation_scale=0.02, rotation_scale_deg=15)
+        selected = selector.select([self.scene(1, 0.99), self.scene(2, 0.98, 0.1)])
+        self.assertEqual(selected[0].merged_source_ids, (1, 2))
+        self.assertEqual(selector.group_reports[0]['termination_reason'], 'no_relative_pose_edges')
 
 
 class DGETests(unittest.TestCase):
@@ -186,13 +258,13 @@ class AdaptiveAdmissionTests(unittest.TestCase):
         w.epoch_metrics = []
         w.sampler = SimpleNamespace(evaluator=SimpleNamespace(
             batch_cache_stats=lambda: {"live_entries": 0}))
-        w.engine = SimpleNamespace(generate_stage=lambda requests: [[] for _ in requests])
+        w.engine = SimpleNamespace(generate_stage=lambda requests, **kwargs: [[] for _ in requests])
         w.visualization = SimpleNamespace(record=lambda **kw: None,
             has_pending_rollouts=False, flush_rollouts=lambda: None)
         w._visualization_meshes = lambda refs: {}
         pairs = [SimpleNamespace(pairing_id=str(i), geometry_group_key=str(i),
             geometry_refs={}, source_seed=SimpleNamespace(seed_id=i)) for i in (192, 2510)]
-        w._prepare_pairing = lambda p: (p, {})
+        w._prepare_pairing = lambda p: (SimpleNamespace(reference_poses={}, fixed_objects={}), {})
         w._generated_pairing = lambda p,c,r: SimpleNamespace(pairing=p, hypotheses=[], lineages=[])
         contexts = [SimpleNamespace(generated=SimpleNamespace(pairing=p)) for p in pairs]
         w._bootstrap_epoch = lambda generated: contexts

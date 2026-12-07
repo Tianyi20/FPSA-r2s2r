@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from sim_newton_world.archive_compression import (
+from sim_newton_world.PhysicsDR.archive_compression import (
     ArchiveCompressionConfig,
     compress_initial_archive,
     derive_relative_pose_edges,
@@ -66,6 +68,13 @@ def _write_inputs(
 
 
 class ArchiveCompressionTests(unittest.TestCase):
+    def test_compression_import_does_not_load_simulation(self) -> None:
+        result = subprocess.run([sys.executable, '-c',
+            'import sys; import sim_newton_world.PhysicsDR.archive_compression; '
+            'assert not {"warp", "newton", "torch"} & sys.modules.keys()'],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_config_defaults_and_validation(self) -> None:
         config = ArchiveCompressionConfig.from_mapping({})
         self.assertFalse(config.enabled)

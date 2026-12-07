@@ -15,8 +15,8 @@ sim_newton_world/
 ├── run_contact_pose_transfer.py
 ├── run_geometry_dataset.py
 ├── run_initial_archive.py
-├── archive_compression.py
 └── PhysicsDR/
+    ├── archive_compression.py
     ├── configs/
     │   ├── Config_InitialArchive.yaml
     │   ├── Config_PoseTransferShared.yaml

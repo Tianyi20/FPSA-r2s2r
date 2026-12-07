@@ -20,16 +20,10 @@ def _positive_int(value: Any, name: str) -> int:
 
 @dataclass(frozen=True)
 class BatchConfig:
-    max_geometries_per_normal_epoch: int = 20
-    max_geometries_per_joint_epoch: int = 10
-    max_normal_worlds: int = 5120
-    max_joint_worlds: int = 2560
+    max_geometries_per_support_epoch: int = 500
+    max_geometries_per_complex_epoch: int = 10
+    stage_max_worlds: int = 2560
     final_max_worlds: int = 2560
-
-    def stage_limits(self, stage) -> tuple[int, int]:
-        if len(stage.unit) > 1:
-            return self.max_geometries_per_joint_epoch, self.max_joint_worlds
-        return self.max_geometries_per_normal_epoch, self.max_normal_worlds
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any] | None) -> "BatchConfig":
@@ -87,7 +81,8 @@ class DGEConfig:
 
 @dataclass(frozen=True)
 class CoverageConfig:
-    dedup_distance_threshold: float = 0.05
+    max_scenes_per_geometry: int = 5
+    dedup_distance_threshold: float = 0.5
     translation_scale: float = 0.02
     rotation_scale_deg: float = 15.0
 
@@ -98,6 +93,8 @@ class CoverageConfig:
         if unknown:
             raise ValueError(f"Unknown coverage fields: {sorted(unknown)}")
         output = cls(**values)
+        if type(output.max_scenes_per_geometry) is not int or output.max_scenes_per_geometry < 1:
+            raise ValueError("coverage.max_scenes_per_geometry must be a positive integer")
         for name in (
             "dedup_distance_threshold",
             "translation_scale",

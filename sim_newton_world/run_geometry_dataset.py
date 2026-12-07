@@ -52,15 +52,16 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
     if args.test_mode is not None:
         sampling['test_mode'] = args.test_mode
     if args.no_visualization:
+        values.setdefault('scene_visualization', {})['enabled'] = False
         generation.setdefault('visualization', {})['enabled'] = False
     if args.smoke:
+        sampling["batch_size"] = 2
         values.setdefault("optimizer", {})["hypothesis_count"] = 4
         generation.setdefault("batch", {}).update(
             {
-                "max_geometries_per_normal_epoch": 2,
-                "max_geometries_per_joint_epoch": 2,
-                "max_normal_worlds": 32,
-                "max_joint_worlds": 32,
+                "max_geometries_per_support_epoch": 2,
+                "max_geometries_per_complex_epoch": 2,
+                "stage_max_worlds": 32,
                 "final_max_worlds": 32,
             }
         )
@@ -89,4 +90,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

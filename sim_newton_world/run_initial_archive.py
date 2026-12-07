@@ -12,7 +12,7 @@ if str(REPOSITORY) not in sys.path:
     sys.path.insert(0, str(REPOSITORY))
 
 from sim_newton_world.PhysicsDR import QD_Sampling  # noqa: E402
-from sim_newton_world.archive_compression import (  # noqa: E402
+from sim_newton_world.PhysicsDR.archive_compression import (  # noqa: E402
     ArchiveCompressionConfig,
     compress_initial_archive,
 )
@@ -58,6 +58,7 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
     if args.no_validation:
         config["validation"]["enabled"] = False
     if args.no_visualization:
+        config.setdefault("scene_visualization", {})["enabled"] = False
         config["visualization"]["enabled"] = False
         config["visualization"]["archive_heatmaps"] = False
         config["visualization"]["quality_landscape"] = False
@@ -124,6 +125,15 @@ def main() -> None:
                 f"{compression.report['final_covering_radius']:.6g})"
             )
             print(f"Compressed archive written to: {compression.compressed_path}")
+            if config.get("scene_visualization", {}).get("enabled", False):
+                from sim_newton_world.scene_visualization import (
+                    SceneVisualizationConfig, load_export, render_scenes,
+                )
+
+                records, _ = load_export(compression.compressed_path)
+                sampler.evaluator.release_gpu_memory()
+                render_scenes(records, output_dir / "scene_visualization",
+                              SceneVisualizationConfig.from_mapping(config["scene_visualization"]))
 
 
 if __name__ == "__main__":

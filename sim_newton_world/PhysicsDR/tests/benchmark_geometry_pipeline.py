@@ -44,8 +44,8 @@ def main():
                 w.runtime = replace(
                     w.runtime,
                     batch=replace(w.runtime.batch,
-                        max_geometries_per_normal_epoch=capacity,
-                        max_geometries_per_joint_epoch=capacity),
+                        max_geometries_per_support_epoch=capacity,
+                        max_geometries_per_complex_epoch=capacity),
                 )
                 w.stage_cache.clear()
                 w.cache_hits = 0

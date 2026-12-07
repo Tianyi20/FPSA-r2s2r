@@ -658,11 +658,8 @@ class PoseTransferEngine:
 
     def stage_request(self, stage, source, base, loaded):
         """Build the same mandatory/optional joint request as standalone transfer."""
-        config = (
-            self.config
-            if stage.index
-            else replace(self.config, hypothesis_count=self.parent_hypothesis_count)
-        )
+        # Analytic support returns one candidate; complex roots use the full budget.
+        config = self.config
         meshes = {name: item.topology_mesh for name, item in loaded.items()}
         targets = []
         for name in stage.unit:
@@ -726,9 +723,9 @@ class PoseTransferEngine:
         )
         return request, references
 
-    def generate_stage(self, requests):
+    def generate_stage(self, requests, *, max_complex_requests=None):
         start = time.perf_counter()
-        results = self.gpu.solve(requests)
+        results = self.gpu.solve(requests, max_complex_requests=max_complex_requests)
         self.timings["hypothesis_generation"] += time.perf_counter() - start
         return [
             filter_and_deduplicate_joint(result, request.config)

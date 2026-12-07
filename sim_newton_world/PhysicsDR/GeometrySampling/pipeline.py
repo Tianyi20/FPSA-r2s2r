@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+from tqdm.auto import tqdm
 
 from sim_newton_world.PhysicsDR import QD_Sampling
 from sim_newton_world.PhysicsDR.core import (
@@ -30,7 +31,7 @@ from sim_newton_world.PhysicsDR.core import (
     WorldHypothesis,
 )
 from sim_newton_world.PhysicsDR.simulation import BatchEvaluation
-from sim_newton_world.archive_compression import derive_relative_pose_edges
+from sim_newton_world.PhysicsDR.archive_compression import derive_relative_pose_edges
 from sim_newton_world.src.config import load_config
 
 from .catalog import FPSAGeometryCatalog, GeometrySampleRef, LoadedGeometrySample
@@ -47,11 +48,11 @@ from .models import (
 )
 from .scheduler import (
     GeometryAwareDeduplicator,
-    pack_geometry_epochs,
 )
 from .visualization import GeometryVisualizationManager
 from .selection import passes_quality
 from ..PoseTransfer.engine import PoseTransferEngine
+from ..PoseTransfer.gpu_optimizer import uses_support_shortcut
 from ..PoseTransfer.config import optimizer_config
 from ..batch_scheduler import SimulationBatchScheduler
 
@@ -160,16 +161,20 @@ class GeometryDatasetPipeline:
         )
         self.sampling = {
             "target_num_scenes": 1000,
+            "batch_size": 500,
             "test_mode": False,
             "composite_ids": None,
             "sample_ids": {},
             **config.get("sampling", {}),
         }
         unknown = set(self.sampling) - {
-            "target_num_scenes", "test_mode", "composite_ids", "sample_ids"
+            "target_num_scenes", "batch_size", "test_mode", "composite_ids", "sample_ids"
         }
         if unknown:
             raise ValueError(f"Unknown sampling fields: {sorted(unknown)}")
+        self.sampling_batch_size = _positive_int(
+            self.sampling["batch_size"], "sampling.batch_size"
+        )
         self.test_mode = self.sampling["test_mode"]
         if not isinstance(self.test_mode, bool):
             raise ValueError("sampling.test_mode must be a boolean")
@@ -189,7 +194,7 @@ class GeometryDatasetPipeline:
         physics_config = load_config(physics_path)
         physics_config.setdefault("visualization", {})["enabled"] = False
         physics_config["visualization"]["archive_heatmaps"] = False
-        print("[geometry_dataset] Initializing physics and pose transfer...", flush=True)
+        tqdm.write("[geometry_dataset] Initializing physics and pose transfer...")
         self.sampler = QD_Sampling(physics_config, repository=self.repository)
         self.engine = PoseTransferEngine(
             self.sampler,
@@ -321,14 +326,14 @@ class GeometryDatasetPipeline:
         edges = [(edge.source, edge.target) for edge in pose_edges]
         self.deduplicator = GeometryAwareDeduplicator(
             edges,
+            max_scenes_per_geometry=self.runtime.coverage.max_scenes_per_geometry,
             distance_threshold=self.runtime.coverage.dedup_distance_threshold,
             translation_scale=self.runtime.coverage.translation_scale,
             rotation_scale_deg=self.runtime.coverage.rotation_scale_deg,
         )
         # Source contacts are prepared once and reused by all sampled geometries.
-        print(
+        tqdm.write(
             f"[geometry_dataset] Preparing source contacts: {len(self.seeds)} composites...",
-            flush=True,
         )
         self.contact_cache = self._load_or_build_contact_cache()
 
@@ -358,6 +363,11 @@ class GeometryDatasetPipeline:
         return seeds
 
     def _write_static_manifests(self) -> None:
+        from sim_newton_world.scene_visualization import visual_assets
+
+        (self.output / "visual_assets.json").write_text(
+            json.dumps(visual_assets(self.assets), indent=2), encoding="utf-8"
+        )
         manifest = self.catalog.manifest_snapshot()
         (self.output / "geometry_manifest.json").write_text(
             json.dumps(manifest, indent=2), encoding="utf-8"
@@ -499,14 +509,14 @@ class GeometryDatasetPipeline:
         hypotheses = [
             hypothesis for item in generated for hypothesis in item.hypotheses
         ]
-        print(
+        tqdm.write(
             f"[geometry_dataset] {stage.name}: Bootstrap, {len(hypotheses)} hypotheses",
-            flush=True,
         )
         evaluation = self.batch_scheduler.evaluate(
             hypotheses,
             phase="bootstrap",
-            max_worlds=self.runtime.batch.stage_limits(stage)[1],
+            progress_desc=f"{stage.name} Bootstrap simulation",
+            max_worlds=self.runtime.batch.stage_max_worlds,
             simulated_objects=simulated,
             objective_objects=stage.unit,
             kinematic_objects=kinematic,
@@ -658,35 +668,46 @@ class GeometryDatasetPipeline:
         self, stage: StagePlan, pairings: Sequence[GeometryPairing]
     ) -> list[FinalCandidate]:
         """Run uncached stage work in mixed-geometry batches."""
-        max_geometries, max_worlds = self.runtime.batch.stage_limits(stage)
-        epochs = pack_geometry_epochs(
-            pairings,
-            geometry_key=lambda value: value.geometry_group_key,
-            max_geometries=max_geometries,
-            max_worlds=max_geometries * self.optimizer_config.hypothesis_count,
-            worlds_per_pairing=self.optimizer_config.hypothesis_count,
-        )
+        limits = self.runtime.batch
+        max_worlds = limits.stage_max_worlds
+        groups = {"support": [], "complex": []}
+        for pairing in pairings:
+            # None remains the cached failure marker unless refinement succeeds.
+            self.stage_cache[pairing.pairing_id] = None
+            try:
+                request, references = self._prepare_pairing(pairing)
+            except (ValueError, RuntimeError) as exc:
+                self._record_generation_failure(pairing, exc)
+                continue
+            solver = "support" if uses_support_shortcut(request) else "complex"
+            groups[solver].append((pairing, request, references))
+        epochs = [
+            (solver, group[start : start + capacity])
+            for solver, capacity in (
+                ("support", limits.max_geometries_per_support_epoch),
+                ("complex", limits.max_geometries_per_complex_epoch),
+            )
+            for group in (groups[solver],)
+            for start in range(0, len(group), capacity)
+        ]
         final_candidates = []
-        for packed in epochs:
+        # These are solver chunks after cache reuse, not the outer sampling batch.
+        for epoch_index, (solver, prepared) in enumerate(tqdm(
+            epochs,
+            desc=f"{stage.name} solver chunks",
+            unit="batch",
+            dynamic_ncols=True,
+            disable=None,
+        )):
             start = time.perf_counter()
-            print(
-                f"[geometry_dataset] {stage.name}: Pose Transfer "
-                f"chunk {packed.epoch_id + 1}/{len(epochs)}, "
-                f"{len(packed.pairings)} pairings, rollout capacity={max_worlds}",
-                flush=True,
+            tqdm.write(
+                f"[geometry_dataset] {stage.name}: Pose Transfer {solver} "
+                f"chunk {epoch_index + 1}/{len(epochs)}, "
+                f"{len(prepared)} pairings, rollout capacity={max_worlds}",
             )
             before = self.sampler.evaluator.batch_cache_stats()
-            generated, prepared = [], []
-            for pairing in packed.pairings:
-                # None is the cached failure result unless refinement succeeds.
-                self.stage_cache[pairing.pairing_id] = None
-                try:
-                    request, references = self._prepare_pairing(pairing)
-                except (ValueError, RuntimeError) as exc:
-                    self._record_generation_failure(pairing, exc)
-                    continue
-                # Reuse the exact transfer contacts. Cached stage prefixes do not
-                # reach this loop, so their anchor figures are not rendered again.
+            generated = []
+            for pairing, request, references in prepared:
                 if (
                     self.runtime.visualization.enabled
                     and self.runtime.visualization.transferred_anchors
@@ -701,8 +722,10 @@ class GeometryDatasetPipeline:
                             pairing.source_seed.seed_id
                         ].source_poses,
                     )
-                prepared.append((pairing, request, references))
-            results = self.engine.generate_stage([item[1] for item in prepared])
+            results = self.engine.generate_stage(
+                [item[1] for item in prepared],
+                max_complex_requests=limits.max_geometries_per_complex_epoch,
+            )
             for (pairing, request, references), candidates in zip(prepared, results):
                 try:
                     item = self._generated_pairing(pairing, candidates, references)
@@ -728,8 +751,9 @@ class GeometryDatasetPipeline:
                 {
                     "epoch": len(self.epoch_metrics),
                     "stage": stage.name,
-                    "geometry_count": len(packed.geometry_keys),
-                    "pairing_count": len(packed.pairings),
+                    "solver": solver,
+                    "geometry_count": len({item[0].geometry_group_key for item in prepared}),
+                    "pairing_count": len(prepared),
                     "optimizer_success_count": len(generated),
                     "positive_branch_count": len(contexts),
                     "refined_success_count": len(branches),
@@ -748,12 +772,11 @@ class GeometryDatasetPipeline:
 
     def _validate_final_candidates(self, candidates: Sequence[FinalCandidate]) -> None:
         if not candidates:
-            print("[geometry_dataset] Final validation skipped: no candidates", flush=True)
+            tqdm.write("[geometry_dataset] Final validation skipped: no candidates")
             return
-        print(
+        tqdm.write(
             f"[geometry_dataset] Final validation: {len(candidates)} candidates, "
             f"duration={self.runtime.final_duration:g}s",
-            flush=True,
         )
         constraints = self.scene_graph.contact_constraints(
             (*self.scene_graph.object_names, PLANE)
@@ -835,13 +858,38 @@ class GeometryDatasetPipeline:
             self.qualified_scenes.append(scene)
             self.selection_counts["quality_passed"] += 1
 
-    def _select_scenes(self) -> None:
+    def _select_scenes(self) -> list[SceneRecord]:
         # Target checks and sampling weights must use the deduplicated dataset.
+        input_count = len(self.scenes) + len(self.qualified_scenes)
+        # FPS replaces record metadata but preserves each hypothesis object.
+        batch_hypotheses = {id(scene.hypothesis) for scene in self.qualified_scenes}
         self.scenes = self.deduplicator.select(self.scenes + self.qualified_scenes)
+        batch_scenes = [scene for scene in self.scenes if id(scene.hypothesis) in batch_hypotheses]
         self.qualified_scenes.clear()
+        tqdm.write(f"[geometry_dataset] FPS compression: {input_count} → {len(self.scenes)} scenes, "
+        )
         self.geometry_counts = Counter(
             key for scene in self.scenes for key in scene.geometry_keys.values()
         )
+        return batch_scenes
+
+    def _visualize_scenes(self, batch_index, batch_scenes):
+        settings = self.raw_config.get("scene_visualization", {})
+        if not settings.get("enabled", False):
+            return
+        from sim_newton_world.scene_visualization import (
+            SceneVisualizationConfig, render_scenes, scene_records, visual_assets,
+        )
+
+        # Each batch gallery contains only its own retained outputs.
+        records = scene_records([scene.to_dict() for scene in batch_scenes],
+                                visual_assets(self.assets), self.catalog.manifest_snapshot())
+        # Collision sessions also retain Newton batches; release their references
+        # before returning allocator caches to the driver for Blender.
+        self.engine.gpu.clear_cache()
+        self.sampler.evaluator.release_gpu_memory()
+        render_scenes(records, self.output / "scene_visualization" / f"batch_{batch_index:04d}",
+                      SceneVisualizationConfig.from_mapping(settings))
 
     @staticmethod
     def _combination_key(seed, references) -> tuple:
@@ -853,9 +901,8 @@ class GeometryDatasetPipeline:
         """Weighted geometries, cyclic composites, then a linear exhaustion scan."""
         if self.exhausted:
             return []
-        batch_size = max(
-            self.runtime.batch.stage_limits(stage)[0] for stage in self.scene_graph.stages
-        )
+        # One outer batch completes validation and FPS before sampling again.
+        batch_size = self.sampling_batch_size
         probabilities = {}
         for name, samples in self.samples_by_object.items():
             weights = np.array([
@@ -940,10 +987,9 @@ class GeometryDatasetPipeline:
                 else:
                     pending[pairing.pairing_id] = pairing
             if len(pending) < len(pairings):
-                print(
+                tqdm.write(
                     f"[geometry_dataset] {stage.name}: {len(pending)} new pairings, "
                     f"{len(pairings) - len(pending)} cached/shared prefixes",
-                    flush=True,
                 )
             candidates = self._run_pairings(stage, list(pending.values()))
             if stage.index == self.final_stage.index:
@@ -960,7 +1006,7 @@ class GeometryDatasetPipeline:
     def run(self):
         try:
             target = "exhaust selected inputs (test mode)" if self.test_mode else str(self.target_num_scenes)
-            print(f"[geometry_dataset] Sampling started: target={target}, output={self.output}", flush=True)
+            tqdm.write(f"[geometry_dataset] Sampling started: target={target}, output={self.output}")
             batch_index = 0
             while self.test_mode or len(self.scenes) < self.target_num_scenes:
                 combinations = self._sample_batch()
@@ -969,38 +1015,36 @@ class GeometryDatasetPipeline:
                 batch_index += 1
                 batch_start = time.perf_counter()
                 previous_count = len(self.scenes)
-                print(
+                tqdm.write(
                     f"[geometry_dataset] Batch {batch_index}: {len(combinations)} combinations, "
                     f"dataset={previous_count}",
-                    flush=True,
                 )
                 candidates = self._generate_through_stages(combinations)
                 self._validate_final_candidates(candidates)
                 passed_count = len(self.qualified_scenes)
                 start = time.perf_counter()
-                self._select_scenes()
+                batch_scenes = self._select_scenes()
                 self.engine.timings["deduplication"] += time.perf_counter() - start
                 self._flush_rollouts()
-                print(
+                self._visualize_scenes(batch_index, batch_scenes)
+                tqdm.write(
                     f"[geometry_dataset] Batch {batch_index} complete: "
                     f"quality_passed={passed_count}, dataset={len(self.scenes)} "
                     f"(net {len(self.scenes) - previous_count:+d}), "
                     f"combinations={len(self.attempted_combinations)}/{self.combination_count}, "
                     f"elapsed={time.perf_counter() - batch_start:.1f}s",
-                    flush=True,
                 )
             self.stop_reason = (
                 "target_reached"
                 if not self.test_mode and len(self.scenes) >= self.target_num_scenes
                 else "combinations_exhausted"
             )
-            print(
+            tqdm.write(
                 f"[geometry_dataset] {self.stop_reason}: {len(self.scenes)} scenes. "
                 f"Exporting to {self.output}...",
-                flush=True,
             )
             self._export()
-            print("[geometry_dataset] Export complete", flush=True)
+            tqdm.write("[geometry_dataset] Export complete")
             return self.output
         finally:
             try:
@@ -1092,6 +1136,11 @@ class GeometryDatasetPipeline:
             "target_num_scenes": self.target_num_scenes,
             "status": self.stop_reason,
             "scene_count": len(self.scenes),
+            "geometry_compression": {
+                "algorithm": "fps",
+                "candidate_scope": "previous_survivors_plus_new",
+                "groups": self.deduplicator.group_reports,
+            },
             "stage_cache_entries": len(self.stage_cache),
             "stage_cache_hits": self.cache_hits,
             "geometry_counts": {
@@ -1122,10 +1171,9 @@ class GeometryDatasetPipeline:
         if not contexts:
             return [], []
         stage = contexts[0].generated.pairing.stage
-        print(
+        tqdm.write(
             f"[geometry_dataset] {stage.name}: DGE, {len(contexts)} positive contexts, "
             f"up to {self.runtime.dge.max_rounds} rounds",
-            flush=True,
         )
         simulated, kinematic, required, forbidden = self._stage_runtime(stage)
         count = self.runtime.dge.proposals_per_round
@@ -1168,7 +1216,8 @@ class GeometryDatasetPipeline:
             evaluation = self.batch_scheduler.evaluate(
                 hypotheses,
                 phase="dge",
-                max_worlds=self.runtime.batch.stage_limits(stage)[1],
+                progress_desc=f"{stage.name} DGE {round_index}/{self.runtime.dge.max_rounds} simulation",
+                max_worlds=self.runtime.batch.stage_max_worlds,
                 simulated_objects=simulated,
                 objective_objects=stage.unit,
                 kinematic_objects=kinematic,

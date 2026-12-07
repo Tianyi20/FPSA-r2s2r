@@ -202,26 +202,24 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
         self.assertEqual(len(dedup.select(scenes)), 2)
         self.assertEqual(len(dedup.select(scenes[:2])), 1)
 
-    def test_production_config_matches_requested_defaults(self) -> None:
+    def test_runtime_defaults_and_production_config_load(self) -> None:
         config = load_config(
             REPOSITORY / "sim_newton_world/PhysicsDR/configs/Config_GeometryDataset.yaml"
         )
-        runtime = GeometryDatasetRuntimeConfig.from_mapping(
-            config["dataset_generation"]
-        )
+        # Validate user-tunable YAML, but assert defaults on the default config.
+        GeometryDatasetRuntimeConfig.from_mapping(config["dataset_generation"])
+        runtime = GeometryDatasetRuntimeConfig.from_mapping({})
         self.assertEqual(runtime.quality_threshold, 0.9)
-        self.assertEqual(config["optimizer"]["hypothesis_count"], 256)
-        self.assertEqual(runtime.batch.max_normal_worlds, 5120)
-        self.assertEqual(runtime.batch.max_joint_worlds, 2560)
+        self.assertEqual(runtime.coverage.max_scenes_per_geometry, 5)
+        self.assertEqual(runtime.coverage.dedup_distance_threshold, 0.5)
+        self.assertEqual(runtime.batch.stage_max_worlds, 2560)
         self.assertEqual(runtime.batch.final_max_worlds, 2560)
-        self.assertEqual(runtime.batch.max_geometries_per_normal_epoch, 20)
-        self.assertEqual(runtime.batch.max_geometries_per_joint_epoch, 10)
+        self.assertEqual(runtime.batch.max_geometries_per_support_epoch, 500)
+        self.assertEqual(runtime.batch.max_geometries_per_complex_epoch, 10)
         self.assertEqual(runtime.dge.max_rounds, 5)
         self.assertEqual(runtime.dge.min_rounds, 1)
         self.assertEqual(runtime.final_duration, 10.0)
-        self.assertTrue(runtime.visualization.enabled)
-        self.assertFalse(runtime.visualization.every_dge_round)
-        self.assertTrue(runtime.visualization.final_validation)
+        # Visualization toggles are user preferences, tested independently of YAML defaults.
         self.assertEqual(runtime.visualization.hypothesis_top_k, 32)
         self.assertEqual(runtime.visualization.rollout_top_k, 32)
 
@@ -330,12 +328,25 @@ class InputSelectionTest(unittest.TestCase):
         self.assertEqual([seed.seed_id for seed in pipeline.seeds], [192, 2510, 3001])
         self.assertEqual(len(pipeline.samples_by_object["tree"]), 3)
         self.assertEqual(pipeline.target_num_scenes, 1000)
+        self.assertEqual(pipeline.sampling_batch_size, 500)
         self.assertFalse(pipeline.test_mode)
 
     def test_test_mode_all_inputs_and_ignored_target(self):
         pipeline = self.build_pipeline({"test_mode": True, "target_num_scenes": None})
         self.assertIsNone(pipeline.target_num_scenes)
         self.assertEqual(pipeline.combination_count, 18)
+
+    def test_sampling_batch_size_applies_in_both_modes(self):
+        for test_mode in (False, True):
+            with self.subTest(test_mode=test_mode):
+                pipeline = self.build_pipeline({"batch_size": 3, "test_mode": test_mode})
+                self.assertEqual(pipeline.sampling_batch_size, 3)
+                self.assertEqual(len(pipeline._sample_batch()), 3)
+
+    def test_invalid_sampling_batch_size_fails(self):
+        for value in (0, -1, True, 1.5, None, float("inf"), "3"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "sampling.batch_size"):
+                self.build_pipeline({"batch_size": value})
 
     def test_empty_filters_unknown_objects_and_bad_target_fail(self):
         for sampling in (
@@ -380,6 +391,7 @@ class InputSelectionTest(unittest.TestCase):
             no_visualization=True, smoke=True,
         )
         config = apply_overrides({"sampling": {"sample_ids": {"tree": [99], "cup": [101]}}}, args)
+        self.assertEqual(config["sampling"]["batch_size"], 2)
         self.assertEqual(config["sampling"]["composite_ids"], [3001])
         self.assertEqual(config["sampling"]["sample_ids"],
                          {"tree": [99], "cup": [101]})

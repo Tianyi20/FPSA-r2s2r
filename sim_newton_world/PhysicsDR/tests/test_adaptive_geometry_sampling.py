@@ -21,14 +21,16 @@ from sim_newton_world.PhysicsDR.GeometrySampling.selection import GeometryAwareD
 
 def worker(units=(("a",), ("b",)), samples=None, seed_count=3):
     w = object.__new__(GeometryDatasetPipeline)
+    w.raw_config = {}
+    w.sampling_batch_size = 2
     names = tuple(name for unit in units for name in unit)
     stages = tuple(StagePlan(i, unit, (PLANE,) if i == 0 else units[i - 1])
                    for i, unit in enumerate(units))
     w.scene_graph = SimpleNamespace(stages=stages, object_names=names)
     w.final_stage = stages[-1]
     w.runtime = GeometryDatasetRuntimeConfig.from_mapping({"batch": {
-        "max_geometries_per_normal_epoch": 2, "max_geometries_per_joint_epoch": 1,
-        "max_normal_worlds": 4, "max_joint_worlds": 2, "final_max_worlds": 2,
+        "max_geometries_per_support_epoch": 2, "max_geometries_per_complex_epoch": 1,
+        "stage_max_worlds": 4, "final_max_worlds": 2,
     }})
     w.identity_refs = {name: SimpleNamespace(key=f"{name}:identity", sample_id=None)
                        for name in names}
@@ -67,6 +69,24 @@ def scene(source, geometry, quality=0.99):
 
 
 class SamplingTests(unittest.TestCase):
+    def test_sampling_size_is_independent_of_solver_capacities(self):
+        first, second = worker(), worker()
+        first.sampling_batch_size = second.sampling_batch_size = 3
+        second.runtime = replace(second.runtime, batch=replace(
+            second.runtime.batch,
+            max_geometries_per_support_epoch=500,
+            max_geometries_per_complex_epoch=10,
+        ))
+        while not first.exhausted:
+            batch = first._sample_batch()
+            other = second._sample_batch()
+            self.assertEqual(len(batch), 3)
+            self.assertEqual(
+                [first._combination_key(*item) for item in batch],
+                [second._combination_key(*item) for item in other],
+            )
+        self.assertTrue(second.exhausted)
+
     def test_inverse_final_frequency_weights_and_cyclic_composites(self):
         w = worker(units=(("a",),))
         w.scenes = [scene(0, {"a": "a:1"}) for _ in range(9)]
@@ -108,9 +128,11 @@ class SamplingTests(unittest.TestCase):
     def test_incremental_selection_preserves_provenance_and_counts(self):
         w = worker()
         w.qualified_scenes = [scene(1, {"a": "a:1"}, 0.91), scene(2, {"a": "a:1"}, 0.92)]
-        w._select_scenes()
+        first_batch = w._select_scenes()
+        self.assertEqual([s.lineage.source_seed_id for s in first_batch], [2])
         w.qualified_scenes = [scene(3, {"a": "a:1"}), scene(4, {"a": "a:2"})]
-        w._select_scenes()
+        second_batch = w._select_scenes()
+        self.assertEqual([s.lineage.source_seed_id for s in second_batch], [3, 4])
         self.assertEqual(w.scenes[0].merged_source_ids, (1, 2, 3))
         self.assertEqual(w.scenes[0].lineage.source_seed_id, 3)
         self.assertEqual(w.geometry_counts, {"a:1": 1, "a:2": 1})
@@ -160,8 +182,6 @@ class StageTests(unittest.TestCase):
         final_refs = result[0].geometry_refs
         self.assertEqual({name: ref.key for name, ref in final_refs.items()},
                          {"a": "a:1", "b": "b:1", "c": "c:1", "d": "d:identity"})
-        self.assertEqual(w.runtime.batch.stage_limits(w.scene_graph.stages[0]), (2, 4))
-        self.assertEqual(w.runtime.batch.stage_limits(w.scene_graph.stages[1]), (1, 2))
 
     def test_single_stage_reaches_final(self):
         w = worker(units=(("a",),), seed_count=1)
@@ -184,14 +204,16 @@ class StageTests(unittest.TestCase):
         changed_parent = replace(parent, lineage=replace(parent.lineage, hypothesis_id="another"))
         self.assertNotEqual(key, w._stage_pairing(later, w.seeds[0], chosen, changed_parent).pairing_id)
 
-    def test_real_stage_runner_chunks_normal_and_joint_work(self):
-        for unit, sizes, world_limit in ((("a",), [2, 1], 4), (("a", "b"), [1, 1, 1], 2)):
+    def test_real_stage_runner_chunks_by_solver_not_object_count(self):
+        for unit, support, sizes in ((("a",), True, [2, 1]),
+                                     (("a",), False, [1, 1, 1]),
+                                     (("a", "b"), False, [1, 1, 1])):
             w = worker(units=(unit,))
             w.optimizer_config = SimpleNamespace(hypothesis_count=2)
             w.epoch_metrics = []
             w.sampler = SimpleNamespace(evaluator=SimpleNamespace(batch_cache_stats=lambda: {}))
             w._stats_delta = lambda before, after: {}
-            w.engine = SimpleNamespace(generate_stage=lambda requests: [[] for _ in requests])
+            w.engine = SimpleNamespace(generate_stage=lambda requests, **kwargs: [[] for _ in requests])
             w._prepare_pairing = lambda p: (p, {})
             w._generated_pairing = lambda p, c, r: SimpleNamespace(pairing=p, hypotheses=[], lineages=[])
             w._visualization_meshes = lambda refs: {}
@@ -202,12 +224,58 @@ class StageTests(unittest.TestCase):
             stage = w.final_stage
             chosen = {name: refs[0] for name, refs in w.samples_by_object.items()}
             pairings = [w._stage_pairing(stage, seed, chosen, None) for seed in w.seeds]
-            w._run_pairings(stage, pairings)
+            with patch("sim_newton_world.PhysicsDR.GeometrySampling.pipeline.uses_support_shortcut", return_value=support):
+                w._run_pairings(stage, pairings)
             self.assertEqual([r["pairing_count"] for r in w.epoch_metrics], sizes)
-            self.assertTrue(all(r["world_limit"] == world_limit for r in w.epoch_metrics))
+            self.assertTrue(all(r["world_limit"] == 4 for r in w.epoch_metrics))
 
 
 class StageRequestTests(unittest.TestCase):
+    def test_support_detection_checks_contacts_and_fixed_objects(self):
+        from sim_newton_world.PhysicsDR.PoseTransfer.gpu_optimizer import uses_support_shortcut
+
+        config = SimpleNamespace(planar_coplanarity_tolerance=0.005,
+                                 planar_normal_tolerance_deg=15)
+        request = SimpleNamespace(reference_poses={"a": np.eye(4)},
+            fixed_objects={PLANE: None}, targets=[], config=config)
+        with patch("sim_newton_world.PhysicsDR.PoseTransfer.contacts.detect_planar_support",
+                   return_value=object()) as detect:
+            self.assertTrue(uses_support_shortcut(request))
+            detect.return_value = None
+            self.assertFalse(uses_support_shortcut(request))
+            detect.return_value = object()
+            request.fixed_objects["other"] = None
+            self.assertFalse(uses_support_shortcut(request))
+            request.fixed_objects = {PLANE: None}
+            request.reference_poses["b"] = np.eye(4)
+            self.assertFalse(uses_support_shortcut(request))
+
+    def test_failed_support_requests_use_bounded_complex_batches(self):
+        from contextlib import nullcontext
+        from sim_newton_world.PhysicsDR.PoseTransfer.gpu_optimizer import BatchedHypothesisEngine
+
+        requests = [SimpleNamespace(reference_poses={"a": np.eye(4)}, config=None,
+                                    mode_diagnostics=[]) for _ in range(7)]
+        engine = object.__new__(BatchedHypothesisEngine)
+        engine.profiler = SimpleNamespace(section=lambda _: nullcontext())
+        engine.request_layout = lambda _: SimpleNamespace(names=("a",), pairs=())
+        engine._planar_support_iter = lambda request: ("support", request)
+        engine._generate_iter = lambda request: ("complex", request)
+        complex_batches = []
+        success = object()
+        def drive(jobs):
+            if jobs[0][0] == "support":
+                return [success, success] + [None] * 5
+            complex_batches.append([request for _, request in jobs])
+            return [[] for _ in jobs]
+        engine._drive_generators = drive
+        engine.capacity = 256
+        result = engine.solve(requests, max_complex_requests=2)
+        self.assertEqual([len(batch) for batch in complex_batches], [2, 2, 1])
+        self.assertEqual([id(r) for batch in complex_batches for r in batch],
+                         [id(r) for r in requests[2:]])
+        self.assertEqual(result, [[success], [success], [], [], [], [], []])
+
     def test_empty_and_multiple_conditions_use_valid_reference_frames(self):
         from sim_newton_world.PhysicsDR.PoseTransfer.engine import PoseTransferEngine
         from sim_newton_world.PhysicsDR.PoseTransfer.optimizer import OptimizerConfig
@@ -223,9 +291,10 @@ class StageRequestTests(unittest.TestCase):
         with patch("sim_newton_world.PhysicsDR.PoseTransfer.engine.build_contact_targets", return_value=[]):
             for conditions, expected_x in (((), 0.0), ((PLANE,), 0.0), ((PLANE, "support"), 2.0)):
                 with self.subTest(conditions=conditions):
-                    _, references = PoseTransferEngine.stage_request(
+                    request, references = PoseTransferEngine.stage_request(
                         engine, StagePlan(0, ("a",), conditions), source, base, loaded)
                     self.assertEqual(references["a"][0, 3], expected_x)
+                    self.assertEqual(request.config.hypothesis_count, engine.config.hypothesis_count)
 
 
 class RunTests(unittest.TestCase):

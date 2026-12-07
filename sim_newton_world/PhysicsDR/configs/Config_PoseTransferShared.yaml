@@ -21,9 +21,13 @@ contacts:
   patch_curvature_scale_deg: 15.0
 optimizer:
   backend: warp
-  # expected total number of hypotheses per pair 
-  hypothesis_count: 256
-  # number of hypotheses that can be calculated per optimizer iteration 
+  # Standalone Pose Transfer parent budget; dataset complex stages use hypothesis_count.
+  # Planar support shortcut always returns one candidate, independent of these budgets.
+  parent_hypothesis_count: 1
+  # Complex Contact Hypothesis Generation (Multiple Contact Modes)
+  # expected total number of hypotheses to be generated per pair
+  hypothesis_count: 128
+  # number of hypotheses that can be calculated per optimizer iteration
   gpu_batch_size: 256
   collision_metric_samples: 4
   refinement_gap_tolerance: 0.00025
@@ -31,7 +35,6 @@ optimizer:
   planar_coplanarity_tolerance: 0.005
   planar_normal_tolerance_deg: 15.0
   max_contact_modes: 16
-  parent_hypothesis_count: 1
   outer_iterations: 4
   max_nfev: 100
   gap_scale: 0.001

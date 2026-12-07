@@ -6,6 +6,7 @@ from dataclasses import fields
 from collections import defaultdict, deque
 import numpy as np
 import torch
+from tqdm.auto import tqdm
 from .simulation import BatchEvaluation
 
 
@@ -21,6 +22,7 @@ class SimulationBatchScheduler:
         *,
         phase="validation",
         max_worlds=1024,
+        progress_desc=None,
         **kwargs,
     ):
         if max_worlds < 1:
@@ -40,8 +42,15 @@ class SimulationBatchScheduler:
         hypotheses = [hypotheses[index] for index in order]
         inverse = np.argsort(order)
         results = []
-        offset = 0
-        while offset < len(hypotheses):
+        # Count actual evaluator calls, including a partially filled last batch.
+        for offset in tqdm(
+            range(0, len(hypotheses), max_worlds),
+            desc=progress_desc or f"{phase} simulation",
+            unit="batch",
+            dynamic_ncols=True,
+            leave=False,
+            disable=None,
+        ):
             count = min(max_worlds, len(hypotheses) - offset)
             batch = hypotheses[offset : offset + count]
             start = time.perf_counter()
@@ -94,7 +103,6 @@ class SimulationBatchScheduler:
                 )
             )
             results.append(result)
-            offset += count
         values = {}
         for field in fields(BatchEvaluation):
             arrays = [getattr(result, field.name) for result in results]

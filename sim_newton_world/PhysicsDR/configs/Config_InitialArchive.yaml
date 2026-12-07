@@ -132,3 +132,14 @@ visualization:
   landscape_bandwidth_bins: 4.0
   landscape_min_density: 0.10
   landscape_export_png: true
+
+# 最终保留场景的静态 Blender 渲染；与 final_validation 调试视频完全独立。
+scene_visualization:
+  enabled: false # 可选依赖；关闭时不会启动或检查 Blender
+  render_modes: [edgeNormals, texture] # 示例浅蓝细分风格 / OBJ 材质纹理；缺纹理记录在 manifest 中
+  resolution: [512, 512] # 每张图片的宽、高
+  views: [[45, 25], [135, 25]] # [方位角, 仰角]，单位度，Z 轴向上；所有场景使用统一取景
+  gallery: true # 各 Geometry 组合的拼图及 index.html
+  workers: 2 # 同时运行的 Blender GPU 进程数；1 为串行，均结束后才继续物理采样
+  samples: 100 # 与 BlenderToolbox demo 一致；降低可加速，但阴影噪声会增加
+  edge_normals_subdivision: 2 # 复现示例的二级细分，仅渲染副本；0 用于检查原始几何

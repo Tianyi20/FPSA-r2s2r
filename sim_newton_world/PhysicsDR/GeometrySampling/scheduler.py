@@ -75,5 +75,4 @@ def pack_geometry_epochs(
 
 from .selection import (
     GeometryAwareDeduplicator as GeometryAwareDeduplicator,
-    relative_scene_distance as relative_scene_distance,
 )

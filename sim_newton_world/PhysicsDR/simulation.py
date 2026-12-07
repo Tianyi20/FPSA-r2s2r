@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import gc
+import sys
 import time
 import warnings
 from collections import Counter, OrderedDict, defaultdict, deque
@@ -881,6 +883,31 @@ class NewtonBatchEvaluator:
     def close(self) -> None:
         """Release evaluator-owned cached GPU resources."""
         self.clear_batch_cache()
+
+    def release_gpu_memory(self) -> None:
+        """Hand unused GPU memory back to the driver before external rendering."""
+        if self.device.is_cuda:
+            wp.synchronize_device(self.device)
+        before = self.device.free_memory
+        self.clear_batch_cache()
+        # Newton solvers/graphs may own cycles; dropping the dict alone is insufficient.
+        gc.collect()
+        torch = sys.modules.get("torch")
+        if self.device.is_cuda:
+            if torch is not None and torch.cuda.is_initialized():
+                with torch.cuda.device(self.device.ordinal):
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+            if wp.is_mempool_supported(self.device):
+                threshold = wp.get_mempool_release_threshold(self.device)
+                try:
+                    wp.set_mempool_release_threshold(self.device, 0)
+                    wp.synchronize_device(self.device)
+                finally:
+                    wp.set_mempool_release_threshold(self.device, threshold)
+            after = self.device.free_memory
+            print(f"[scene_visualization] GPU memory available: {before / 2**30:.2f} → "
+                  f"{after / 2**30:.2f} GiB after cache release", flush=True)
 
     def prepare_batch(
         self,
