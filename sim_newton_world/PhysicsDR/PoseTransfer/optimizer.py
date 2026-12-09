@@ -50,8 +50,6 @@ class OptimizerConfig:
     collision_allowance: float = 0.0005
     collision_scale: float = 0.001
     collision_weight: float = 10.0
-    translation_bound: float = 0.05
-    rotation_bound_deg: float = 45.0
     null_translation: float = 0.003
     null_rotation_deg: float = 3.0
     patch_samples_per_face: int = 4
@@ -790,10 +788,10 @@ def _is_contact_feasible(
 def contact_target_modes(
     targets: Sequence[ContactTarget], *, limit: int
 ) -> list[tuple[ContactTarget, ...]]:
-    """Always schedule parent-only and full intra-node modes before subsets.
+    """Enumerate both parent and intra-node contact subsets within the budget.
 
-    Bound combinatorics by the shared budget. Intermediate optional subsets
-    are considered in increasing cardinality without constructing a powerset.
+    Each moving child needs a parent anchor to seed its pose, not every source
+    cluster. Rollout still checks the scene graph's required contact relations.
     """
     mandatory = tuple(target for target in targets if target.mandatory)
     optional = tuple(target for target in targets if not target.mandatory)
@@ -802,14 +800,22 @@ def contact_target_modes(
     if limit < 1 or (optional and limit < 2):
         raise ValueError("Hypothesis/refinement budget must cover both contact modes")
     modes = [mandatory]
-    if not optional:
-        return modes
-    modes.append(mandatory + optional)
-    for size in range(1, len(optional)):
-        for subset in itertools.combinations(optional, size):
+    if optional:
+        modes.append(mandatory + optional)
+    children = {t.cluster.child for t in mandatory}
+    seen = {frozenset(id(t) for t in mode) for mode in modes}
+    # Lazy enumeration: full and parent-only fits remain available, followed by
+    # smaller subsets of ALL clusters, including mixtures of parent/intra-node.
+    for size in range(len(children), len(targets)):
+        for subset in itertools.combinations(targets, size):
             if len(modes) >= limit:
                 return modes
-            modes.append(mandatory + subset)
+            if not children.issubset(t.cluster.child for t in subset if t.mandatory):
+                continue
+            key = frozenset(id(t) for t in subset)
+            if key not in seen:
+                modes.append(subset)
+                seen.add(key)
     return modes
 
 

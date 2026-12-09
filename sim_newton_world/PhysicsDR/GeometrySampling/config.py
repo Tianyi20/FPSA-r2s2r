@@ -41,12 +41,12 @@ class BatchConfig:
 class DGEConfig:
     proposals_per_round: int = 32
     min_rounds: int = 1
-    max_rounds: int = 5
+    max_rounds: int = 10
     patience: int = 5
     top_k: int = 16
     min_delta: float = 0.05
-    sigma: float = 0.01
-    bound_slack: float = 0.1
+    translation_sigma: float = 0.0005
+    rotation_sigma_deg: float = 0.45
     success_threshold: float = 0.8
     max_pool_size: int = 256
 
@@ -68,12 +68,14 @@ class DGEConfig:
             _positive_int(getattr(output, field), f"dge.{field}")
         if output.min_rounds > output.max_rounds:
             raise ValueError("dge.min_rounds cannot exceed dge.max_rounds")
-        for field in ("min_delta", "sigma", "bound_slack", "success_threshold"):
+        for field in (
+            "min_delta", "translation_sigma", "rotation_sigma_deg", "success_threshold"
+        ):
             value = float(getattr(output, field))
             if not np.isfinite(value) or value < 0.0:
                 raise ValueError(f"dge.{field} must be finite and non-negative")
-        if output.sigma == 0.0:
-            raise ValueError("dge.sigma must be positive")
+        if output.translation_sigma == 0.0 or output.rotation_sigma_deg == 0.0:
+            raise ValueError("dge mutation scales must be positive")
         if not 0.0 < output.success_threshold <= 1.0:
             raise ValueError("dge.success_threshold must be in (0, 1]")
         return output

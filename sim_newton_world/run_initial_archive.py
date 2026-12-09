@@ -58,7 +58,7 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
     if args.no_validation:
         config["validation"]["enabled"] = False
     if args.no_visualization:
-        config.setdefault("scene_visualization", {})["enabled"] = False
+        config.setdefault("scene_visualization", {}).update(visualize_configurations=False, visualize_sampling=False)
         config["visualization"]["enabled"] = False
         config["visualization"]["archive_heatmaps"] = False
         config["visualization"]["quality_landscape"] = False
@@ -125,7 +125,7 @@ def main() -> None:
                 f"{compression.report['final_covering_radius']:.6g})"
             )
             print(f"Compressed archive written to: {compression.compressed_path}")
-            if config.get("scene_visualization", {}).get("enabled", False):
+            if config.get("scene_visualization", {}).get("visualize_configurations", False):
                 from sim_newton_world.scene_visualization import (
                     SceneVisualizationConfig, load_export, render_scenes,
                 )

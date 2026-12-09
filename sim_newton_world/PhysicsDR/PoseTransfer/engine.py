@@ -724,13 +724,15 @@ class PoseTransferEngine:
         return request, references
 
     def generate_stage(self, requests, *, max_complex_requests=None):
+        """Return raw optimized candidates; the caller applies admission gates.
+
+        Keep rejected candidates available for generation diagnostics before
+        they are discarded. They must never be sent directly to Bootstrap.
+        """
         start = time.perf_counter()
         results = self.gpu.solve(requests, max_complex_requests=max_complex_requests)
         self.timings["hypothesis_generation"] += time.perf_counter() - start
-        return [
-            filter_and_deduplicate_joint(result, request.config)
-            for request, result in zip(requests, results)
-        ]
+        return results
 
     def generate(self, argument_sets):
         return _build_scene_candidates_batched(argument_sets, self.gpu)

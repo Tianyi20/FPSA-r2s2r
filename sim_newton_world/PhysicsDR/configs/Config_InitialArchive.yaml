@@ -135,7 +135,7 @@ visualization:
 
 # 最终保留场景的静态 Blender 渲染；与 final_validation 调试视频完全独立。
 scene_visualization:
-  enabled: false # 可选依赖；关闭时不会启动或检查 Blender
+  visualize_configurations: false # 可选依赖；关闭时不会启动或检查 Blender
   render_modes: [edgeNormals, texture] # 示例浅蓝细分风格 / OBJ 材质纹理；缺纹理记录在 manifest 中
   resolution: [512, 512] # 每张图片的宽、高
   views: [[45, 25], [135, 25]] # [方位角, 仰角]，单位度，Z 轴向上；所有场景使用统一取景

@@ -10,6 +10,12 @@ source rollout → contact clusters / surface anchors → FPSA topology mapping
 当前 CupOnRack 场景为 `Plane → mug_tree → [manipulated_cup, static_cup]`。
 child joint 同时优化两只杯子的 12 DoF；identity geometry 的 static cup 仍参与优化和完整场景仿真。
 
+接触模式保留原来的完整 anchor 拟合，也对 Mandatory 和 Optional 的全部接触簇统一枚举子集。
+每个待求解物体至少保留一个固定 parent 的 anchor 用于生成初始位姿；最终必需接触关系仍由物理验证检查。
+形变后不强制同时复现所有旧接触区域；各模式共享 `hypothesis_count` 总预算，
+受 `max_contact_modes` 限制。候选仍经过原有接触/碰撞门槛及最终物理验证，
+不会通过放宽穿透或质量阈值来接受场景。
+
 - `contacts.py`、`contact_trace.py`：native contact evidence、clustering、surface anchors 与 topology correspondence。
 - `optimizer.py`：共享参数、patch sampling、contact targets、collision proxy 与 gates。CPU optimizer 已删除。
 - `gpu_matching.py`：Warp descriptor matching、rigid fitting 和 correspondence search；兼容请求合批，保持每个请求原有预算和排序。
@@ -28,7 +34,7 @@ child joint 同时优化两只杯子的 12 DoF；identity geometry 的 static cu
 - `prepare_sources(seeds)`：按 source poses、geometry、contact/physics 参数复用 contact preparation。
 - `load_geometries(catalog, references)`：运行内 asset cache。
 - `stage_request(stage, source, base, loaded)`：为 parent 或 child 阶段构建同一套 contact targets。
-- `generate_stage(requests)`：跨 geometry Warp generation/refinement；按输入请求顺序返回通过 gates 的候选。
+- `generate_stage(requests)`：跨 geometry Warp generation/refinement；按输入请求顺序返回原始候选，调用方使用 `filter_and_deduplicate_joint()` 过滤后才能进入 Bootstrap。全失败组合的候选可用于调试，不代表有效场景。
 - `generate(argument_sets)`：保持单独实验的层级求解顺序。
 - `validate(scene_groups, ...)`：完整场景批验证并恢复输入顺序。
 - `close()` / context manager：释放运行资源。
@@ -36,6 +42,8 @@ child joint 同时优化两只杯子的 12 DoF；identity geometry 的 static cu
 兼容分组要求相同对象顺序、moving/fixed 布局、collision pairs 和 optimizer 参数。mesh 与 CoACD part 数量可以不同。source meshes 和 bounded combination 元数据仍在 CPU 处理；匹配、拟合、碰撞查询和优化计算在 CUDA 上执行。
 
 ## 配置和运行
+
+GPU refinement 仅限制单步平移（每轴 5 mm）和旋转更新（旋转向量每分量 0.1 rad），不限制相对于 seed 的累计位移或旋转。接触约束和碰撞评价保持不变。
 
 [`../configs/Config_PoseTransferShared.yaml`](../configs/Config_PoseTransferShared.yaml) 是 contacts/optimizer 的唯一默认值来源。实验配置通过 `pose_transfer_config` 引用它；引用相对 YAML 文件解析，数据路径相对 repository。覆盖顺序为共享 YAML → 实验显式字段 → CLI。Initial Archive 的通用配置加载语义不变。
 

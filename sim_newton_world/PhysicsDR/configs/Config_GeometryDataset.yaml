@@ -1,7 +1,7 @@
 pose_transfer_config: Config_PoseTransferShared.yaml
 physics_config: sim_newton_world/PhysicsDR/configs/Config_InitialArchive.yaml
 initial_archive: outputs/initial_archive/ExtractCupOnRack/compressed_initial_archive.json
-output: outputs/geometry_dataset/ExtractCupOnRack
+output: outputs/geometry_dataset/ExtractCupOnRack_debug
 geometry:
   dataset: CupOnRack
   manifests:
@@ -10,12 +10,13 @@ geometry:
 
 sampling:
   target_num_scenes: 1000
-  batch_size: 500 # 每轮抽取的完整组合数上限；整轮验证、FPS 压缩后检查目标，与 Stage 求解小批独立
-  test_mode: false
+  batch_size: 100 # 每轮抽取的完整组合数上限；整轮验证、FPS 压缩后检查目标，与 Stage 求解小批独立
+  uniform_sampling_ratio: 0.9 # 每个对象：80% 均匀分布 + 20% 按最终保留频次的逆频次分布；范围 [0, 1]
+  test_mode: true
 
   composite_ids: [192, 2510]  # 测试时按此顺序循环；null 表示全部有效 composite
   sample_ids:
-    mug_tree: [1, 2]
+    mug_tree: [8, 9]
     manipulated_cup: [5, 10]
 
 dataset_generation:
@@ -31,13 +32,14 @@ dataset_generation:
     final_max_worlds: 1024
   dge:
     min_rounds: 1
-    max_rounds: 5
+    max_rounds: 10  # 最多执行 10 轮；仍可因连续无改善提前停止
     patience: 5    # early stop patience 轮次
     top_k: 16      # 计算上述质量总和时取前 k 个解
     min_delta: 0.05  # 质量总和至少提升此值才算有进展
-    sigma: 0.01     # DGE 扰动尺度
-    bound_slack: 0.1  # 归一化搜索边界的扩展量（±1 → ±1.1）
-    success_threshold: 0.8  # DGE 成功/中间阶段保留阈值，不代替最终 quality_threshold
+    # gaussian mutation; no hard bounds for DGE in geometry randomization
+    translation_sigma: 0.0005  # 平移 Gaussian 标准差，m；不限制累计位移
+    rotation_sigma_deg: 0.45  # 旋转向量 Gaussian 标准差，度
+    success_threshold: 0.9  # 仅用于中间阶段保留，不触发早停；最终使用 quality_threshold
     max_pool_size: 256  # 每个 context 的正质量 seed pool 上限
     proposals_per_round: 32  # 每个 active context 每轮提出的候选数
   coverage:  # 每个完整 Geometry Identity 组合独立执行 FPS；没有独立 Coverage Phase
@@ -47,11 +49,11 @@ dataset_generation:
     rotation_scale_deg: 15.0 # 旋转距离归一化尺度，单位度
 
   visualization:
-    enabled: false
-    transferred_anchors: false # FPSA anchor、patch、
-    hypotheses: false      # raw hypotheses
-    final_validation: false # final validation rollout.mp4 and JSON；
-    every_dge_round: false # DGE rollout video
+    enabled: false 
+    transferred_anchors: true # FPSA anchor、patch、
+    hypotheses: true      # 候选图；全失败组合额外保存 optimizer_rejected 调试图，不参与仿真
+    final_validation: true # final validation rollout.mp4 and JSON；
+    every_dge_round: true  # DGE rollout video
     strict: false          
     headless: true         # offscreen rendering
     video_fps: 20          
@@ -64,7 +66,8 @@ dataset_generation:
 # 每批仅渲染本批新产出且经 FPS 保留的全部场景；各批 Gallery 独立，不重渲染前批场景。
 # 与 final_validation 调试视频完全独立。
 scene_visualization:
-  enabled: true # 可选依赖；关闭时不会启动或检查 Blender
+  visualize_sampling: true # 每批 FPS 后输出累计采样次数和当前保留场景数热图；不依赖 Blender
+  visualize_configurations: true # 可选依赖；关闭时不会启动或检查 Blender
   render_modes: [edgeNormals] # 示例浅蓝细分风格 / OBJ 材质纹理；缺纹理记录在 manifest 中
   resolution: [512, 512] # 每张图片的宽、高
   views: [[45, 25]] # [方位角, 仰角]，单位度，Z 轴向上；所有场景使用统一取景

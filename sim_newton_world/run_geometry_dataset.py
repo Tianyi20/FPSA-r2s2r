@@ -52,7 +52,7 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
     if args.test_mode is not None:
         sampling['test_mode'] = args.test_mode
     if args.no_visualization:
-        values.setdefault('scene_visualization', {})['enabled'] = False
+        values.setdefault('scene_visualization', {}).update(visualize_configurations=False, visualize_sampling=False)
         generation.setdefault('visualization', {})['enabled'] = False
     if args.smoke:
         sampling["batch_size"] = 2

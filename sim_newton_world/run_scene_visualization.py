@@ -21,7 +21,7 @@ def main():
     config = load_config(args.config) if args.config else saved
     settings = SceneVisualizationConfig.from_mapping(config.get('scene_visualization'))
     # Explicit invocation opts in even when the pipeline default is disabled.
-    settings = replace(settings, enabled=True)
+    settings = replace(settings, visualize_configurations=True)
     overrides = {key: getattr(args, key) for key in ('workers',)
                  if getattr(args, key) is not None}
     settings = SceneVisualizationConfig.from_mapping({**settings.__dict__, **overrides})

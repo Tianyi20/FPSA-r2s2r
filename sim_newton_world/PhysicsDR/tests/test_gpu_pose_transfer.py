@@ -195,7 +195,7 @@ class GPUHypothesisTests(unittest.TestCase):
             fixtures.SimultaneousJointOptimizerTest().fixture()
         )
         config = replace(
-            config, max_nfev=20, outer_iterations=2, collision_metric_samples=0
+            config, max_nfev=40, outer_iterations=2, collision_metric_samples=0
         )
         # Place the complete fixture above ground; tree/child boxes touch at z=.15.
         fixed["tree"] = replace(fixed["tree"], pose=np.eye(4))
@@ -214,11 +214,14 @@ class GPUHypothesisTests(unittest.TestCase):
         perturbed = {name: p.copy() for name, p in poses.items()}
         for i, p in enumerate(perturbed.values()):
             p[2, 3] += 0.004 * (i + 1)
+        distant = {name: p.copy() for name, p in poses.items()}
+        for pose in distant.values():
+            pose[2, 3] += 0.08  # Requires more than the removed 5 cm seed bound.
         records = [
             SeedRecord(
                 request, targets, state, tuple([(0, 0)] * len(targets)), 1, 1.0, ()
             )
-            for state in (poses, perturbed)
+            for state in (poses, perturbed, distant)
         ]
         engine = BatchedHypothesisEngine(evaluator(), capacity=4)
         with patch(
@@ -233,6 +236,7 @@ class GPUHypothesisTests(unittest.TestCase):
         for name in poses:
             np.testing.assert_allclose(values[0].poses[name], poses[name], atol=1e-7)
             self.assertLess(abs(values[1].poses[name][2, 3] - 0.2), 0.002)
+            self.assertLess(abs(values[2].poses[name][2, 3] - 0.2), 0.002)
         engine.evaluator.close()
 
     def test_mixed_refinement_matches_separate_geometry_requests(self):
@@ -366,6 +370,42 @@ class GPUHypothesisTests(unittest.TestCase):
         )
         engine.close()
         engine.evaluator.close()
+
+    def test_incompatible_source_anchors_still_generate_feasible_subsets(self):
+        targets, poses, collisions, fixed, config = (
+            fixtures.SimultaneousJointOptimizerTest().fixture()
+        )
+        targets = [t for t in targets if t.mandatory and t.cluster.child == "child"]
+        # Stretch one parent contact away from the rigid child's original spacing.
+        displaced = replace(targets[1].parent, points=targets[1].parent.points + [0, 0, 0.03])
+        targets[1] = replace(targets[1], parent=displaced, parent_global=displaced)
+        poses["child"][2, 3] += 0.1
+        fixed["tree"].pose[2, 3] += 0.1
+        config = replace(config, hypothesis_count=12, max_refinement_candidates=12,
+                         max_nfev=30, collision_metric_samples=0)
+        geometry = box_geometry()
+        engine = BatchedHypothesisEngine(evaluator(), capacity=4)
+        request = SolveRequest(targets, {"child": poses["child"]},
+                               {"child": collisions["child"]}, fixed, config,
+                               {"child": geometry, "tree": geometry})
+        try:
+            with patch(
+                "sim_newton_world.PhysicsDR.PoseTransfer.gpu_optimizer._scaled_global_targets",
+                side_effect=lambda ts, *_: ts,
+            ), patch(
+                "sim_newton_world.PhysicsDR.PoseTransfer.gpu_optimizer._localized_targets",
+                side_effect=lambda ts, *_: ts,
+            ):
+                values = engine.solve([request])[0]
+            full = [v for v in values if len(v.contact_subset) == 2]
+            self.assertTrue(full)
+            self.assertFalse(any(v.contact_feasible for v in full))
+            self.assertTrue(any(v.contact_feasible and v.contact_subset == (0,) for v in values))
+            self.assertEqual({v.contact_subset for v in values}, {(0, 1), (0,), (1,)})
+            self.assertLessEqual(len(values), config.hypothesis_count)
+        finally:
+            engine.close()
+            engine.evaluator.close()
 
     def test_single_object_entrypoint_uses_gpu_and_returns_pose_candidates(self):
         from sim_newton_world.PhysicsDR.PoseTransfer.optimizer import (

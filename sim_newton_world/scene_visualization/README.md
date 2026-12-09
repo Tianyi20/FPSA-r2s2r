@@ -18,7 +18,7 @@ python -m sim_newton_world.run_scene_visualization \
   --output outputs/scene_review/archive
 ```
 
-显式运行此入口会启用渲染，即使 YAML 中 `enabled: false`。不传 `--config` 时使用导出目录的 `run_config.json` 配置；`--output` 默认是输入目录的 `scene_visualization/`。输入目录自动识别 `scenes.jsonl` 或 `compressed_initial_archive.json`，不会误选验证前或压缩前的候选。
+显式运行此入口会启用渲染，即使 YAML 中 `visualize_configurations: false`。不传 `--config` 时使用导出目录的 `run_config.json` 配置；`--output` 默认是输入目录的 `scene_visualization/`。输入目录自动识别 `scenes.jsonl` 或 `compressed_initial_archive.json`，不会误选验证前或压缩前的候选。
 
 Geometry Dataset 使用 `geometry_manifest.json` 中的 Visual OBJ 和 `visual_assets.json` 中的原始缩放。旧导出会读取初始 archive 的 `mesh_manifest.json`；缺少时从 physics config 指定的 reconstruction 目录读取 `params.npz`。Initial Archive 直接使用 `mesh_manifest.json`。这些导出仍引用原始 mesh/MTL/texture 文件，需要保留它们。
 
@@ -28,7 +28,8 @@ Geometry Dataset 使用 `geometry_manifest.json` 中的 Visual OBJ 和 `visual_a
 
 ```yaml
 scene_visualization:
-  enabled: false
+  visualize_configurations: false
+  visualize_sampling: true  # Geometry Dataset 的累计采样 / FPS 结果热图，不依赖 Blender
   render_modes: [edgeNormals, texture]
   resolution: [512, 512]
   views: [[45, 25], [135, 25]]
@@ -43,6 +44,8 @@ scene_visualization:
 - `--no-visualization` 同时关闭此功能；原有 `final_validation` rollout 视频继续独立用于调试，可能包含未通过筛选/去重的候选。
 - 渲染全部保留 configurations，不设场景数量上限；每个场景渲染所有 mode × view。Pipeline 每批仅展示本批保留结果；独立入口展示导出 Dataset 的全部场景。Gallery 按 Geometry 分组分页展示。旧导出配置中的 `max_scenes` 会被忽略。
 - `views` 为 `[方位角, 仰角]`（度），Z 轴向上。一轮所有 geometry/pose 共用全局包围盒、45mm 透视镜头、灯光和背景，不逐个居中或缩放；每张图的视角、统一取景参数都写入清单。不同 batch 根据其保留集合重新取景。
+
+Geometry Dataset 每批 FPS 后可通过 `visualize_sampling` 单独输出 `scene_visualization/batch_XXXX.png`。上下两张图分别统计累计 `attempted_combinations` 和当前累计 FPS 保留场景，聚合所有 source composites；X 为 manipulated_cup ID、Y 为 mug_tree ID，覆盖全部实际输入 ID（含零计数），各自使用线性色标。其他对象布局缺少这两个输入时跳过热图。`visualize_configurations` 仅控制 Blender 位姿渲染；`--no-visualization` 同时关闭二者。
 
 ## 渲染与产物
 

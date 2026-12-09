@@ -4,20 +4,23 @@ contacts:
   cluster_radius: 0.015
   cluster_normal_angle_deg: 55.0
   min_persistence_fraction: 0.2
+  # 长度单位 m；child/parent 字段覆盖通用 patch_radius。局部半径用于候选附近的细化搜索。
   patch_radius: 0.015
   child_patch_radius: 0.025
   parent_patch_radius: 0.03
+  # 全局半径 = max(下方对象侧半径, 源 mesh 包围盒对角线 × extent_fraction)。
   global_patch_radius: 0.015
   child_global_patch_radius: 0.08
   parent_global_patch_radius: 0.12
   child_global_patch_extent_fraction: 0.75
   parent_global_patch_extent_fraction: 0.75
+  # 映射后半径再乘对应网格边长比的加权分位数；仍限制在源 patch 对应的面集合内。
   stretch_quantile: 0.9
   stretch_ratio_min: 0.5
   stretch_ratio_max: 2.5
-  patch_normal_angle_deg: 35.0
-  patch_global_normal_angle_deg: 60.0
-  patch_curvature_weight: 1.0
+  patch_normal_angle_deg: 35.0 # 相邻面法线夹角硬门槛；被挡住时，仅增大半径也无法越过
+  patch_global_normal_angle_deg: 60.0 # 相对锚点所在面的法线夹角硬门槛；不是最终接触容差
+  patch_curvature_weight: 1.0 # 曲率变化增加沿表面生长的距离成本，半径不是欧氏球半径
   patch_curvature_scale_deg: 15.0
 optimizer:
   backend: warp
@@ -25,8 +28,8 @@ optimizer:
   # Planar support shortcut always returns one candidate, independent of these budgets.
   parent_hypothesis_count: 1
   # Complex Contact Hypothesis Generation (Multiple Contact Modes)
-  # expected total number of hypotheses to be generated per pair
-  hypothesis_count: 128
+  # 每个组合的总候选预算，由所有接触子集共享；不是每个子集各生成这么多。
+  hypothesis_count: 256
   # number of hypotheses that can be calculated per optimizer iteration
   gpu_batch_size: 256
   collision_metric_samples: 4
@@ -34,7 +37,7 @@ optimizer:
   refinement_normal_tolerance_deg: 3.0
   planar_coplanarity_tolerance: 0.005
   planar_normal_tolerance_deg: 15.0
-  max_contact_modes: 16
+  max_contact_modes: 16 # Mandatory / Optional 接触簇统一枚举；每个物体至少保留一个 parent anchor
   outer_iterations: 4
   max_nfev: 100
   gap_scale: 0.001
@@ -44,15 +47,13 @@ optimizer:
   collision_allowance: 0.0005
   collision_scale: 0.001
   collision_weight: 10.0
-  translation_bound: 0.05
-  rotation_bound_deg: 45.0
   null_translation: 0.003
   null_rotation_deg: 3.0
   patch_samples_per_face: 4
   patch_face_limit: 96
   global_samples_per_face: 1
-  global_patch_face_limit: 256
-  global_samples_per_contact: 96
+  global_patch_face_limit: 256 # 全局 patch 最多取这些面，按生长成本截断；不会扩大 patch
+  global_samples_per_contact: 96 # 每个接触端用于全局匹配的代表点上限；不会突破法线/面集合限制
   global_region_scales:
   - 0.375
   - 0.625

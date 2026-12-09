@@ -280,28 +280,29 @@ class BatchedHypothesisEngine:
         modes = contact_target_modes(
             request.targets, limit=min(config.max_contact_modes, budget)
         )
+        # Seed pools serve one mode. Expanding them with the total multi-mode
+        # budget changes the bounded Cartesian sample instead of adding coverage.
+        pool_budget = math.ceil(budget / len(modes))
+        seed_config = replace(config, hypothesis_count=pool_budget)
         scales = _global_region_scales(config)
-        self.shared_mode_pools += max(0, len(modes) - 1) * len(scales) * len(names)
         session = self.request_layout(request)
         reference = tensor([request.reference_poses[n] for n in names], self.device)
         fixed = {n: v.pose for n, v in request.fixed_objects.items()}
         records = []
-        # Mandatory pools are shared across optional modes at each region scale.
-        pools_by_scale = {}
-        for scale in scales:
-            pools = []
+        # Reuse a pool only for the same anchors, not just the same object/scale.
+        pools_by_anchors = {}
+        for mode, scale in itertools.product(modes, scales):
             for i, name in enumerate(names):
-                anchors = self.scaled(
-                    [
-                        t
-                        for t in request.targets
-                        if t.mandatory and t.cluster.child == name
-                    ],
-                    scale,
-                    config,
+                selected = tuple(
+                    t for t in mode if t.mandatory and t.cluster.child == name
                 )
+                key = (scale, tuple(t.cluster.cluster_id for t in selected))
+                if key in pools_by_anchors:
+                    self.shared_mode_pools += 1
+                    continue
+                anchors = self.scaled(selected, scale, config)
                 pool = yield from self._seed_pool_iter(
-                    anchors, request.reference_poses[name], fixed, config
+                    anchors, request.reference_poses[name], fixed, seed_config
                 )
                 moving = reference[None].repeat(len(pool.poses), 1, 1, 1)
                 moving[:, i] = pool.poses
@@ -334,7 +335,7 @@ class BatchedHypothesisEngine:
                 rank_score[secondary[ranks]] = torch.arange(
                     len(score), device=self.device, dtype=score.dtype
                 )
-                keep = diverse_order(pool.poses, rank_score, config, max(2, budget * 2))
+                keep = diverse_order(pool.poses, rank_score, config, max(2, pool_budget * 2))
                 pool = SeedPool(
                     pool.poses[keep],
                     pool.selections[keep],
@@ -342,8 +343,7 @@ class BatchedHypothesisEngine:
                     pool.gaps[keep],
                     pool.angles[keep],
                 )
-                pools.append((anchors, pool))
-            pools_by_scale[scale] = pools
+                pools_by_anchors[key] = (anchors, pool)
         for mode_id, mode in enumerate(modes):
             allocated = budget // len(modes) + int(mode_id < budget % len(modes))
             remaining = allocated
@@ -355,7 +355,13 @@ class BatchedHypothesisEngine:
                 targets = self.scaled(mode, scale, config)
                 # Keep broad per-object pools across scales/modes so a bounded
                 # joint product does not collapse to near-identical best fits.
-                pools = pools_by_scale[scale]
+                pools = [
+                    pools_by_anchors[(scale, tuple(
+                        t.cluster.cluster_id for t in mode
+                        if t.mandatory and t.cluster.child == name
+                    ))]
+                    for name in names
+                ]
                 choices = [range(len(pool.poses) + 1) for _, pool in pools]
                 combos = _bounded_combinations(choices, max(limit * 8, 1))
                 combos = list(dict.fromkeys([tuple(0 for _ in names), *combos]))
@@ -857,7 +863,6 @@ class BatchedHypothesisEngine:
                 for r in records
             ]
         )
-        seed_world = worlds.clone()
         local_targets = []
         initial = []
         for r in records:
@@ -982,41 +987,12 @@ class BatchedHypothesisEngine:
                 delta = delta.squeeze(-1).reshape(b, n, 6)
                 good = active & (info == 0) & torch.isfinite(delta).flatten(1).all(-1)
                 delta = torch.where(good[:, None, None], delta, 0)
-                # Trust region limits one step; cumulative bounds remain seed-local.
+                # Limit each numerical step, without a cumulative seed-relative bound.
                 delta[..., :3].clamp_(-0.005, 0.005)
                 delta[..., 3:].clamp_(-0.1, 0.1)
                 trial = worlds.clone()
-                translation = worlds[:, :n, :3, 3] + delta[..., :3]
-                local = (
-                    seed_world[:, :n, :3, :3].transpose(-1, -2)
-                    @ (translation - seed_world[:, :n, :3, 3])[..., None]
-                ).squeeze(-1)
-                local.clamp_(-config.translation_bound, config.translation_bound)
-                trial[:, :n, :3, 3] = seed_world[:, :n, :3, 3] + (
-                    seed_world[:, :n, :3, :3] @ local[..., None]
-                ).squeeze(-1)
-                rotation = exp_so3(delta[..., 3:]) @ worlds[:, :n, :3, :3]
-                relative = seed_world[:, :n, :3, :3].transpose(-1, -2) @ rotation
-                cosine = ((relative.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2).clamp(
-                    -1 + 1e-6, 1
-                )
-                theta = torch.acos(cosine)
-                vee = torch.stack(
-                    (
-                        relative[..., 2, 1] - relative[..., 1, 2],
-                        relative[..., 0, 2] - relative[..., 2, 0],
-                        relative[..., 1, 0] - relative[..., 0, 1],
-                    ),
-                    -1,
-                )
-                rv = (
-                    vee * (0.5 / torch.sinc(theta / math.pi).clamp_min(1e-6))[..., None]
-                )
-                rv.clamp_(
-                    -math.radians(config.rotation_bound_deg),
-                    math.radians(config.rotation_bound_deg),
-                )
-                trial[:, :n, :3, :3] = seed_world[:, :n, :3, :3] @ exp_so3(rv)
+                trial[:, :n, :3, 3] += delta[..., :3]
+                trial[:, :n, :3, :3] = exp_so3(delta[..., 3:]) @ worlds[:, :n, :3, :3]
                 trial = torch.where(active[:, None, None, None], trial, worlds)
                 tr, tj, tg, ta, td = system(trial)
                 accept = (

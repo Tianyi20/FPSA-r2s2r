@@ -1354,7 +1354,10 @@ class SceneGraphPlan:
 
 
 class HypothesisCodec:
-    """Apply object-local perturbations around stage-specific reference poses."""
+    """Encode poses relative to a reference; without bounds, use metres/radians.
+
+    References define coordinates only. Encoding and decoding never clip poses.
+    """
 
     POSE_PARAMETERS = 6
 
@@ -1362,7 +1365,7 @@ class HypothesisCodec:
         self,
         plan: StagePlan,
         assets: Mapping[str, ObjectAsset],
-        bounds: Mapping[str, SearchBounds],
+        bounds: Mapping[str, SearchBounds] | None = None,
         *,
         reference_poses: Mapping[str, np.ndarray] | None = None,
     ):
@@ -1388,9 +1391,9 @@ class HypothesisCodec:
         for object_index, name in enumerate(self.plan.unit):
             start = object_index * self.parameters_per_object
             values = solution[start : start + self.parameters_per_object]
-            bounds = self.bounds[name]
-            translation = values[:3] * bounds.translation
-            rotation = values[3:6] * bounds.rotation
+            bounds = None if self.bounds is None else self.bounds[name]
+            translation = values[:3] * (1.0 if bounds is None else bounds.translation)
+            rotation = values[3:6] * (1.0 if bounds is None else bounds.rotation)
 
             local_delta = np.eye(4, dtype=np.float64)
             local_delta[:3, :3] = Rotation.from_rotvec(rotation).as_matrix()
@@ -1399,17 +1402,13 @@ class HypothesisCodec:
         return hypothesis
 
     def encode(self, hypothesis: WorldHypothesis) -> np.ndarray:
-        """Encode optimized objects with the object-local search convention.
-
-        Values outside the normalized optimization bounds are deliberately
-        returned unchanged so callers can reject them explicitly.
-        """
+        """Encode local pose deltas, optionally normalized, without clipping."""
         solution = np.empty(self.solution_dim, dtype=np.float64)
         for object_index, name in enumerate(self.plan.unit):
             if name not in hypothesis.poses:
                 raise ValueError(f"Hypothesis has no pose for {name}")
             start = object_index * self.parameters_per_object
-            bounds = self.bounds[name]
+            bounds = None if self.bounds is None else self.bounds[name]
             local_delta = np.linalg.inv(self.reference_poses[name]) @ np.asarray(
                 hypothesis.poses[name], dtype=np.float64
             )
@@ -1417,9 +1416,12 @@ class HypothesisCodec:
                 raise ValueError(
                     f"Hypothesis pose for {name} must be a finite 4x4 matrix"
                 )
-            solution[start : start + 3] = local_delta[:3, 3] / bounds.translation
+            solution[start : start + 3] = local_delta[:3, 3] / (
+                1.0 if bounds is None else bounds.translation
+            )
             solution[start + 3 : start + 6] = (
-                Rotation.from_matrix(local_delta[:3, :3]).as_rotvec() / bounds.rotation
+                Rotation.from_matrix(local_delta[:3, :3]).as_rotvec()
+                / (1.0 if bounds is None else bounds.rotation)
             )
         return solution
 

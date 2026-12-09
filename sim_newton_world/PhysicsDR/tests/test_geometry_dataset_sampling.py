@@ -13,6 +13,7 @@ import numpy as np
 from sim_newton_world.PhysicsDR.GeometrySampling.catalog import FPSAGeometryCatalog
 from sim_newton_world.PhysicsDR.GeometrySampling.config import (
     DatasetVisualizationConfig,
+    DGEConfig,
     GeometryDatasetRuntimeConfig,
 )
 from sim_newton_world.PhysicsDR.GeometrySampling.feedback import (
@@ -133,38 +134,40 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
 
     def test_strict_feedback_rejects_empty_and_zero_objective_pools(self) -> None:
         pool = PositiveSeedPool(2)
-        pool.merge(
+        pool.update(
             np.asarray(((0.0, 0.0), (0.2, 0.2))),
             np.asarray((0.0, -1.0)),
         )
         emitter = SeededPhysicsFeedbackEmitter(
             pool,
-            bounds=np.asarray(((-1.0, 1.0), (-1.0, 1.0))),
             batch_size=32,
+            sigma=0.01,
             seed=4,
         )
         with self.assertRaises(EmptyPositiveSeedPool):
             emitter.ask()
 
-    def test_feedback_merges_positive_history_and_emits_16_replays(self) -> None:
-        pool = PositiveSeedPool(2)
-        pool.merge(np.asarray(((0.1, 0.1),)), np.asarray((0.3,)))
-        pool.merge(np.asarray(((0.2, 0.2),)), np.asarray((0.8,)))
-        pool.merge(np.asarray(((0.9, 0.9),)), np.asarray((0.0,)))
-        self.assertEqual(len(pool.solutions), 2)
-        self.assertAlmostEqual(pool.best_objective, 0.8)
-        emitter = SeededPhysicsFeedbackEmitter(
-            pool,
-            bounds=np.asarray(((-1.0, 1.0), (-1.0, 1.0))),
-            batch_size=32,
-            sigma=0.01,
-            seed=8,
-        )
-        values = emitter.ask()
-        self.assertEqual(values.shape, (32, 2))
-        np.testing.assert_allclose(values[:4], ((0.2, 0.2), (0.1, 0.1)) * 2)
-        self.assertTrue(np.all(values >= -1.0))
-        self.assertTrue(np.all(values <= 1.0))
+    def test_feedback_replaces_history_keeps_last_valid_and_has_no_bounds(self):
+        pool = PositiveSeedPool(6)
+        pool.update(np.zeros((1, 6)), np.array([0.9]))
+        settled = np.array([[0.2, -0.3, 0.4, 2.0, -1.0, 0.5]])
+        pool.update(np.repeat(settled, 2, axis=0), np.array([0.4, 0.5]))
+        self.assertEqual(len(pool.solutions), 1)
+        self.assertEqual(pool.best_objective, 0.5)  # Old high score is not retained.
+        for values, scores in [(np.zeros((1, 6)), [0.0]),
+                               (np.full((1, 6), np.nan), [0.9]),
+                               (np.empty((0, 6)), [])]:
+            pool.update(values, np.array(scores))
+            np.testing.assert_array_equal(pool.solutions, settled)
+        sigma = np.array([0.0005] * 3 + [np.deg2rad(0.45)] * 3)
+        first = SeededPhysicsFeedbackEmitter(pool, sigma=sigma, seed=8).ask()
+        second = SeededPhysicsFeedbackEmitter(pool, sigma=sigma, seed=8).ask()
+        np.testing.assert_array_equal(first, second)
+        np.testing.assert_array_equal(first[:16], np.repeat(settled, 16, axis=0))
+        delta = first[16:] - settled
+        self.assertTrue(np.all(np.abs(delta) < 5 * sigma))
+        self.assertTrue(np.any(delta > 0) and np.any(delta < 0))
+        self.assertTrue(np.all(first[:, 0] > 0.055))  # No old-reference clipping.
 
     def test_epoch_packing_keeps_pairing_blocks_and_geometry_limit(self) -> None:
         pairings = [
@@ -202,6 +205,15 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
         self.assertEqual(len(dedup.select(scenes)), 2)
         self.assertEqual(len(dedup.select(scenes[:2])), 1)
 
+    def test_dge_physical_mutation_scale_validation(self):
+        config = DGEConfig.from_mapping({})
+        self.assertEqual(config.translation_sigma, 0.0005)
+        self.assertEqual(config.rotation_sigma_deg, 0.45)
+        for field in ("translation_sigma", "rotation_sigma_deg"):
+            for value in (0, -1, float("nan"), float("inf")):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    DGEConfig.from_mapping({field: value})
+
     def test_runtime_defaults_and_production_config_load(self) -> None:
         config = load_config(
             REPOSITORY / "sim_newton_world/PhysicsDR/configs/Config_GeometryDataset.yaml"
@@ -216,7 +228,7 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
         self.assertEqual(runtime.batch.final_max_worlds, 2560)
         self.assertEqual(runtime.batch.max_geometries_per_support_epoch, 500)
         self.assertEqual(runtime.batch.max_geometries_per_complex_epoch, 10)
-        self.assertEqual(runtime.dge.max_rounds, 5)
+        self.assertEqual(runtime.dge.max_rounds, 10)
         self.assertEqual(runtime.dge.min_rounds, 1)
         self.assertEqual(runtime.final_duration, 10.0)
         # Visualization toggles are user preferences, tested independently of YAML defaults.
@@ -329,6 +341,7 @@ class InputSelectionTest(unittest.TestCase):
         self.assertEqual(len(pipeline.samples_by_object["tree"]), 3)
         self.assertEqual(pipeline.target_num_scenes, 1000)
         self.assertEqual(pipeline.sampling_batch_size, 500)
+        self.assertEqual(pipeline.uniform_sampling_ratio, 0.8)
         self.assertFalse(pipeline.test_mode)
 
     def test_test_mode_all_inputs_and_ignored_target(self):
@@ -347,6 +360,15 @@ class InputSelectionTest(unittest.TestCase):
         for value in (0, -1, True, 1.5, None, float("inf"), "3"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "sampling.batch_size"):
                 self.build_pipeline({"batch_size": value})
+
+    def test_uniform_sampling_ratio_validation(self):
+        for ratio in (0, 0.8, 1):
+            for test_mode in (False, True):
+                pipeline = self.build_pipeline({"uniform_sampling_ratio": ratio, "test_mode": test_mode})
+                self.assertEqual(pipeline.uniform_sampling_ratio, ratio)
+        for ratio in (-0.1, 1.1, True, None, "0.8", float("nan"), float("inf")):
+            with self.subTest(ratio=ratio), self.assertRaisesRegex(ValueError, "uniform_sampling_ratio"):
+                self.build_pipeline({"uniform_sampling_ratio": ratio})
 
     def test_empty_filters_unknown_objects_and_bad_target_fail(self):
         for sampling in (

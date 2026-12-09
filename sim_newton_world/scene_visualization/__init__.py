@@ -20,7 +20,8 @@ FRAME = "sam3d_object_local_rx90_scaled"
 
 @dataclass(frozen=True)
 class SceneVisualizationConfig:
-    enabled: bool = False
+    visualize_configurations: bool = False
+    visualize_sampling: bool = False
     render_modes: tuple = ("edgeNormals", "texture")
     resolution: tuple = (512, 512)
     views: tuple = ((45, 25), (135, 25))  # azimuth, elevation in degrees; Z up
@@ -32,14 +33,18 @@ class SceneVisualizationConfig:
     @classmethod
     def from_mapping(cls, data=None):
         values = dict(data or {})
+        # Read old exported configs; the explicit new name takes precedence.
+        if "enabled" in values:
+            values.setdefault("visualize_configurations", values.pop("enabled"))
         # Older exports saved this limit in run_config.json; render them in full.
         values.pop("max_scenes", None)
         unknown = values.keys() - cls.__dataclass_fields__.keys()
         if unknown:
             raise ValueError(f"Unknown scene_visualization fields: {sorted(unknown)}")
         config = cls(**values)
-        if not isinstance(config.enabled, bool) or not isinstance(config.gallery, bool):
-            raise ValueError("scene_visualization enabled/gallery must be booleans")
+        for name in ("visualize_configurations", "visualize_sampling", "gallery"):
+            if not isinstance(getattr(config, name), bool):
+                raise ValueError(f"scene_visualization.{name} must be a boolean")
         if type(config.workers) is not int or config.workers < 1:
             raise ValueError("scene_visualization.workers must be a positive integer")
         if type(config.samples) is not int or config.samples < 1:
@@ -164,7 +169,7 @@ def load_export(source):
 
 def render_scenes(records, output, config):
     """Wait for bounded Blender workers; render saved poses without simulation."""
-    if not config.enabled:
+    if not config.visualize_configurations:
         return None
     output = Path(output).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)

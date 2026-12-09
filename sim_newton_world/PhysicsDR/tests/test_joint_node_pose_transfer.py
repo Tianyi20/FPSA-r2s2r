@@ -129,7 +129,7 @@ class JointNodePoseTransferTest(unittest.TestCase):
         fitted = support_tests._multi_contact_pose(rotated_targets, ((0, 0),) * 3, poses)
         np.testing.assert_allclose(fitted, reference, atol=1.0e-12)
 
-    def test_optional_subset_enumeration_is_bounded_and_preserves_mandatory_set(self):
+    def test_contact_modes_are_bounded_and_keep_a_parent_anchor_per_child(self):
         targets, *_ = self.fixtures()
         targets += [
             replace(targets[2], cluster=replace(targets[2].cluster, cluster_id=i))
@@ -139,9 +139,39 @@ class JointNodePoseTransferTest(unittest.TestCase):
         self.assertEqual(len(modes), 5)
         self.assertEqual(len(modes[0]), 2)
         self.assertEqual(len(modes[1]), len(targets))
-        self.assertTrue(
-            all(mode[0] is targets[0] and mode[1] is targets[1] for mode in modes)
+        required = {(t.cluster.child, t.cluster.parent) for t in targets if t.mandatory}
+        for mode in modes:
+            self.assertEqual(
+                {(t.cluster.child, t.cluster.parent) for t in mode if t.mandatory},
+                required,
+            )
+        self.assertEqual(len(modes[2]), 1)
+
+    def test_deformed_contacts_include_single_and_multiple_anchor_subsets(self):
+        targets, *_ = self.fixtures()
+        parent = targets[:2]
+        parent += [replace(t, cluster=replace(t.cluster, child="second")) for t in parent]
+        modes = opt.contact_target_modes(parent, limit=16)
+        self.assertEqual([len(mode) for mode in modes], [4, 2, 2, 2, 2, 3, 3, 3, 3])
+        self.assertEqual(
+            [[id(t) for t in mode] for mode in modes],
+            [[id(t) for t in mode] for mode in opt.contact_target_modes(parent, limit=16)],
         )
+        for mode in modes[1:]:
+            self.assertEqual({t.cluster.child for t in mode}, {"child", "second"})
+        self.assertEqual(len(opt.contact_target_modes(parent, limit=1)), 1)
+
+    def test_optional_and_parent_clusters_are_enumerated_together(self):
+        targets, *_ = self.fixtures()
+        targets.append(replace(targets[2], cluster=replace(targets[2].cluster, cluster_id=5)))
+        modes = opt.contact_target_modes(targets, limit=32)
+        indices = {id(t): i for i, t in enumerate(targets)}
+        subsets = {frozenset(indices[id(t)] for t in mode) for mode in modes}
+        self.assertEqual(len(modes), 12)  # 3 nonempty parent subsets * 4 optional subsets
+        self.assertEqual(len(subsets), len(modes))
+        self.assertIn(frozenset((0, 2)), subsets)
+        self.assertIn(frozenset((1, 3)), subsets)
+        self.assertNotIn(frozenset((2, 3)), subsets)  # no fixed-parent seed anchor
 
 
     def test_validation_includes_joint_node_peer_without_requiring_or_forbidding_touch(

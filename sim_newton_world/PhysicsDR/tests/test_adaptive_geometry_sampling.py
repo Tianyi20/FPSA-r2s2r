@@ -23,6 +23,7 @@ def worker(units=(("a",), ("b",)), samples=None, seed_count=3):
     w = object.__new__(GeometryDatasetPipeline)
     w.raw_config = {}
     w.sampling_batch_size = 2
+    w.uniform_sampling_ratio = 0.8
     names = tuple(name for unit in units for name in unit)
     stages = tuple(StagePlan(i, unit, (PLANE,) if i == 0 else units[i - 1])
                    for i, unit in enumerate(units))
@@ -96,8 +97,20 @@ class SamplingTests(unittest.TestCase):
         w.rng.choice.return_value = 0
         batch = w._sample_batch()
         self.assertEqual([seed.seed_id for seed, _ in batch], [0, 1])
-        np.testing.assert_allclose(w.rng.choice.call_args.kwargs["p"], [1 / 11, 10 / 11])
+        np.testing.assert_allclose(w.rng.choice.call_args.kwargs["p"],
+                                   0.8 / 2 + 0.2 * np.array([1 / 11, 10 / 11]))
         self.assertEqual(w._sample_batch()[0][0].seed_id, 2)
+
+    def test_mixture_endpoints(self):
+        for ratio, expected in ((0, [1 / 11, 10 / 11]), (1, [0.5, 0.5])):
+            with self.subTest(ratio=ratio):
+                w = worker(units=(("a",),))
+                w.uniform_sampling_ratio = ratio
+                w.geometry_counts['a:1'] = 9
+                w.rng = Mock()
+                w.rng.choice.return_value = 0
+                w._sample_batch()
+                np.testing.assert_allclose(w.rng.choice.call_args.kwargs['p'], expected)
 
     def test_reproducible_unique_batches_and_fallback_exhaustion(self):
         def collect(w):
@@ -204,7 +217,8 @@ class StageTests(unittest.TestCase):
         changed_parent = replace(parent, lineage=replace(parent.lineage, hypothesis_id="another"))
         self.assertNotEqual(key, w._stage_pairing(later, w.seeds[0], chosen, changed_parent).pairing_id)
 
-    def test_real_stage_runner_chunks_by_solver_not_object_count(self):
+    @patch("sim_newton_world.PhysicsDR.GeometrySampling.pipeline.filter_and_deduplicate_joint", return_value=[None])
+    def test_real_stage_runner_chunks_by_solver_not_object_count(self, _filter):
         for unit, support, sizes in ((("a",), True, [2, 1]),
                                      (("a",), False, [1, 1, 1]),
                                      (("a", "b"), False, [1, 1, 1])):
@@ -214,7 +228,7 @@ class StageTests(unittest.TestCase):
             w.sampler = SimpleNamespace(evaluator=SimpleNamespace(batch_cache_stats=lambda: {}))
             w._stats_delta = lambda before, after: {}
             w.engine = SimpleNamespace(generate_stage=lambda requests, **kwargs: [[] for _ in requests])
-            w._prepare_pairing = lambda p: (p, {})
+            w._prepare_pairing = lambda p: (SimpleNamespace(config=w.optimizer_config), {})
             w._generated_pairing = lambda p, c, r: SimpleNamespace(pairing=p, hypotheses=[], lineages=[])
             w._visualization_meshes = lambda refs: {}
             w.visualization = SimpleNamespace(record=lambda **kw: None)

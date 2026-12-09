@@ -45,6 +45,31 @@ def _measurements(targets, selections, poses, fixed_poses, *, global_region=Fals
     return tuple(tuple(column) for column in columns)
 
 
+def generation_diagnostics(candidates, config):
+    """Independent rejection counts can overlap; they are not a partition."""
+    return {
+        "raw_count": len(candidates),
+        "solver_failed": sum(not c.success for c in candidates),
+        "gap_rejected": sum(
+            not c.gap_errors or not max(c.gap_errors) <= config.contact_gap_tolerance
+            for c in candidates
+        ),
+        "normal_rejected": sum(
+            not c.normal_errors_deg
+            or not max(c.normal_errors_deg) <= config.contact_normal_tolerance_deg
+            for c in candidates
+        ),
+        "collision_rejected": sum(
+            not c.max_penetration <= config.collision_allowance + config.collision_scale
+            for c in candidates
+        ),
+        "min_penetration_mm": min(
+            (1000 * c.max_penetration for c in candidates
+             if np.isfinite(c.max_penetration)), default=None,
+        ),
+    }
+
+
 def filter_and_deduplicate_joint(candidates, config):
     from .gpu_matching import diverse_order, tensor
 

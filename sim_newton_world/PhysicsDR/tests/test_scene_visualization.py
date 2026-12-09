@@ -21,10 +21,57 @@ from sim_newton_world.scene_visualization import (
 
 
 class SceneVisualizationTests(unittest.TestCase):
+    def test_sampling_heatmaps_aggregate_sources_and_include_unused_ids(self):
+        from matplotlib.figure import Figure
+        from sim_newton_world.scene_visualization.sampling import render_sampling_heatmaps
+        samples = {
+            'manipulated_cup': [SimpleNamespace(key=f'cup:{i}', sample_id=i) for i in (2, 10, 99)],
+            'mug_tree': [SimpleNamespace(key=f'tree:{i}', sample_id=i) for i in (1, 7)],
+        }
+        def keys(cup, tree):
+            return {'manipulated_cup': f'cup:{cup}', 'mug_tree': f'tree:{tree}'}
+        attempted = {(source, tuple(sorted(keys(cup, tree).items())))
+                     for source, cup, tree in ((1, 2, 1), (2, 2, 1), (1, 10, 7))}
+        scenes = [SimpleNamespace(geometry_keys=keys(10, 7)) for _ in range(2)]
+        save = Figure.savefig
+        def check_and_save(figure, *args, **kwargs):
+            top, bottom = figure.axes[:2]
+            np.testing.assert_array_equal(top.images[0].get_array(), [[2, 0, 0], [0, 1, 0]])
+            np.testing.assert_array_equal(bottom.images[0].get_array(), [[0, 0, 0], [0, 2, 0]])
+            self.assertEqual(len(figure.axes), 4)  # Two plots and separate colorbars.
+            self.assertEqual(top.get_xlim(), bottom.get_xlim())
+            self.assertEqual([t.get_text() for t in top.get_xticklabels()], ['2', '10', '99'])
+            self.assertIn('Batch 0002 | Total Count: 3', top.get_title())
+            self.assertIn('Total Count: 2', bottom.get_title())
+            save(figure, *args, **kwargs)
+        with tempfile.TemporaryDirectory() as directory, patch.object(Figure, 'savefig', check_and_save):
+            output = Path(directory) / 'scene_visualization/batch_0002.png'
+            render_sampling_heatmaps(samples, attempted, scenes, output, 2)
+            self.assertTrue(output.is_file())
+
+    def test_sampling_visualization_is_independent_of_blender(self):
+        from sim_newton_world.PhysicsDR.GeometrySampling.pipeline import GeometryDatasetPipeline
+        worker = object.__new__(GeometryDatasetPipeline)
+        worker.raw_config = {'scene_visualization': {
+            'visualize_configurations': False, 'visualize_sampling': True}}
+        worker.samples_by_object = {}
+        worker.attempted_combinations = set()
+        worker.scenes = [object()]
+        worker.output = Path('/tmp/unused_sampling_heatmaps')
+        with patch('sim_newton_world.scene_visualization.sampling.render_sampling_heatmaps') as heatmaps, \
+             patch('sim_newton_world.scene_visualization.render_scenes') as blender:
+            worker._visualize_scenes(2, [])
+            heatmaps.assert_called_once_with(worker.samples_by_object, worker.attempted_combinations,
+                worker.scenes, worker.output / 'scene_visualization/batch_0002.png', 2)
+            blender.assert_not_called()
+            worker.raw_config['scene_visualization']['visualize_sampling'] = False
+            worker._visualize_scenes(3, [])
+            self.assertEqual(heatmaps.call_count, 1)
+
     def test_geometry_releases_collision_and_allocator_caches_before_render(self):
         from sim_newton_world.PhysicsDR.GeometrySampling.pipeline import GeometryDatasetPipeline
         worker = object.__new__(GeometryDatasetPipeline)
-        worker.raw_config = {'scene_visualization': {'enabled': True}}
+        worker.raw_config = {'scene_visualization': {'visualize_configurations': True}}
         worker.scenes = []
         worker.assets = {}
         worker.catalog = Mock()
@@ -39,7 +86,7 @@ class SceneVisualizationTests(unittest.TestCase):
              patch('sim_newton_world.scene_visualization.render_scenes', side_effect=lambda *a: calls.append('render')):
             worker._visualize_scenes(1, [])
         self.assertEqual(calls, ['collision', 'allocators', 'render'])
-        worker.raw_config['scene_visualization']['enabled'] = False
+        worker.raw_config['scene_visualization']['visualize_configurations'] = False
         worker._visualize_scenes(2, [])
         self.assertEqual(calls, ['collision', 'allocators', 'render'])
 
@@ -150,7 +197,7 @@ class SceneVisualizationTests(unittest.TestCase):
         for settings in ({'render_modes': ['wrong']},
                          {'workers': 0}, {'workers': True}, {'samples': 0}, {'samples': True}, {'edge_normals_subdivision': 3},
                          {'resolution': [0, 512]}, {'views': [[45, 91]]},
-                         {'views': []}, {'enabled': 'false'}, {'unknown': 1}):
+                         {'views': []}, {'visualize_configurations': 'false'}, {'visualize_sampling': 'false'}, {'unknown': 1}):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 SceneVisualizationConfig.from_mapping(settings)
 
@@ -194,7 +241,7 @@ class SceneVisualizationTests(unittest.TestCase):
         self.assertFalse(hasattr(settings, 'max_scenes'))
 
     def test_empty_and_failed_blender(self):
-        settings = replace(SceneVisualizationConfig(), enabled=True, gallery=False)
+        settings = replace(SceneVisualizationConfig(), visualize_configurations=True, gallery=False)
         with tempfile.TemporaryDirectory() as directory, patch('shutil.which', return_value=None):
             render_scenes([], directory, settings)
             self.assertEqual(json.loads((Path(directory)/'render_manifest.json').read_text())['renders'], [])
@@ -208,7 +255,7 @@ class SceneVisualizationTests(unittest.TestCase):
             self.assertIn('--python-exit-code', run.call_args.args[0])
 
     def test_parallel_workers_cover_each_scene_once_with_shared_framing(self):
-        settings = SceneVisualizationConfig(enabled=True, workers=2, gallery=False,
+        settings = SceneVisualizationConfig(visualize_configurations=True, workers=2, gallery=False,
                                             render_modes=('edgeNormals',), views=((45, 25),))
         # More than the old 64-scene cap, including multiple geometry groups.
         records = [dict(group=f'g{i % 3}', scene_id=i) for i in range(70)]
@@ -238,7 +285,7 @@ class SceneVisualizationTests(unittest.TestCase):
             self.assertEqual(manifest['workers'], 2)
 
     def test_parallel_failure_does_not_publish_partial_gallery(self):
-        settings = SceneVisualizationConfig(enabled=True, workers=2, gallery=True)
+        settings = SceneVisualizationConfig(visualize_configurations=True, workers=2, gallery=True)
         barrier = threading.Barrier(2)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
@@ -286,7 +333,7 @@ class SceneVisualizationTests(unittest.TestCase):
         import sim_newton_world.run_initial_archive as entry
         config = {'scene_graph': {'optimization_plan_path': 'plan.json'},
                   'archive_compression': {'enabled': True},
-                  'scene_visualization': {'enabled': True}}
+                  'scene_visualization': {'visualize_configurations': True}}
         sampler = Mock()
         sampler.sample.return_value = []
         sampler.return_hypotheses.return_value = []

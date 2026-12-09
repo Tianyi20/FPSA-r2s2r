@@ -26,7 +26,6 @@ from sim_newton_world.PhysicsDR.core import (
     PLANE,
     HypothesisCodec,
     MeshCatalog,
-    SearchBounds,
     StagePlan,
     WorldHypothesis,
 )
@@ -53,6 +52,10 @@ from .visualization import GeometryVisualizationManager
 from .selection import passes_quality
 from ..PoseTransfer.engine import PoseTransferEngine
 from ..PoseTransfer.gpu_optimizer import uses_support_shortcut
+from ..PoseTransfer.joint_optimizer import (
+    filter_and_deduplicate_joint,
+    generation_diagnostics,
+)
 from ..PoseTransfer.config import optimizer_config
 from ..batch_scheduler import SimulationBatchScheduler
 
@@ -162,19 +165,26 @@ class GeometryDatasetPipeline:
         self.sampling = {
             "target_num_scenes": 1000,
             "batch_size": 500,
+            "uniform_sampling_ratio": 0.8,
             "test_mode": False,
             "composite_ids": None,
             "sample_ids": {},
             **config.get("sampling", {}),
         }
         unknown = set(self.sampling) - {
-            "target_num_scenes", "batch_size", "test_mode", "composite_ids", "sample_ids"
+            "target_num_scenes", "batch_size", "uniform_sampling_ratio",
+            "test_mode", "composite_ids", "sample_ids"
         }
         if unknown:
             raise ValueError(f"Unknown sampling fields: {sorted(unknown)}")
         self.sampling_batch_size = _positive_int(
             self.sampling["batch_size"], "sampling.batch_size"
         )
+        ratio = self.sampling["uniform_sampling_ratio"]
+        if (isinstance(ratio, bool) or not isinstance(ratio, (int, float))
+                or not math.isfinite(ratio) or not 0 <= ratio <= 1):
+            raise ValueError("sampling.uniform_sampling_ratio must be a finite number in [0, 1]")
+        self.uniform_sampling_ratio = float(ratio)
         self.test_mode = self.sampling["test_mode"]
         if not isinstance(self.test_mode, bool):
             raise ValueError("sampling.test_mode must be a boolean")
@@ -484,17 +494,8 @@ class GeometryDatasetPipeline:
                     hypothesis_id=f"{pairing.pairing_id}:generation:{candidate.candidate_id}",
                 )
             )
-        bounds = {
-            name: SearchBounds(
-                translation=np.full(3, self.optimizer_config.translation_bound),
-                rotation=np.full(
-                    3, math.radians(self.optimizer_config.rotation_bound_deg)
-                ),
-            )
-            for name in self.scene_graph.object_names
-        }
         codec = HypothesisCodec(
-            pairing.stage, self.assets, bounds, reference_poses=reference_poses
+            pairing.stage, self.assets, reference_poses=reference_poses
         )
         return GeneratedPairing(pairing, hypotheses, lineages, codec)
 
@@ -584,8 +585,6 @@ class GeometryDatasetPipeline:
                     solution = item.codec.encode(hypothesis)
                 except (ValueError, np.linalg.LinAlgError):
                     continue
-                solutions.append(solution)
-                objectives.append(snapshot.quality)
                 history.append(
                     EvaluatedCandidate(
                         hypothesis.copy(),
@@ -603,11 +602,10 @@ class GeometryDatasetPipeline:
                     settled_solution = item.codec.encode(settled)
                 except (ValueError, np.linalg.LinAlgError):
                     continue
-                slack = 1.0 + self.runtime.dge.bound_slack
-                if np.all(np.abs(settled_solution) <= slack):
-                    solutions.append(settled_solution)
-                    objectives.append(snapshot.quality)
-            pool.merge(np.asarray(solutions), np.asarray(objectives))
+                solutions.append(settled_solution)
+                objectives.append(snapshot.quality)
+            # Keep evaluated starts in history; only settled poses seed refinement.
+            pool.update(np.asarray(solutions), np.asarray(objectives))
             if not len(pool.solutions) or not history:
                 self.failures.append(
                     FailureRecord(
@@ -726,8 +724,52 @@ class GeometryDatasetPipeline:
                 [item[1] for item in prepared],
                 max_complex_requests=limits.max_geometries_per_complex_epoch,
             )
-            for (pairing, request, references), candidates in zip(prepared, results):
+            generation_counts = []
+            for (pairing, request, references), raw_candidates in zip(prepared, results):
+                candidates = filter_and_deduplicate_joint(raw_candidates, request.config)
+                counts = generation_diagnostics(raw_candidates, request.config)
+                counts["retained_count"] = len(candidates)
+                generation_counts.append(counts)
                 try:
+                    if not candidates:
+                        # Show the best rejected poses only for debugging. Admission
+                        # gates still run before any Bootstrap or DGE evaluation.
+                        if (
+                            raw_candidates
+                            and self.runtime.visualization.enabled
+                            and self.runtime.visualization.hypotheses
+                        ):
+                            rejected = sorted(
+                                (c for c in raw_candidates if c.success),
+                                key=lambda c: c.max_penetration,
+                            )[: self.runtime.visualization.hypothesis_top_k]
+                            if rejected:
+                                debug = self._generated_pairing(
+                                    pairing, rejected, references
+                                )
+                                self.visualization.record(
+                                    stage_name=stage.name,
+                                    phase="optimizer_rejected",
+                                    iteration=0,
+                                    group_id=pairing.pairing_id,
+                                    hypotheses=debug.hypotheses,
+                                    meshes=self._visualization_meshes(pairing.geometry_refs),
+                                    lineages=debug.lineages,
+                                )
+                        detail = (
+                            "No raw hypotheses generated" if not raw_candidates
+                            else "All hypotheses failed contact/collision gates"
+                        )
+                        detail += ": " + json.dumps(counts)
+                        ids = ", ".join(
+                            f"{name}={ref.sample_id if ref.sample_id is not None else 'identity'}"
+                            for name, ref in pairing.geometry_refs.items()
+                        )
+                        tqdm.write(
+                            f"[geometry_dataset] {stage.name}: source={pairing.source_seed.seed_id}, "
+                            f"{ids}: {detail} (rejection counts may overlap)"
+                        )
+                        raise ValueError(detail)
                     item = self._generated_pairing(pairing, candidates, references)
                     generated.append(item)
                     self.visualization.record(
@@ -741,6 +783,11 @@ class GeometryDatasetPipeline:
                     )
                 except ValueError as exc:
                     self._record_generation_failure(pairing, exc)
+            tqdm.write(
+                f"[geometry_dataset] {stage.name}: hypotheses "
+                f"raw={sum(c['raw_count'] for c in generation_counts)}, "
+                f"after gates/dedup={sum(c['retained_count'] for c in generation_counts)}"
+            )
             contexts = self._bootstrap_epoch(generated)
             branches, candidates = self._refine_contexts(contexts)
             final_candidates.extend(candidates)
@@ -755,6 +802,8 @@ class GeometryDatasetPipeline:
                     "geometry_count": len({item[0].geometry_group_key for item in prepared}),
                     "pairing_count": len(prepared),
                     "optimizer_success_count": len(generated),
+                    "raw_hypothesis_count": sum(c["raw_count"] for c in generation_counts),
+                    "admitted_hypothesis_count": sum(c["retained_count"] for c in generation_counts),
                     "positive_branch_count": len(contexts),
                     "refined_success_count": len(branches),
                     "world_limit": max_worlds,
@@ -875,11 +924,21 @@ class GeometryDatasetPipeline:
 
     def _visualize_scenes(self, batch_index, batch_scenes):
         settings = self.raw_config.get("scene_visualization", {})
-        if not settings.get("enabled", False):
+        if not settings:
             return
         from sim_newton_world.scene_visualization import (
             SceneVisualizationConfig, render_scenes, scene_records, visual_assets,
         )
+        config = SceneVisualizationConfig.from_mapping(settings)
+        if config.visualize_sampling:
+            from sim_newton_world.scene_visualization.sampling import render_sampling_heatmaps
+            render_sampling_heatmaps(
+                self.samples_by_object, self.attempted_combinations, self.scenes,
+                self.output / "scene_visualization" / f"batch_{batch_index:04d}.png",
+                batch_index,
+            )
+        if not config.visualize_configurations:
+            return
 
         # Each batch gallery contains only its own retained outputs.
         records = scene_records([scene.to_dict() for scene in batch_scenes],
@@ -889,7 +948,7 @@ class GeometryDatasetPipeline:
         self.engine.gpu.clear_cache()
         self.sampler.evaluator.release_gpu_memory()
         render_scenes(records, self.output / "scene_visualization" / f"batch_{batch_index:04d}",
-                      SceneVisualizationConfig.from_mapping(settings))
+                      config)
 
     @staticmethod
     def _combination_key(seed, references) -> tuple:
@@ -908,7 +967,10 @@ class GeometryDatasetPipeline:
             weights = np.array([
                 1.0 / (1 + self.geometry_counts[ref.key]) for ref in samples
             ])
-            probabilities[name] = weights / weights.sum()
+            weighted_prob = weights / weights.sum()
+            # Keep uniform exploration even when some geometries retain no scenes.
+            ratio = self.uniform_sampling_ratio
+            probabilities[name] = ratio / len(samples) + (1 - ratio) * weighted_prob
         batch = []
 
         def admit(seed, references):
@@ -1019,6 +1081,13 @@ class GeometryDatasetPipeline:
                     f"[geometry_dataset] Batch {batch_index}: {len(combinations)} combinations, "
                     f"dataset={previous_count}",
                 )
+                for name in self.samples_by_object:
+                    counts = Counter(refs[name].sample_id for _, refs in combinations)
+                    tqdm.write(
+                        f"[geometry_dataset] Batch {batch_index} {name}: "
+                        f"sampled={sum(counts.values())}, unique_ids={len(counts)}, "
+                        f"id_counts={dict(sorted(counts.items()))}"
+                    )
                 candidates = self._generate_through_stages(combinations)
                 self._validate_final_candidates(candidates)
                 passed_count = len(self.qualified_scenes)
@@ -1029,7 +1098,8 @@ class GeometryDatasetPipeline:
                 self._visualize_scenes(batch_index, batch_scenes)
                 tqdm.write(
                     f"[geometry_dataset] Batch {batch_index} complete: "
-                    f"quality_passed={passed_count}, dataset={len(self.scenes)} "
+                    f"new_qualified={passed_count}, new_retained={len(batch_scenes)}, "
+                    f"dataset={len(self.scenes)} "
                     f"(net {len(self.scenes) - previous_count:+d}), "
                     f"combinations={len(self.attempted_combinations)}/{self.combination_count}, "
                     f"elapsed={time.perf_counter() - batch_start:.1f}s",
@@ -1177,19 +1247,19 @@ class GeometryDatasetPipeline:
         )
         simulated, kinematic, required, forbidden = self._stage_runtime(stage)
         count = self.runtime.dge.proposals_per_round
-        slack = 1.0 + self.runtime.dge.bound_slack
         emitters = []
         for context in contexts:
-            bounds = np.tile(
-                np.asarray((-slack, slack), dtype=np.float64),
-                (context.pool.solution_dim, 1),
+            # Physical perturbation scales, independent of any reference/search box.
+            sigma = np.tile(
+                [self.runtime.dge.translation_sigma] * 3
+                + [math.radians(self.runtime.dge.rotation_sigma_deg)] * 3,
+                len(context.generated.codec.plan.unit),
             )
             emitters.append(
                 SeededPhysicsFeedbackEmitter(
                     context.pool,
-                    bounds=bounds,
                     batch_size=count,
-                    sigma=self.runtime.dge.sigma,
+                    sigma=sigma,
                     direct_seed_count=count // 2,
                     seed=_stable_seed(
                         context.generated.pairing.pairing_id, self.runtime.seed
@@ -1258,8 +1328,6 @@ class GeometryDatasetPipeline:
                                 sampled.copy(), solution.copy(), snapshot, round_lineage
                             )
                         )
-                    pool_solutions.append(solution)
-                    pool_objectives.append(snapshot.quality)
                     if snapshot.quality > context.best_snapshot.quality:
                         context.best_hypothesis = sampled.copy()
                         context.best_snapshot = snapshot
@@ -1273,10 +1341,9 @@ class GeometryDatasetPipeline:
                         settled_solution = context.generated.codec.encode(settled)
                     except (ValueError, np.linalg.LinAlgError):
                         continue
-                    if np.all(np.abs(settled_solution) <= slack):
-                        pool_solutions.append(settled_solution)
-                        pool_objectives.append(snapshot.quality)
-                context.pool.merge(
+                    pool_solutions.append(settled_solution)
+                    pool_objectives.append(snapshot.quality)
+                context.pool.update(
                     np.asarray(pool_solutions, dtype=np.float64).reshape(
                         -1, context.pool.solution_dim
                     ),
@@ -1290,8 +1357,7 @@ class GeometryDatasetPipeline:
                     context.rounds_without_improvement += 1
                 context.rounds = round_index
                 if round_index >= self.runtime.dge.min_rounds and (
-                    context.best_snapshot.quality >= self.runtime.dge.success_threshold
-                    or context.rounds_without_improvement >= self.runtime.dge.patience
+                    context.rounds_without_improvement >= self.runtime.dge.patience
                 ):
                     context.done = True
                 if self.runtime.visualization.every_dge_round:

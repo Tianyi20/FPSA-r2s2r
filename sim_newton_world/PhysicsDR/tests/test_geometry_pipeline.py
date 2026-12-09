@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 import numpy as np
-from sim_newton_world.PhysicsDR.core import WorldHypothesis
+from sim_newton_world.PhysicsDR.core import HypothesisCodec, WorldHypothesis
 from sim_newton_world.PhysicsDR.GeometrySampling.models import (
     BranchLineage,
     SceneRecord,
@@ -174,11 +174,54 @@ class SelectionTests(unittest.TestCase):
 
 
 class DGETests(unittest.TestCase):
+    def test_bootstrap_and_rounds_use_latest_settled_poses_beyond_old_bounds(self):
+        worker = object.__new__(GeometryDatasetPipeline)
+        worker.runtime = GeometryDatasetRuntimeConfig.from_mapping({
+            "dge": {"max_rounds": 3, "proposals_per_round": 4},
+            "visualization": {"enabled": False, "every_dge_round": False},
+        })
+        stage = SimpleNamespace(index=1, name="child", unit=("a",))
+        worker.final_stage, worker.failures = stage, []
+        worker._stage_runtime = lambda _: (("a",), (), (), ())
+        codec = HypothesisCodec(stage, {"a": SimpleNamespace(nominal_pose=np.eye(4))})
+        initial = codec.decode(np.zeros(6))
+        lineage = BranchLineage(192, 1, {"a": "identity"})
+        pairing = SimpleNamespace(stage=stage, pairing_id="test", parent_branch_id="parent",
+            geometry_refs={"a": SimpleNamespace(key="identity")},
+            source_seed=SimpleNamespace(seed_id=192))
+        generated = SimpleNamespace(pairing=pairing, codec=codec,
+                                   hypotheses=[initial], lineages=[lineage])
+        calls = []
+        def evaluate(hypotheses, **kwargs):
+            calls.append([codec.encode(h) for h in hypotheses])
+            # Bootstrap moves 20 cm; next round moves further, then all fail.
+            position = [0.2, 0.3, 0.4, 0.5][len(calls)-1]
+            quality = [0.7, 0.5, 0.0, 0.6][len(calls)-1]
+            settled = codec.decode(np.array([position, 0, 0, 1.5, 0, 0]))
+            return SimpleNamespace(qualities=[quality]*len(hypotheses),
+                settled_poses=[settled.poses]*len(hypotheses))
+        worker.batch_scheduler = SimpleNamespace(evaluate=evaluate)
+        with patch("sim_newton_world.PhysicsDR.GeometrySampling.pipeline._physics_snapshot",
+                   side_effect=lambda ev,i,pairs: snapshot(ev.qualities[i])):
+            contexts = worker._bootstrap_epoch([generated])
+            np.testing.assert_allclose(contexts[0].pool.solutions[0], [0.2,0,0,1.5,0,0])
+            worker._refine_contexts(contexts)
+        for round_index, expected_x in enumerate([0.2, 0.3, 0.3], start=1):
+            # Direct replays are the latest settled pose, including after a failed round.
+            np.testing.assert_allclose(calls[round_index][:2],
+                                       [[expected_x,0,0,1.5,0,0]]*2)
+            mutated = np.asarray(calls[round_index][2:])
+            self.assertTrue(np.all(np.abs(mutated[:,0]-expected_x) < 0.005))
+        np.testing.assert_allclose(contexts[0].pool.solutions[0], [0.5,0,0,1.5,0,0])
+        self.assertEqual(contexts[0].best_snapshot.quality, 0.7)
+        np.testing.assert_array_equal(contexts[0].best_hypothesis.poses["a"], np.eye(4))
+
     def test_active_contexts_mix_without_replaying_finished_slots(self):
         worker = object.__new__(GeometryDatasetPipeline)
         worker.runtime = GeometryDatasetRuntimeConfig.from_mapping(
             {
-                "dge": {"min_rounds": 1, "max_rounds": 2, "proposals_per_round": 4},
+                "dge": {"min_rounds": 1, "max_rounds": 3, "patience": 1,
+                        "proposals_per_round": 4},
                 "visualization": {"enabled": False, "every_dge_round": False},
             }
         )
@@ -190,8 +233,13 @@ class DGETests(unittest.TestCase):
 
         def evaluate(hypotheses, **kwargs):
             calls.append(len(hypotheses))
-            # First context reaches success immediately; second remains active.
-            qualities = ([0.95] * 4 + [0.5] * 4) if len(calls) == 1 else [0.6] * 4
+            # High quality alone does not stop refinement. The first context
+            # stops after stagnating; the second improves until the round limit.
+            qualities = [
+                [0.95] * 4 + [0.5] * 4,
+                [0.95] * 4 + [0.6] * 4,
+                [0.7] * 4,
+            ][len(calls) - 1]
             return SimpleNamespace(
                 qualities=qualities, settled_poses=[h.poses for h in hypotheses]
             )
@@ -200,14 +248,14 @@ class DGETests(unittest.TestCase):
         contexts = []
         for source in (192, 2510):
             h = WorldHypothesis({"a": np.eye(4)})
-            pool = PositiveSeedPool(1, max_size=8)
-            pool.merge(np.array([[0.0]]), np.array([0.4]))
+            pool = PositiveSeedPool(6, max_size=8)
+            pool.update(np.zeros((1, 6)), np.array([0.4]))
             lineage = BranchLineage(source, 1, {"a": str(source)})
             codec = SimpleNamespace(
-                solution_dim=1,
+                solution_dim=6,
                 plan=stage,
                 decode=lambda s: WorldHypothesis({"a": np.eye(4)}),
-                encode=lambda h: np.zeros(1),
+                encode=lambda h: np.zeros(6),
             )
             pairing = SimpleNamespace(
                 stage=stage,
@@ -223,7 +271,7 @@ class DGETests(unittest.TestCase):
                     h,
                     snapshot(0.4),
                     lineage,
-                    [EvaluatedCandidate(h, np.zeros(1), snapshot(0.4), lineage)],
+                    [EvaluatedCandidate(h, np.zeros(6), snapshot(0.4), lineage)],
                     snapshot(0.4),
                     0.4,
                 )
@@ -233,9 +281,9 @@ class DGETests(unittest.TestCase):
             side_effect=lambda ev, i, pairs: snapshot(ev.qualities[i]),
         ):
             branches, final = worker._refine_contexts(contexts)
-        self.assertEqual(calls, [8, 4])
-        self.assertEqual([b.dge_rounds for b in branches], [1, 2])
-        self.assertEqual(len(final), 14)
+        self.assertEqual(calls, [8, 8, 4])
+        self.assertEqual([b.dge_rounds for b in branches], [2, 3])
+        self.assertEqual(len(final), 22)
         ids = [c.lineage.hypothesis_id for c in final if c.lineage.dge_round]
         self.assertEqual(len(ids), len(set(ids)))
         self.assertTrue(
@@ -248,7 +296,8 @@ class DGETests(unittest.TestCase):
 
 
 class AdaptiveAdmissionTests(unittest.TestCase):
-    def test_every_dispatched_positive_context_reaches_dge(self):
+    @patch("sim_newton_world.PhysicsDR.GeometrySampling.pipeline.filter_and_deduplicate_joint", return_value=[None])
+    def test_every_dispatched_positive_context_reaches_dge(self, _filter):
         from unittest.mock import Mock
         w = object.__new__(GeometryDatasetPipeline)
         stage = SimpleNamespace(index=1, name="stage", unit=("a",))
@@ -264,7 +313,7 @@ class AdaptiveAdmissionTests(unittest.TestCase):
         w._visualization_meshes = lambda refs: {}
         pairs = [SimpleNamespace(pairing_id=str(i), geometry_group_key=str(i),
             geometry_refs={}, source_seed=SimpleNamespace(seed_id=i)) for i in (192, 2510)]
-        w._prepare_pairing = lambda p: (SimpleNamespace(reference_poses={}, fixed_objects={}), {})
+        w._prepare_pairing = lambda p: (SimpleNamespace(reference_poses={}, fixed_objects={}, config=w.optimizer_config), {})
         w._generated_pairing = lambda p,c,r: SimpleNamespace(pairing=p, hypotheses=[], lineages=[])
         contexts = [SimpleNamespace(generated=SimpleNamespace(pairing=p)) for p in pairs]
         w._bootstrap_epoch = lambda generated: contexts
