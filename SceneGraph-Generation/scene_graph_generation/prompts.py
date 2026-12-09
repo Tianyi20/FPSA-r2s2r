@@ -29,40 +29,30 @@ its pair and type; follow those labels exactly.
 
 
 def inventory_prompt(
-    object_ids: list[str],
-    instance_colors: dict[str, list[int]],
+    object_id: str,
     view_count: int,
 ) -> str:
-    inputs = _input_description(instance_colors, view_count)
     return f"""
 You are a careful multi-view visual scene parser for physical scene reconstruction.
-You are given original RGB images and corresponding color instance-segmentation images
-of the same static scene. This is the object-inventory stage.
-{inputs}
+This is the object-inventory stage for exactly one object, {object_id!r}.
+
+The {view_count} input images show that same object in views 1 through {view_count}.
+In every image, pixels belonging to the object are copied unchanged from the original
+RGB scene. The background is dimmed and a thin white outline is drawn strictly outside
+the object. The dimming and outline are annotations, not part of its appearance.
+Describe the object only from its unchanged RGB pixels across the supplied views.
 Do not assume depth, point clouds, meshes, simulator state, or hidden geometry.
 
-The complete object-id registry is:
-{json.dumps(object_ids, indent=2, ensure_ascii=False)}
-
-Identify each registered object consistently across all views. Use every id exactly
-as written. Do not rename, merge, split, omit, or invent objects. No category,
-material, color, or appearance descriptions are provided in the registry.
-For each object, copy its exact three-number segmentation RGB value from the mapping
-into instance_rgb_color. To prevent false-color leakage in this compact model, do
-not mention any real or segmentation color and do not infer material. Describe only
-the object's category, geometry, location, orientation, and occlusion from RGB.
+Do not rename, merge, split, omit, or invent objects. Describe its category, real
+RGB-grounded appearance, geometry, location, orientation, and occlusion. Mention a
+color or material only when it is consistently supported by the unchanged object
+pixels; never use the white annotation outline or dimmed background as evidence.
 
 Return strict JSON only with this schema:
 {{
-  "objects": [
-    {{
-      "id": "registered_id",
-      "description": "category, geometry, location, orientation, and occlusion",
-      "instance_rgb_color": [255, 0, 0],
-      "visible_in_views": [1, 2],
-      "cross_view_identity_confidence": 0.90
-    }}
-  ]
+  "description": "RGB-grounded category, appearance, geometry, location, orientation, and occlusion",
+  "visible_in_views": [1, 2],
+  "cross_view_identity_confidence": 0.90
 }}
 """.strip()
 

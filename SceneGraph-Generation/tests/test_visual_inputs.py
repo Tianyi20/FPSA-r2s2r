@@ -4,6 +4,7 @@ from PIL import Image
 
 from scene_graph_generation.pipeline import (
     _bounded_view_schema,
+    _prepare_inventory_inputs,
     _prepare_visual_inputs,
 )
 from scene_graph_generation.schemas import PhysicalSceneGraph
@@ -48,6 +49,36 @@ def test_visual_inputs_pair_rgb_with_one_colored_segmentation(tmp_path):
         assert segmentation.getpixel((0, 0)) == (255, 0, 0)
         assert segmentation.getpixel((2, 1)) == (0, 255, 0)
         assert segmentation.getpixel((1, 1)) == (0, 0, 0)
+
+
+def test_inventory_inputs_preserve_object_rgb_and_dim_background(tmp_path):
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    rgb_path = images_dir / "1.png"
+    rgb = Image.new("RGB", (15, 15), (100, 80, 60))
+    rgb.putpixel((7, 7), (12, 34, 56))
+    rgb.save(rgb_path)
+
+    object_dir = tmp_path / "object_a"
+    object_dir.mkdir()
+    mask = Image.new("RGBA", rgb.size, (0, 0, 0, 0))
+    mask.putpixel((7, 7), (255, 255, 255, 255))
+    mask.save(object_dir / "1.png")
+
+    inputs = _prepare_inventory_inputs(
+        tmp_path,
+        [rgb_path],
+        ["object_a"],
+        tmp_path / "artifacts" / "inventory_highlights",
+    )
+
+    highlighted_paths, labels = inputs["object_a"]
+    assert len(highlighted_paths) == 1
+    assert "object 'object_a'" in labels[0]
+    with Image.open(highlighted_paths[0]) as highlighted:
+        assert highlighted.getpixel((7, 7)) == (12, 34, 56)
+        assert highlighted.getpixel((0, 0)) == (15, 12, 9)
+        assert highlighted.getpixel((7, 6)) == (255, 255, 255)
 
 
 def test_missing_corresponding_mask_fails(tmp_path):

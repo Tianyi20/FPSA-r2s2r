@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter
 
 from .physics_ordering import (
     compute_physics_optimization_order,
@@ -17,6 +17,7 @@ from .prompts import (
 )
 from .qwen_vl import QwenVL
 from .schemas import (
+    InventoryObject,
     ObjectInventory,
     PhysicalSceneGraph,
     normalize_root_directions,
@@ -52,6 +53,66 @@ _INSTANCE_PALETTE = [
     (255, 128, 0),
     (128, 0, 255),
 ]
+
+
+def _prepare_inventory_inputs(
+    dataset_dir: Path,
+    image_paths: list[Path],
+    object_ids: list[str],
+    output_dir: Path,
+) -> dict[str, tuple[list[Path], list[str]]]:
+    """Create one RGB-preserving highlighted view set per object."""
+    inventory_inputs: dict[str, tuple[list[Path], list[str]]] = {}
+    for object_id in object_ids:
+        object_output_dir = output_dir / object_id
+        object_output_dir.mkdir(parents=True, exist_ok=True)
+        highlighted_paths: list[Path] = []
+        image_labels: list[str] = []
+        for view_index, image_path in enumerate(image_paths, start=1):
+            with Image.open(image_path) as image:
+                rgb = image.convert("RGB")
+            mask_path = dataset_dir / object_id / f"{image_path.stem}.png"
+            if not mask_path.is_file():
+                raise FileNotFoundError(
+                    f"Missing mask for {object_id!r}, view {image_path.stem}: "
+                    f"{mask_path}"
+                )
+            with Image.open(mask_path) as mask_image:
+                if mask_image.size != rgb.size:
+                    raise ValueError(
+                        f"Mask size {mask_image.size} does not match RGB size "
+                        f"{rgb.size}: {mask_path}"
+                    )
+                mask = (
+                    mask_image.getchannel("A")
+                    if "A" in mask_image.getbands()
+                    else mask_image.convert("L")
+                )
+                mask = mask.point(lambda value: 255 if value else 0)
+
+            highlighted = Image.blend(
+                Image.new("RGB", rgb.size, (0, 0, 0)),
+                rgb,
+                0.15,
+            )
+            if mask.getbbox() is not None:
+                expanded = mask.filter(ImageFilter.MaxFilter(9))
+                exterior_outline = ImageChops.subtract(expanded, mask)
+                highlighted.paste((255, 255, 255), mask=exterior_outline)
+                # Paste this last so every object pixel remains exact source RGB.
+                highlighted.paste(rgb, mask=mask)
+
+            highlighted_path = object_output_dir / f"{image_path.stem}.png"
+            highlighted.save(highlighted_path)
+            highlighted_paths.append(highlighted_path)
+            image_labels.append(
+                f"RGB-preserving highlight for object {object_id!r}, "
+                f"view_{view_index}; object pixels are original RGB, the "
+                "background is dimmed, and the white exterior outline is an "
+                "annotation"
+            )
+        inventory_inputs[object_id] = (highlighted_paths, image_labels)
+    return inventory_inputs
 
 
 def _prepare_visual_inputs(
@@ -133,6 +194,35 @@ def _bounded_view_schema(
     return schema
 
 
+def _inventory_description_schema(view_count: int) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "description": {"type": "string", "minLength": 1},
+            "visible_in_views": {
+                "type": "array",
+                "items": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": view_count,
+                },
+                "maxItems": view_count,
+            },
+            "cross_view_identity_confidence": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 1.0,
+            },
+        },
+        "required": [
+            "description",
+            "visible_in_views",
+            "cross_view_identity_confidence",
+        ],
+        "additionalProperties": False,
+    }
+
+
 def run_pipeline(
     *,
     client: QwenVL,
@@ -154,21 +244,34 @@ def run_pipeline(
             artifacts_dir / "colored_segmentations",
         )
     )
+    inventory_inputs = _prepare_inventory_inputs(
+        dataset_dir,
+        image_paths,
+        object_ids,
+        artifacts_dir / "inventory_highlights",
+    )
     scene_id = dataset_dir.name
 
-    inventory_payload = client.generate_json(
-        inventory_prompt(object_ids, instance_colors, len(image_paths)),
-        visual_inputs,
-        max_new_tokens=max_new_tokens,
-        json_schema=_bounded_view_schema(
-            ObjectInventory.model_json_schema(),
-            "InventoryObject",
-            "visible_in_views",
-            len(image_paths),
-        ),
-        image_labels=image_labels,
-    )
-    inventory = ObjectInventory.model_validate(inventory_payload)
+    inventory_objects = []
+    for object_id in object_ids:
+        highlighted_paths, highlighted_labels = inventory_inputs[object_id]
+        inventory_payload = client.generate_json(
+            inventory_prompt(object_id, len(image_paths)),
+            highlighted_paths,
+            max_new_tokens=max_new_tokens,
+            json_schema=_inventory_description_schema(len(image_paths)),
+            image_labels=highlighted_labels,
+        )
+        inventory_objects.append(
+            InventoryObject.model_validate(
+                {
+                    "id": object_id,
+                    "instance_rgb_color": instance_colors[object_id],
+                    **inventory_payload,
+                }
+            )
+        )
+    inventory = ObjectInventory(objects=inventory_objects)
     inventory_by_id = {item.id for item in inventory.objects}
     if inventory_by_id != set(object_ids):
         raise ValueError(
