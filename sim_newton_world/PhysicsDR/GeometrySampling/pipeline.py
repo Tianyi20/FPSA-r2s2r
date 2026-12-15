@@ -927,7 +927,7 @@ class GeometryDatasetPipeline:
         if not settings:
             return
         from sim_newton_world.scene_visualization import (
-            SceneVisualizationConfig, render_scenes, scene_records, visual_assets,
+            SceneVisualizationConfig, save_render_input, scene_records, visual_assets,
         )
         config = SceneVisualizationConfig.from_mapping(settings)
         if config.visualize_sampling:
@@ -943,12 +943,12 @@ class GeometryDatasetPipeline:
         # Each batch gallery contains only its own retained outputs.
         records = scene_records([scene.to_dict() for scene in batch_scenes],
                                 visual_assets(self.assets), self.catalog.manifest_snapshot())
-        # Collision sessions also retain Newton batches; release their references
-        # before returning allocator caches to the driver for Blender.
-        self.engine.gpu.clear_cache()
-        self.sampler.evaluator.release_gpu_memory()
-        render_scenes(records, self.output / "scene_visualization" / f"batch_{batch_index:04d}",
-                      config)
+        # The CLI renders only after this sampling process has exited.
+        path = save_render_input(
+            records, self.output / "scene_visualization" / f"batch_{batch_index:04d}", config
+        )
+        tqdm.write(f"[scene_visualization] Saved {len(records)} scenes for deferred rendering: {path}")
+        return path
 
     @staticmethod
     def _combination_key(seed, references) -> tuple:
@@ -1066,6 +1066,7 @@ class GeometryDatasetPipeline:
         return []
 
     def run(self):
+        self.render_inputs = []
         try:
             target = "exhaust selected inputs (test mode)" if self.test_mode else str(self.target_num_scenes)
             tqdm.write(f"[geometry_dataset] Sampling started: target={target}, output={self.output}")
@@ -1095,7 +1096,9 @@ class GeometryDatasetPipeline:
                 batch_scenes = self._select_scenes()
                 self.engine.timings["deduplication"] += time.perf_counter() - start
                 self._flush_rollouts()
-                self._visualize_scenes(batch_index, batch_scenes)
+                render_input = self._visualize_scenes(batch_index, batch_scenes)
+                if render_input is not None:
+                    self.render_inputs.append(str(render_input))
                 tqdm.write(
                     f"[geometry_dataset] Batch {batch_index} complete: "
                     f"new_qualified={passed_count}, new_retained={len(batch_scenes)}, "

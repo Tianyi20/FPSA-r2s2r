@@ -39,7 +39,7 @@ scene_visualization:
   edge_normals_subdivision: 2
 ```
 
-- Geometry Dataset：每批 Final Validation → 质量筛选 → 增量去重之后、最终 export 之前，在 `scene_visualization/batch_0001/` 等目录仅渲染本批新产出且经累计 FPS 压缩后仍保留的 scenes，各批 Gallery 相互独立，不重复渲染前批保留记录。本批没有保留新场景时生成空 Gallery。历史 Gallery 中的场景可能在后续压缩中被替换；检查最终完整 Dataset 请使用独立入口。
+- Geometry Dataset：每批 Final Validation → 质量筛选 → 增量去重后，只在 `scene_visualization/batch_0001/render_input.json` 等文件保存本批新产出且经累计 FPS 压缩后仍保留的 scenes。全部采样和 Dataset Export 完成、采样子进程退出后，主控制进程才逐批启动 Blender；主进程不加载 Newton/Warp。各批 Gallery 相互独立，不重复渲染前批保留记录。本批没有保留新场景时生成空 Gallery。历史 Gallery 中的场景可能在后续压缩中被替换；检查最终完整 Dataset 请使用独立入口。
 - Initial Archive：仅在本次压缩成功后读取 `compressed_initial_archive.json`，写入 `scene_visualization/`。关闭压缩或验证时不会把未压缩结果当成最终压缩结果。
 - `--no-visualization` 同时关闭此功能；原有 `final_validation` rollout 视频继续独立用于调试，可能包含未通过筛选/去重的候选。
 - 渲染全部保留 configurations，不设场景数量上限；每个场景渲染所有 mode × view。Pipeline 每批仅展示本批保留结果；独立入口展示导出 Dataset 的全部场景。Gallery 按 Geometry 分组分页展示。旧导出配置中的 `max_scenes` 会被忽略。
@@ -70,3 +70,16 @@ Blender 由 PATH 查找，在独立后台进程运行 GPU Cycles（默认 100 sa
 - `index.html`：按 Geometry Combination 分组浏览 Gallery。
 - `blender.log`（串行）或 `blender_worker_XXX.log`（并行）：导入与渲染日志。
 - `render_manifest.worker_XXX.json`：各 worker 的结果；成功后统一合并为 `render_manifest.json`。
+
+## 重新渲染已保存的 Batch
+
+渲染失败不会影响已经导出的 Dataset。保留 `render_input.json` 及其引用的 Visual Mesh，即可重新渲染，无需物理采样。默认使用保存的配置与原目录；支持 `--workers`、`--config`、`--output` 覆盖。重跑会重新渲染所选 batch。
+
+```bash
+# 所有 batch，保持原来的目录和 Gallery 结构
+python -m sim_newton_world.run_scene_visualization --input outputs/geometry_dataset/ExtractCupOnRack/scene_visualization
+# 仅一个 batch（也可直接传 render_input.json）
+python -m sim_newton_world.run_scene_visualization --input outputs/geometry_dataset/ExtractCupOnRack/scene_visualization/batch_0002
+```
+
+直接调用 `GeometryDatasetPipeline.run()` 只执行采样、导出及保存渲染输入；自动等待采样进程退出后渲染的控制逻辑位于 `run_geometry_dataset` CLI。

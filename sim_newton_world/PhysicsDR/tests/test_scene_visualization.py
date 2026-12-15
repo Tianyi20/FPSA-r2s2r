@@ -68,27 +68,89 @@ class SceneVisualizationTests(unittest.TestCase):
             worker._visualize_scenes(3, [])
             self.assertEqual(heatmaps.call_count, 1)
 
-    def test_geometry_releases_collision_and_allocator_caches_before_render(self):
+    def test_geometry_saves_render_input_without_launching_blender(self):
         from sim_newton_world.PhysicsDR.GeometrySampling.pipeline import GeometryDatasetPipeline
         worker = object.__new__(GeometryDatasetPipeline)
         worker.raw_config = {'scene_visualization': {'visualize_configurations': True}}
-        worker.scenes = []
         worker.assets = {}
-        worker.catalog = Mock()
-        worker.output = Path('/tmp/unused_gallery')
-        worker.engine = Mock()
-        worker.sampler = Mock()
-        calls = []
-        worker.engine.gpu.clear_cache.side_effect = lambda: calls.append('collision')
-        worker.sampler.evaluator.release_gpu_memory.side_effect = lambda: calls.append('allocators')
-        with patch('sim_newton_world.scene_visualization.scene_records', return_value=[]), \
-             patch('sim_newton_world.scene_visualization.visual_assets', return_value={}), \
-             patch('sim_newton_world.scene_visualization.render_scenes', side_effect=lambda *a: calls.append('render')):
-            worker._visualize_scenes(1, [])
-        self.assertEqual(calls, ['collision', 'allocators', 'render'])
-        worker.raw_config['scene_visualization']['visualize_configurations'] = False
-        worker._visualize_scenes(2, [])
-        self.assertEqual(calls, ['collision', 'allocators', 'render'])
+        worker.catalog, worker.engine, worker.sampler = Mock(), Mock(), Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            worker.output = Path(directory)
+            with patch('sim_newton_world.scene_visualization.scene_records', return_value=[]), \
+                 patch('sim_newton_world.scene_visualization.render_scenes') as render, \
+                 patch('shutil.which', side_effect=AssertionError('No Blender check during sampling')):
+                job = worker._visualize_scenes(1, [])
+                self.assertEqual(job, worker.output / 'scene_visualization/batch_0001/render_input.json')
+                self.assertEqual(json.loads(job.read_text())['scenes'], [])
+                render.assert_not_called()
+                worker.engine.gpu.clear_cache.assert_not_called()
+                worker.sampler.evaluator.release_gpu_memory.assert_not_called()
+                worker.raw_config['scene_visualization']['visualize_configurations'] = False
+                self.assertIsNone(worker._visualize_scenes(2, []))
+
+    def test_controller_waits_for_process_exit_and_preserves_export_on_render_failure(self):
+        import os
+        import sim_newton_world.run_geometry_dataset as entry
+        real_run = subprocess.run
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            dataset = output / 'scenes.jsonl'
+            job = output / 'scene_visualization/batch_0001/render_input.json'
+            marker = output / 'child_pid'
+            def sampling(command, **kwargs):
+                receipt = command[command.index('--sampling-result') + 1]
+                # A real child exports data and writes the receipt before exiting.
+                code = """import json, os, pathlib, sys
+out, receipt, job = map(pathlib.Path, sys.argv[1:])
+(out/'child_pid').write_text(str(os.getpid()))
+(out/'scenes.jsonl').write_text('exported dataset')
+receipt.write_text(json.dumps({'output':str(out), 'render_inputs':[str(job)]}))
+"""
+                return real_run([sys.executable, '-c', code, str(output), receipt, str(job)], **kwargs)
+            def rendering(path):
+                self.assertEqual(path, str(job))
+                self.assertEqual(dataset.read_text(), 'exported dataset')
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(marker.read_text()), 0)
+                raise RuntimeError('simulated Blender OOM')
+            with patch('sys.argv', ['run_geometry_dataset']), \
+                 patch.object(entry.subprocess, 'run', side_effect=sampling), \
+                 patch('sim_newton_world.scene_visualization.render_saved_input', side_effect=rendering):
+                with self.assertRaisesRegex(SystemExit, 'Dataset remains exported'):
+                    entry.main()
+            self.assertEqual(dataset.read_text(), 'exported dataset')
+
+    def test_sampling_failure_never_launches_blender(self):
+        import sim_newton_world.run_geometry_dataset as entry
+        with patch('sys.argv', ['run_geometry_dataset']), \
+             patch.object(entry.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'sampling')), \
+             patch('sim_newton_world.scene_visualization.render_saved_input') as render:
+            with self.assertRaises(subprocess.CalledProcessError):
+                entry.main()
+            render.assert_not_called()
+
+    def test_controller_import_does_not_load_physics(self):
+        subprocess.run([sys.executable, '-c',
+            "import sys; import sim_newton_world.run_geometry_dataset; "
+            "assert not {'torch','warp','newton'} & sys.modules.keys()"], check=True)
+
+    def test_standalone_replays_saved_batch_jobs(self):
+        from sim_newton_world.scene_visualization import save_render_input, render_saved_input
+        import sim_newton_world.run_scene_visualization as entry
+        settings = SceneVisualizationConfig(visualize_configurations=True, workers=2)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            jobs = [save_render_input([{'scene_id': i}], output / f'batch_{i:04d}', settings)
+                    for i in (1, 2)]
+            with patch('sim_newton_world.scene_visualization.render_scenes') as render:
+                render_saved_input(jobs[0])
+                saved_settings = SceneVisualizationConfig.from_mapping(json.loads(jobs[0].read_text())['config'])
+                self.assertEqual(render.call_args.args, ([{'scene_id': 1}], jobs[0].parent, saved_settings))
+                render.reset_mock()
+                with patch('sys.argv', ['run_scene_visualization', '--input', str(output), '--workers', '1']):
+                    entry.main()
+                self.assertEqual([c.args[1] for c in render.call_args_list], [j.parent for j in jobs])
+                self.assertTrue(all(c.args[2].workers == 1 for c in render.call_args_list))
 
     def test_external_render_releases_allocators_and_restores_warp_threshold(self):
         import sim_newton_world.PhysicsDR.simulation as simulation

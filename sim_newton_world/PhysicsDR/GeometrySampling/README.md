@@ -89,7 +89,7 @@ dataset_generation:
 - `visualization.transferred_anchors` 独立控制源/FPSA anchor、patch、法线对照图和 JSON，复用独立 Pose Transfer 的绘图函数；位于各 Stage 的 `anchors` 目录，具体路径见可视化 manifest。`hypotheses: false` 不会关闭 anchor 图，命中阶段缓存时不重复绘制。
 - `visualization.hypotheses` 输出通过生成门槛的候选图；某个组合全部失败时，在 `optimizer_rejected` 中显示穿透最小的候选（最多 `hypothesis_top_k` 个），仅用于调试，不进入 Bootstrap。控制台和 `failures.jsonl` 记录原始数量及各门槛的拒绝数量，拒绝数量可能重叠。
 
-最终 Dataset 的静态检查使用独立的顶层 `scene_visualization`，默认关闭。开启后每批去重完成会用独立 Blender 进程渲染本批新产出且经 FPS 保留的全部 scenes，输出 `scene_visualization/batch_XXXX/`；各批 Gallery 相互独立，不重复渲染前批保留场景。独立入口可直接读取已有导出并渲染完整 Dataset，无需重新采样；参见 [独立入口、配置和 Gallery 说明](../../scene_visualization/README.md)。
+最终 Dataset 的静态检查使用独立的顶层 `scene_visualization`，默认关闭。开启后每批去重完成只保存本批新产出且经 FPS 保留的 scenes 到 `scene_visualization/batch_XXXX/render_input.json`。CLI 等全部采样和 Dataset Export 完成、物理采样子进程完全退出后，再统一启动 Blender 渲染，输出目录不变；各批 Gallery 相互独立，不重复渲染前批保留场景。独立入口可直接读取已有导出并渲染完整 Dataset，无需重新采样；参见 [独立入口、配置和 Gallery 说明](../../scene_visualization/README.md)。
 
 每批将已有 Dataset 与新通过场景合并，按完整 Geometry identity 分组，直接复用 `PhysicsDR/archive_compression.py` 中 Initial Archive 使用的 FPS 和 Relative SE(3) Distance。先选质量最高的场景，随后选离已选集合最远的场景；等距按质量和稳定场景排序破同分。同 source 的不同场景可独立参加选择，不同 Geometry identity 不相互压缩。所有输入的累积 `merged_source_ids` 及自身来源合并到最近代表。
 

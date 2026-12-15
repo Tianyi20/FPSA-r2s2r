@@ -5,18 +5,14 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 if str(REPOSITORY) not in sys.path:
     sys.path.insert(0, str(REPOSITORY))
-
-from sim_newton_world.PhysicsDR.GeometrySampling.pipeline import (  # noqa: E402
-    GeometryDatasetPipeline,
-)
-from sim_newton_world.PhysicsDR.PoseTransfer.config import load_config  # noqa: E402
-
 
 DEFAULT_CONFIG = (
     Path(__file__).resolve().parent / "PhysicsDR/configs/Config_GeometryDataset.yaml"
@@ -33,6 +29,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--target-num-scenes', type=int)
     parser.add_argument('--test-mode', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--no-visualization', action='store_true')
+    parser.add_argument('--sampling-result', type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
         "--smoke",
         action="store_true",
@@ -74,6 +71,32 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
 
 def main() -> None:
     args = parse_args()
+    if args.sampling_result is None:
+        # The controller never imports the physics stack or creates a CUDA context.
+        with tempfile.TemporaryDirectory(prefix="geometry_sampling_") as directory:
+            result_path = Path(directory) / "result.json"
+            subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:],
+                 '--sampling-result', str(result_path)], check=True,
+            )
+            result = json.loads(result_path.read_text())
+        print(f"[geometry_dataset] Sampling process exited; "
+              f"{len(result['render_inputs'])} saved batches to render", flush=True)
+        from sim_newton_world.scene_visualization import render_saved_input
+        for path in result['render_inputs']:
+            try:
+                render_saved_input(path)
+            except RuntimeError as exc:
+                raise SystemExit(
+                    f"{exc}\nDataset remains exported at {result['output']}. "
+                    f"Retry with: python -m sim_newton_world.run_scene_visualization "
+                    f"--input {Path(path).parent.parent}"
+                ) from exc
+        return
+
+    # All Newton/Warp imports and allocations are confined to the child process.
+    from sim_newton_world.PhysicsDR.GeometrySampling.pipeline import GeometryDatasetPipeline
+    from sim_newton_world.PhysicsDR.PoseTransfer.config import load_config
     config = apply_overrides(load_config(args.config), args)
     pipeline = GeometryDatasetPipeline(
         config,
@@ -86,6 +109,9 @@ def main() -> None:
         f"Geometry dataset written to {output}: scenes={report['scene_count']}, "
         f"status={report['status']}"
     )
+    args.sampling_result.write_text(json.dumps(
+        {'output': str(output), 'render_inputs': pipeline.render_inputs}
+    ))
 
 
 if __name__ == "__main__":

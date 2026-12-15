@@ -29,7 +29,7 @@ optimizer:
   parent_hypothesis_count: 1
   # Complex Contact Hypothesis Generation (Multiple Contact Modes)
   # 每个组合的总候选预算，由所有接触子集共享；不是每个子集各生成这么多。
-  hypothesis_count: 256
+  hypothesis_count: 128
   # number of hypotheses that can be calculated per optimizer iteration
   gpu_batch_size: 256
   collision_metric_samples: 4

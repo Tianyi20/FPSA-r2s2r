@@ -167,15 +167,30 @@ def load_export(source):
     return scene_records(rows, load_visual_assets(directory, config), manifest, directory), config
 
 
-def render_scenes(records, output, config):
-    """Wait for bounded Blender workers; render saved poses without simulation."""
-    if not config.visualize_configurations:
-        return None
+def save_render_input(records, output, config):
+    """Persist a self-contained Blender job without starting/checking Blender."""
     output = Path(output).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     job = dict(config=asdict(config), scenes=records, total_scenes=len(records))
     job_path = output / "render_input.json"
     job_path.write_text(json.dumps(job, indent=2))
+    return job_path
+
+
+def render_saved_input(path, output=None, config=None):
+    """Replay a saved batch independently of physics and dataset export files."""
+    path = Path(path).expanduser().resolve()
+    job = _json(path)
+    settings = config or SceneVisualizationConfig.from_mapping(job['config'])
+    return render_scenes(job['scenes'], output or path.parent, settings)
+
+
+def render_scenes(records, output, config):
+    """Wait for bounded Blender workers; render saved poses without simulation."""
+    if not config.visualize_configurations:
+        return None
+    job_path = save_render_input(records, output, config)
+    output = job_path.parent
     if not records:
         (output / "render_manifest.json").write_text(json.dumps({"renders": [], "total_scenes": 0}))
         if config.gallery:
