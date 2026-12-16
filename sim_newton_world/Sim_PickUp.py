@@ -24,7 +24,7 @@ from .Base_Simulation import (
     BaseSimulation,
 )
 from .VisualDR import DistractorDR, FPSAObjectDR, PoseDR
-from .src.mesh_utils import load_grasp_pose, load_newton_mesh, load_newton_mesh_with_sdf
+from .src.mesh_utils import load_grasp_pose, load_newton_mesh_with_sdf
 
 
 PICKUP_JOINT_POSITIONS = (
@@ -38,13 +38,6 @@ PICKUP_JOINT_POSITIONS = (
     PANDA_OPEN_POSITION,
     PANDA_OPEN_POSITION,
 )
-
-# Newton resolves ``color=None`` to its per-shape palette.  ViewerGL multiplies
-# textured meshes by that resolved color, so identical background instances in
-# different worlds otherwise appear with different tints.  White preserves the
-# authored OBJ/MTL texture without recoloring it.
-BACKGROUND_ALBEDO = (1.0, 1.0, 1.0)
-
 
 class PickUpTask(enum.IntEnum):
     HOME = 0
@@ -218,18 +211,15 @@ class PickUpSim(BaseSimulation):
                 object_pose=seeds["camera_intrinsic"] + 101,
                 fpsa_object=seeds["camera_intrinsic"] + 211,
                 distractor=seeds["camera_intrinsic"] + 307,
-                outscene_pose=seeds["camera_intrinsic"] + 401,
                 plane_height=seeds["camera_intrinsic"] + 503,
             )
         self.objposeDRs = [PoseDR(seed=seeds["object_pose"]) for seeds in self.world_randomization_seeds]
         self.fpsaObjectDRs = [FPSAObjectDR(seed=seeds["fpsa_object"]) for seeds in self.world_randomization_seeds]
         self.distractorDRs = [DistractorDR(seed=seeds["distractor"]) for seeds in self.world_randomization_seeds]
-        self.outsceneDRs = [PoseDR(seed=seeds["outscene_pose"]) for seeds in self.world_randomization_seeds]
         self.collplaneDRs = [PoseDR(seed=seeds["plane_height"]) for seeds in self.world_randomization_seeds]
         self.objposeDR = self.objposeDRs[0]
         self.fpsaObjectDR = self.fpsaObjectDRs[0]
         self.distractorDR = self.distractorDRs[0]
-        self.outsceneDR = self.outsceneDRs[0]
         self.collplaneDR = self.collplaneDRs[0]
         self.safe_approach = 0.10
         self.lift_distance = 0.15
@@ -311,51 +301,6 @@ class PickUpSim(BaseSimulation):
             scene.shape_source[global_shape_id] = textured
             scene.shape_color[global_shape_id] = (1.0, 1.0, 1.0)
 
-    def _add_randomized_skybox(self, scene, world_id, patterns, texture_size):
-        """Reproduce the four textured walls and one dark wall from PyBullet."""
-        center_x, center_y, base_z = map(float, self.offset)
-        specs = (
-            ((0.01, 1.2, 1.2), (center_x + 1.2, center_y, base_z + 0.5), True),
-            ((0.01, 1.2, 1.2), (center_x - 1.2, center_y, base_z + 0.5), True),
-            ((1.2, 0.01, 1.2), (center_x, center_y + 1.2, base_z + 0.5), True),
-            ((1.2, 0.01, 1.2), (center_x, center_y - 1.2, base_z + 0.5), False),
-            ((1.2, 1.2, 0.01), (center_x, center_y, base_z - 0.5), True),
-        )
-        visual_cfg = newton.ModelBuilder.ShapeConfig(
-            density=0.0,
-            has_shape_collision=False,
-            has_particle_collision=False,
-            collision_group=0,
-            is_visible=True,
-        )
-        for wall_id, (half_extents, position, randomize_texture) in enumerate(specs):
-            mesh_template = self._skybox_mesh_templates.get(half_extents)
-            if mesh_template is None:
-                mesh_template = newton.Mesh.create_box(*half_extents, compute_inertia=False)
-                self._skybox_mesh_templates[half_extents] = mesh_template
-            mesh = mesh_template
-            color = (0.0, 0.0, 0.0)
-            if randomize_texture:
-                # Material/texture are mesh properties, so textured walls still
-                # need a lightweight copy.  Box construction and UV generation
-                # are shared by all worlds.
-                mesh = mesh_template.copy()
-                texture_cfg = self.skyboxTextureDRs[world_id].sample_procedural_texture(
-                    patterns=patterns,
-                    texture_size=texture_size,
-                )
-                mesh.texture = texture_cfg["image"]
-                mesh.roughness = 0.95
-                color = (1.0, 1.0, 1.0)
-            scene.add_shape_mesh(
-                -1,
-                mesh=mesh,
-                xform=wp.transform(wp.vec3(*position), wp.quat_identity()),
-                cfg=visual_cfg,
-                color=color,
-                label=f"skybox_wall_{wall_id}",
-            )
-
     def make_scene(
         self,
         env_mesh_path=None,
@@ -404,7 +349,10 @@ class PickUpSim(BaseSimulation):
         robot_original_texture_prob=0.10,
         randomize_skybox = True,
         skybox_texture_patterns=("checkers", "gradient", "noise", "plain"),
-        skybox_texture_size=256,
+        skybox_texture_size=512,
+        randomize_table_texture=True,
+        table_texture_patterns=("checkers", "gradient", "noise", "plain"),
+        table_texture_size=512,
         randomize_object_color=True,
         object_color_mode="bounded",
         object_color_strength=0.35,
@@ -499,49 +447,14 @@ class PickUpSim(BaseSimulation):
         self.extrinsic_cam = self.extrinsic_cams[0]
         self.T_eye_parent_cam = self.T_eye_parent_cams[0]
 
-        # The authored background is visual-only and keeps its authored
-        # texture.  Its reconstruction/calibration pose error and the separate
-        # collision-plane height error are sampled independently per world.
-        env_mesh = (
-            load_newton_mesh(
-                env_mesh_path,
-                compute_inertia=False,
-                is_solid=False,
-                color=BACKGROUND_ALBEDO,
-                load_texture=True,
-            )
-            if env_mesh_path
-            else None
-        )
-        env_base_pos = np.asarray((0.0, 0.0, -0.005), dtype=np.float32)
-        env_base_quat = np.asarray((0.0, 0.0, 0.0, 1.0), dtype=np.float32)
-        self.env_mesh_positions = []
-        self.env_mesh_orientations = []
+        # Legacy env_mesh_path/outlscene arguments are accepted but no longer used.
         self.ground_heights = []
         for world_id in range(self.world_count):
-            if randomize_outlscene:
-                env_pos, env_quat = self.outsceneDRs[world_id].sample_SE3_randomization(
-                    env_base_pos,
-                    env_base_quat,
-                    outlscene_xyz_jit,
-                    outlscene_xyz_jit,
-                    outlscene_xyz_jit,
-                    None,
-                    None,
-                    outlscene_eul_jit,
-                )
-            else:
-                env_pos, env_quat = env_base_pos.copy(), env_base_quat.copy()
+            ground_z = -0.005
             if randomize_plane_height:
-                ground_pos = self.collplaneDRs[world_id].sample_pos_randomization(
-                    (0.0, 0.0, float(env_pos[2])),
-                    z_jitter_range=plane_height_jit,
-                )
-                ground_z = float(ground_pos[2])
-            else:
-                ground_z = float(env_pos[2])
-            self.env_mesh_positions.append(np.asarray(env_pos, dtype=np.float32))
-            self.env_mesh_orientations.append(np.asarray(env_quat, dtype=np.float32))
+                ground_z = float(self.collplaneDRs[world_id].sample_pos_randomization(
+                    (0.0, 0.0, ground_z), z_jitter_range=plane_height_jit,
+                )[2])
             self.ground_heights.append(ground_z)
 
         # Parse the Panda MJCF and its meshes once. Re-parsing it per world was the
@@ -714,7 +627,7 @@ class PickUpSim(BaseSimulation):
                 and robot_builder.shape_flags[shape_id] & newton.ShapeFlags.COLLIDE_SHAPES
             ]
             texture_cfg = self.world_robot_texture_cfgs[world_id]
-            if texture_cfg is not None and texture_cfg["mode"] == "procedural":
+            if texture_cfg is not None and texture_cfg["applied"]:
                 self._apply_robot_textures_to_builder(
                     scene,
                     robot_builder,
@@ -728,25 +641,10 @@ class PickUpSim(BaseSimulation):
                     skybox_texture_patterns,
                     skybox_texture_size,
                 )
-            if env_mesh is not None:
-                visual_cfg = newton.ModelBuilder.ShapeConfig(
-                    density=0.0,
-                    has_shape_collision=False,
-                    has_particle_collision=False,
-                    collision_group=0,
-                    is_visible=True,
-                )
-                scene.add_shape_mesh(
-                    -1,
-                    mesh=env_mesh,
-                    xform=wp.transform(
-                        wp.vec3(*self.env_mesh_positions[world_id]),
-                        wp.quat(*self.env_mesh_orientations[world_id]),
-                    ),
-                    cfg=visual_cfg,
-                    color=BACKGROUND_ALBEDO,
-                    label="background",
-                )
+            self._add_table(
+                scene, world_id, randomize_table_texture,
+                table_texture_patterns, table_texture_size,
+            )
             object_mesh, grasp, object_color = world_assets[world_id]
             base_pos = np.asarray(obj_pose_base, dtype=np.float32)
             base_quat = Rotation.from_euler("xyz", obj_euler_base).as_quat().astype(np.float32)

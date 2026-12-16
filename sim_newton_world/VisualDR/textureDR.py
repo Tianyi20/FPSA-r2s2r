@@ -1,4 +1,4 @@
-"""Procedural texture sampler for Newton robot meshes.
+"""Procedural and AmbientCG RGB texture sampling for Newton meshes.
 
 This module returns real RGB texture images.  A solid ``shape_color`` is not a
 texture and cannot reproduce checker/gradient/noise domain randomization.
@@ -6,18 +6,74 @@ texture and cannot reproduce checker/gradient/noise domain randomization.
 
 from __future__ import annotations
 
+from functools import lru_cache
+from pathlib import Path
+
 import cv2
 import numpy as np
 
 
 class TextureDR:
     PATTERNS = ("checkers", "gradient", "noise", "plain")
+    AMBIENTCG_CATEGORIES = ("material", "hdri", "plain-image", "terrain", "decal", "atlas")
     _pixel_grid_cache = {}
     _normalized_grid_cache = {}
 
-    def __init__(self, seed: int = 42, **_compat):
+    def __init__(
+        self, seed: int = 42, ambientcg_path="/mnt/storage/ambientCG",
+        ambientcg_prob=0.5, **_compat,
+    ):
+        self.ambientcg_path = str(Path(ambientcg_path).expanduser()) if ambientcg_path else None
+        self.ambientcg_prob = float(ambientcg_prob)
+        if not 0.0 <= self.ambientcg_prob <= 1.0:
+            raise ValueError("ambientcg_prob must be in [0, 1]")
         self.rng = np.random.default_rng(int(seed))
         self.last_cfg = None
+
+    @staticmethod
+    @lru_cache(maxsize=32)
+    def _ambientcg_files(root):
+        if root is None:
+            return ()
+        rgb = Path(root) / "ambientcg_dr" / "rgb"
+        return tuple(sorted(
+            path for category in TextureDR.AMBIENTCG_CATEGORIES
+            for path in (rgb / category).glob("*")
+            if path.suffix.lower() in (".jpg", ".jpeg", ".png")
+        ))
+
+    @staticmethod
+    @lru_cache(maxsize=64)
+    def _load_ambientcg(path, size):
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError(f"Cannot read AmbientCG texture: {path}")
+        image = cv2.resize(image, (size, size), interpolation=cv2.INTER_AREA)
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        image.setflags(write=False)
+        return image
+
+    def sample_texture(self, patterns=None, texture_size=512):
+        """Mix procedural textures with the shared six-category AmbientCG RGB pool.
+
+        Missing assets fall back to procedural sampling. Cached images are read-only
+        and shared across worlds; normal/roughness maps are never used as RGB.
+        """
+        patterns = self._normalize_patterns(patterns)
+        size = int(texture_size)
+        if size <= 0:
+            raise ValueError("texture_size must be positive")
+        files = self._ambientcg_files(self.ambientcg_path)
+        if files and self.ambientcg_prob > 0 and self.rng.random() < self.ambientcg_prob:
+            path = files[int(self.rng.integers(len(files)))]
+            self.last_cfg = {
+                "pattern": "ambientcg",
+                "texture_size": size,
+                "path": str(path),
+                "image": self._load_ambientcg(path, size),
+            }
+            return self.last_cfg
+        return self.sample_procedural_texture(patterns, size)
 
     def _normalize_patterns(self, patterns):
         patterns = tuple(str(value).lower().strip() for value in (patterns or self.PATTERNS))
@@ -102,7 +158,7 @@ class TextureDR:
         specular_range=(0.02, 0.25),
         original_texture_prob=0.10,
     ):
-        """Sample one robot-wide original/procedural material configuration."""
+        """Sample original or randomized robot materials."""
         links = tuple(sorted({int(index) for index in link_indices}))
         patterns = self._normalize_patterns(patterns)
         original_texture_prob = float(np.clip(original_texture_prob, 0.0, 1.0))
@@ -123,13 +179,13 @@ class TextureDR:
         if specular_range is not None:
             lo, hi = map(float, specular_range)
             specular = float(self.rng.uniform(lo, hi))
-        shared = None if per_link else self.sample_procedural_texture(patterns, texture_size)
+        shared = None if per_link else self.sample_texture(patterns, texture_size)
         link_textures = {
-            link: (self.sample_procedural_texture(patterns, texture_size) if shared is None else shared)
+            link: (self.sample_texture(patterns, texture_size) if shared is None else shared)
             for link in links
         }
         cfg = {
-            "mode": "procedural",
+            "mode": "randomized",
             "applied": True,
             "patterns": list(patterns),
             "texture_size": int(texture_size),
@@ -140,7 +196,7 @@ class TextureDR:
         }
         if link_textures:
             first = link_textures[links[0]]
-            cfg.update({key: first[key] for key in ("pattern", "color0", "color1")})
+            cfg.update({key: first[key] for key in ("pattern", "color0", "color1") if key in first})
         self.last_cfg = cfg
         return cfg
 

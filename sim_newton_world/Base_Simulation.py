@@ -147,6 +147,8 @@ class BaseSimulation:
         sim_substeps=10,
         seed=42,
         world_seeds=None,
+        ambientcg_path="/mnt/storage/ambientCG",
+        ambientcg_prob=0.5,
         device=None,
         verbose=True,
         use_cuda_graph=True,
@@ -269,6 +271,8 @@ class BaseSimulation:
         self.start_time = None
         self.graph = None
         self.graph_ik = None
+        self.ambientcg_path = ambientcg_path
+        self.ambientcg_prob = ambientcg_prob
         self._init_domain_randomizers()
         self._init_camera_model()
 
@@ -282,6 +286,7 @@ class BaseSimulation:
             "object_color": 601,
             "robot_texture": 701,
             "skybox_texture": 751,
+            "table_texture": 773,
             "camera_intrinsic": 809,
             "initial_ee_pose": 907,
         }
@@ -301,8 +306,21 @@ class BaseSimulation:
         self.camposeDRs = [PoseDR(seed=seeds["camera_pose"]) for seeds in self.world_randomization_seeds]
         self.fisheyeCamDRs = [PoseDR(seed=seeds["fisheye_pose"]) for seeds in self.world_randomization_seeds]
         self.objectColorDRs = [ObjectColorDR(seed=seeds["object_color"]) for seeds in self.world_randomization_seeds]
-        self.robotTextureDRs = [TextureDR(seed=seeds["robot_texture"]) for seeds in self.world_randomization_seeds]
-        self.skyboxTextureDRs = [TextureDR(seed=seeds["skybox_texture"]) for seeds in self.world_randomization_seeds]
+        self.robotTextureDRs = [
+            TextureDR(seed=seeds["robot_texture"], ambientcg_path=self.ambientcg_path,
+                      ambientcg_prob=self.ambientcg_prob)
+            for seeds in self.world_randomization_seeds
+        ]
+        self.skyboxTextureDRs = [
+            TextureDR(seed=seeds["skybox_texture"], ambientcg_path=self.ambientcg_path,
+                      ambientcg_prob=self.ambientcg_prob)
+            for seeds in self.world_randomization_seeds
+        ]
+        self.tableTextureDRs = [
+            TextureDR(seed=seeds["table_texture"], ambientcg_path=self.ambientcg_path,
+                      ambientcg_prob=self.ambientcg_prob)
+            for seeds in self.world_randomization_seeds
+        ]
         self.camIntrinsicDRs = [IntrinsicDR(seed=seeds["camera_intrinsic"]) for seeds in self.world_randomization_seeds]
         self.initialEePoseDRs = [PoseDR(seed=seeds["initial_ee_pose"]) for seeds in self.world_randomization_seeds]
         # World-zero aliases preserve the old single-world API.
@@ -314,8 +332,78 @@ class BaseSimulation:
         self.objectColorDR = self.objectColorDRs[0]
         self.robotTextureDR = self.robotTextureDRs[0]
         self.skyboxTextureDR = self.skyboxTextureDRs[0]
+        self.tableTextureDR = self.tableTextureDRs[0]
         self.camIntrinsicDR = self.camIntrinsicDRs[0]
         self.initialEePoseDR = self.initialEePoseDRs[0]
+
+    def _add_randomized_skybox(self, scene, world_id, patterns, texture_size):
+        """Reproduce the four textured walls and one dark wall from PyBullet."""
+        center_x, center_y, base_z = map(float, self.offset)
+        specs = (
+            ((0.01, 1.2, 1.2), (center_x + 1.2, center_y, base_z + 0.5), True),
+            ((0.01, 1.2, 1.2), (center_x - 1.2, center_y, base_z + 0.5), True),
+            ((1.2, 0.01, 1.2), (center_x, center_y + 1.2, base_z + 0.5), True),
+            ((1.2, 0.01, 1.2), (center_x, center_y - 1.2, base_z + 0.5), False),
+            ((1.2, 1.2, 0.01), (center_x, center_y, base_z - 0.5), True),
+        )
+        visual_cfg = newton.ModelBuilder.ShapeConfig(
+            density=0.0,
+            has_shape_collision=False,
+            has_particle_collision=False,
+            collision_group=0,
+            is_visible=True,
+        )
+        for wall_id, (half_extents, position, randomize_texture) in enumerate(specs):
+            mesh_template = self._skybox_mesh_templates.get(half_extents)
+            if mesh_template is None:
+                mesh_template = newton.Mesh.create_box(*half_extents, compute_inertia=False)
+                self._skybox_mesh_templates[half_extents] = mesh_template
+            mesh = mesh_template
+            color = (0.0, 0.0, 0.0)
+            if randomize_texture:
+                # Material/texture are mesh properties, so textured walls still
+                # need a lightweight copy.  Box construction and UV generation
+                # are shared by all worlds.
+                mesh = mesh_template.copy()
+                texture_cfg = self.skyboxTextureDRs[world_id].sample_texture(
+                    patterns=patterns,
+                    texture_size=texture_size,
+                )
+                mesh.texture = texture_cfg["image"]
+                mesh.roughness = 0.95
+                color = (1.0, 1.0, 1.0)
+            scene.add_shape_mesh(
+                -1,
+                mesh=mesh,
+                xform=wp.transform(wp.vec3(*position), wp.quat_identity()),
+                cfg=visual_cfg,
+                color=color,
+                label=f"skybox_wall_{wall_id}",
+            )
+
+    def _add_table(self, scene, world_id, randomize_texture, patterns, texture_size):
+        """Add a visual tabletop flush with the existing collision plane."""
+        mesh = newton.Mesh.create_box(1.2, 1.2, 0.025, compute_inertia=False)
+        color = (0.65, 0.65, 0.65)
+        if randomize_texture:
+            mesh.texture = self.tableTextureDRs[world_id].sample_texture(
+                patterns=patterns, texture_size=texture_size,
+            )["image"]
+            color = (1.0, 1.0, 1.0)
+        mesh.roughness = 0.95
+        scene.add_shape_mesh(
+            -1, mesh=mesh,
+            xform=wp.transform(
+                wp.vec3(float(self.offset[0]), float(self.offset[1]),
+                        self.ground_heights[world_id] - 0.025),
+                wp.quat_identity(),
+            ),
+            cfg=newton.ModelBuilder.ShapeConfig(
+                density=0.0, has_shape_collision=False, has_particle_collision=False,
+                collision_group=0, is_visible=True,
+            ),
+            color=color, label="table",
+        )
 
     def _init_camera_model(self):
         self.agentview_width = 224
