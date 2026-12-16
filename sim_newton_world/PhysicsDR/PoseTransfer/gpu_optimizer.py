@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from sim_newton_world.PhysicsDR.core import PLANE, WorldHypothesis
-from .batch_collision import NewtonBatchCollisionEvaluator
+from .batch_collision import NewtonBatchCollisionEvaluator, RoutedCollisionBatch
 from .gpu_matching import (
     SeedPool,
     diverse_order,
@@ -176,7 +176,9 @@ def collision_system(poses, session, moving_count, config):
 
 
 class BatchedHypothesisEngine:
-    def __init__(self, evaluator, *, capacity=128, cache_entries=4):
+    # Retargeting sessions own large geometry-specific MuJoCo/Warp batches;
+    # retaining multiple sessions multiplies their GPU scratch-buffer footprint.
+    def __init__(self, evaluator, *, capacity=128, cache_entries=1):
         self.evaluator = evaluator
         self.device = str(evaluator.device)
         if not evaluator.device.is_cuda:
@@ -194,6 +196,8 @@ class BatchedHypothesisEngine:
         self.retired_collision_seconds = 0.0
         self.shared_mode_pools = 0
         self.batch_records = []
+        self.session_builds = 0
+        self.session_reuses = 0
 
     def world_poses(self, request, moving):
         b = len(moving)
@@ -637,9 +641,19 @@ class BatchedHypothesisEngine:
         signatures = tuple(
             tuple(r.geometries[n].signature for n in layout.names) for r in requests
         )
-        # Ordered rows are part of the key: the session maps these rows to Newton slots.
-        key = ("mixed", layout.names, layout.pairs, signatures)
-        if key not in self.sessions:
+        geometries = frozenset(signatures)
+        # Bucket total capacity, but do not encode row order or exact per-geometry
+        # counts in the cache key. Routing handles subsets and uneven counts.
+        capacity = min(self.capacity, 1 << (len(requests) - 1).bit_length())
+        if len(geometries) > capacity:
+            raise ValueError("Too many geometries for one collision session")
+        key = next((
+            key for key, session in reversed(self.sessions.items())
+            if session.names == layout.names and session.pairs == layout.pairs
+            and geometries.issubset(session.geometry_slots)
+            and session.capacity >= capacity
+        ), None)
+        if key is None:
             while len(self.sessions) >= self.cache_entries:
                 _, retired = self.sessions.popitem(last=False)
                 torch.cuda.synchronize(self.device)
@@ -647,6 +661,15 @@ class BatchedHypothesisEngine:
                 self.retired_collision_seconds += (
                     sum(a.elapsed_time(b) for a, b in retired.timings) / 1000
                 )
+                # Do not keep the evicted graph alive while allocating its replacement.
+                del retired
+            representatives = dict(zip(signatures, requests))
+            ordered = sorted(geometries)
+            slot_requests = [
+                representatives[sig]
+                for i, sig in enumerate(ordered)
+                for _ in range(capacity // len(ordered) + (i < capacity % len(ordered)))
+            ]
             worlds = [
                 WorldHypothesis(
                     poses={
@@ -655,8 +678,9 @@ class BatchedHypothesisEngine:
                     },
                     geometries=r.geometries,
                 )
-                for r in requests
+                for r in slot_requests
             ]
+            key = ("mixed", layout.names, layout.pairs, tuple(ordered), capacity)
             with self.profiler.section("collision_model_build"):
                 self.sessions[key] = NewtonBatchCollisionEvaluator(
                     self.evaluator,
@@ -666,11 +690,24 @@ class BatchedHypothesisEngine:
                     pairs=layout.pairs,
                     hypotheses=worlds,
                 )
+            self.session_builds += 1
+        else:
+            self.session_reuses += 1
         self.sessions.move_to_end(key)
-        return self.sessions[key]
+        return RoutedCollisionBatch(self.sessions[key], signatures)
 
     def _collision_rows(self, requests, poses):
-        return self.mixed_session(requests).evaluate(poses)[0].clone()
+        session = self.mixed_session(requests)
+        depths = session.evaluate(poses)[0]
+        self.batch_records.append(dict(
+            phase="generation_collision", valid_worlds=len(requests),
+            capacity=session.allocated_slots,
+            padding=session.allocated_slots - len(requests),
+            geometry_count=len({
+                tuple(r.geometries[n].signature for n in session.names) for r in requests
+            }),
+        ))
+        return depths
 
     def _drive_generators(self, jobs):
         ready, completed = {}, {}
@@ -710,23 +747,6 @@ class BatchedHypothesisEngine:
                 depths = self._collision_rows(requests, poses)
                 for row, (i, _) in enumerate(rows):
                     pieces[i].append(depths[row])
-                self.batch_records.append(
-                    dict(
-                        phase="generation_collision",
-                        valid_worlds=len(rows),
-                        capacity=len(rows),
-                        padding=0,
-                        geometry_count=len(
-                            {
-                                tuple(
-                                    r.geometries[n].signature
-                                    for n in self.request_layout(r).names
-                                )
-                                for r in requests
-                            }
-                        ),
-                    )
-                )
             following = {}
             for i in ready:
                 try:
@@ -783,23 +803,6 @@ class BatchedHypothesisEngine:
                     batch = records[start : start + self.capacity]
                     with self.profiler.section("joint_refinement_total"):
                         candidates = self.refine(batch)
-                    self.batch_records.append(
-                        dict(
-                            phase="refinement",
-                            valid_worlds=len(batch),
-                            capacity=len(batch),
-                            padding=0,
-                            geometry_count=len(
-                                {
-                                    tuple(
-                                        r.request.geometries[n].signature
-                                        for n in self.request_layout(r.request).names
-                                    )
-                                    for r in batch
-                                }
-                            ),
-                        )
-                    )
                     for record, candidate in zip(batch, candidates):
                         values = output[id(record.request)]
                         values.append(replace(candidate, candidate_id=len(values)))
@@ -832,6 +835,8 @@ class BatchedHypothesisEngine:
         torch.cuda.synchronize(self.device)
         return {
             "backend": "warp",
+            "session_builds": self.session_builds,
+            "session_reuses": self.session_reuses,
             "timings": self.profiler.to_dict(),
             "mandatory_seed_cache_hits": self.seed_cache_hits,
             "mandatory_pools_reused_across_modes": self.shared_mode_pools,
@@ -853,6 +858,15 @@ class BatchedHypothesisEngine:
         started = time.perf_counter()
         request, config = records[0].request, records[0].request.config
         session = self.mixed_session([record.request for record in records])
+        self.batch_records.append(dict(
+            phase="refinement", valid_worlds=len(records),
+            capacity=session.allocated_slots,
+            padding=session.allocated_slots - len(records),
+            geometry_count=len({
+                tuple(r.request.geometries[n].signature for n in session.names)
+                for r in records
+            }),
+        ))
         names = tuple(request.reference_poses)
         n, b = len(names), len(records)
         worlds = torch.cat(

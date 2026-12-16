@@ -1,57 +1,33 @@
 # PhysicsDR
 
-运行入口保留在 `sim_newton_world/run_*.py`。所有 PhysicsDR YAML 位于 [`configs/`](configs/)。Initial Archive 的 QD、objective、validation 和 compression 算法保持不变。
+PhysicsDR 从重建网格、物体位姿与 SceneGraph 生成并验证世界假设。运行入口位于
+`sim_newton_world/run_*.py`，配置集中在 [`configs/`](configs/)。
 
-- [PoseTransfer 接口与独立回归](PoseTransfer/README.md)
-- [GeometrySampling 批量生成与配置](GeometrySampling/README.md)
-- [重构测试与性能报告](REFACTOR_REPORT.md)
+```text
+result.obj + params.npz + optimization_plan.json
+→ Initial Archive：分阶段 QD 位姿采样 → 完整场景验证 → FPS 压缩
+→ Geometry Dataset：FPSA 几何抽样 → Pose Transfer → Bootstrap / DGE
+→ 完整场景验证 → 按几何组合增量 FPS → 导出与可选静态渲染
+```
 
+- 本页：Initial Archive 的坐标系、评分、验证、压缩与查看方式。
+- [PoseTransfer](PoseTransfer/README.md)：共享求解器和单组几何实验；独立实验不执行 DGE。
+- [GeometrySampling](GeometrySampling/README.md)：多组几何的自适应采样、阶段缓存和数据集导出。
+- [最终场景渲染](../scene_visualization/README.md)：读取导出文件后独立调用 Blender。
+- [历史重构报告](REFACTOR_REPORT.md)：记录当时的测试与性能，不作为当前默认参数来源。
 
-The main idea of our paper:
-
-We consider physically consistent world reconstruction from sparse multi-view observations for Real2Sim2Real manipulation. We assume a static tabletop scene composed of multiple rigid objects, where objects exhibit inter-object relations such as support, leaning, containment, and contact. The robot is equipped with few eye-on-base RGB-D cameras and a wrist
-fisheye RGB camera with known camera intrinsics and extrinsics. Given $K$ RGB-D images and corresponding instance masks, $ \mathcal{O}=\{(I_k,S_k)\}_{k=1}^{K},
-$ a multi-view reconstruction model provides initial object meshes and poses
-$\widehat{\mathcal W} = \{(\widehat{M}_i,\widehat{T}_i)\}_{i=1}^{N},$    
-together with a scene graph $\mathcal{G}$ describing inter-object relations. 
-
-Because observations are sparse and reconstruction errors are present, $\widehat{\mathcal W}$ represents only one hypothesis of the underlying physical scene. Our goal is therefore not to recover a single digital twin, but to construct a finite archive of world hypotheses $\mathbb{W} = \{\mathcal{W}^{m}\}_{m=1}^{M} $, where
-$
-\mathcal{W}^{m}
-=
-\{(M_i^{m},T_i^{m},c_i^{m},f_i^{m})\}_{i=1}^{N},
-$
-covering uncertainty in object geometry $M_i$, pose $T_i$, center of mass $c_i$, and friction $f_i$.
-To make the problem tractable, we use the scene graph $\mathcal{G}$ to organize objects into physically coupled groups
-$
-\{\mathcal{C}_l\}_{l=1}^{L},
-$
-where each $\mathcal{C}_l$ denotes an individual object or a group of strongly coupled objects. Rather than enumerating the Cartesian product of object-level hypotheses, we perform graph-guided Monte Carlo sampling over these groups:
-$
-    \mathcal{W}_{\mathcal{C}_l}^{m}
-    \sim
-    p\!\left(
-        \mathcal{W}_{\mathcal{C}_l}
-        \mid
-        \mathcal{O},
-        \mathcal{G}
-    \right).
-$
-Each hypothesis samples geometry through shape reshaping, together with pose and physical parameters, and is evaluated by physical consistency and stability. Under a finite sampling budget, we employ quality-diversity optimization to retain hypotheses that jointly achieve high physical quality and broad coverage of reconstruction uncertainty. Visual domain randomization is further applied for policy learning, enabling zero-shot transfer to the real scene without real-world fine-tuning.
-
-
-
-\subsection{Physics World Sampling}
-
-Before we randomize each object's geometry with our graph-guided Monte Carlo sampling, we have to find an initial guess that removes all interpenetration and floating artifacts. Because we have to ensure the contact is stable enough to find the support point, support normal, local curvature for further graph-guided transition with geomtries reshaping. For the initial hypotheses sampling, geometry and friction stay fixed while poses and center of mass are sampled. We also use the scene graph for guidance and Quality-Diversity optimization to allocate the finite sampling budget.
-
-
+以下命令从仓库根目录、已安装项目依赖的 Python 环境执行。物理采样需要 CUDA；
+配置中的数据路径相对仓库根目录解析。先准备 `meshes.reconstruction_dir` 指向的
+重建资产和 `scene_graph.optimization_plan_path`；几何随机化还需 FPSA manifests。
+代码中省略字段时的缺省值与仓库 YAML 中显式设置的值可能不同，实际运行以加载后的
+配置及 CLI 覆盖为准。
 
 ## Initial archive design
 
 The initial archive is constructed before geometry reshaping. Geometry and
-friction are fixed; each active object samples an object-local pose perturbation
-and local center-of-mass offset. `IdentityGeometryProvider` is the extension
+friction are fixed; each active object samples an object-local pose perturbation.
+COM offsets are optimized only when `search.optimize_com_offset: true`; the
+supplied YAML leaves this disabled. `IdentityGeometryProvider` is the extension
 point for the later reshaping stage.
 
 ### Newton-world poses with object-local geometry
@@ -78,8 +54,9 @@ $$
 
 $$R_i^0=R(q_i),\qquad t_i^0=t_i.$$
 
-This reconstruction matches the provided world-frame OBJ vertices to numerical
-precision. Scale and the fixed axis correction are baked into local geometry;
+When a matching world-frame OBJ is available, the loader records the maximum
+vertex reconstruction error in `mesh_manifest.json`; the world OBJ is not the
+physics input. Scale and the fixed axis correction are baked into local geometry;
 nominal rotation and translation remain in the rigid-body transform.
 
 Each QD pose variable is a local rigid transform around a stage reference pose
@@ -216,13 +193,18 @@ maximizes quality, the reported objective is
 $$
 Q(x)=
 \begin{cases}
-0, & P_{\max}>P_{\mathrm{limit}},\\
+0, & \text{infeasible or non-finite},\\
 \dfrac{1}{1+J_{\mathrm{motion}}+\lambda_{\mathrm{drift}}L_{\mathrm{drift}}},
 & \text{otherwise}.
 \end{cases}
 $$
 
-Penetration is a hard constraint and is not added as a continuous loss.
+Feasibility requires finite initial penetration within the configured limit,
+all required terminal contacts, and no forbidden terminal contact. Contact
+confirmation uses consecutive substep samples to reject one-frame jitter.
+These contact gates apply during QD evaluation as well as final validation;
+they are not only post-hoc filters. Non-finite quality is also set to zero.
+Penetration and contact failures are hard constraints, not continuous losses.
 
 ### Diversity descriptor
 
@@ -265,7 +247,9 @@ does not select the QD cell.
 
 Each stage independently monitors the sum of its top-$K$ archive objectives
 after `scheduler.tell()`. Early stopping is allowed only after `min_iterations`
-and once the archive contains at least $K$ elites. An improvement resets
+and once the archive contains at least $K$ elites **and** its best objective is
+strictly greater than `qd.early_stop.min_best_quality` (0.8 in the supplied YAML).
+An improvement resets
 patience only when the sum increases by at least `min_delta`; otherwise the
 stage stops after `patience` consecutive rounds. This changes only the number
 of CMA-ME iterations executed and does not alter archive insertion, descriptor
@@ -392,7 +376,9 @@ For the Stage 1 elite that supplied the Stage 2 reference, the second transform
 is identity. For every other elite it preserves the settled Stage 2 child-parent
 configuration while moving it into that elite's world pose.
 
-The resulting Cartesian product contains at most 4096 hypotheses. Validation
+For this two-stage configuration with `validation.top_k_per_stage: 64`, the
+resulting Cartesian product contains at most 4096 hypotheses; other plans and
+configured limits change this bound. Validation
 replays all three objects as dynamic bodies for the configured validation
 duration by calling the same `evaluate()` path used by QD. Motion and drift use
 the final stage's optimized objects, matching the Stage 2 objective, while
@@ -455,7 +441,7 @@ compression but suppresses its PCA figure.
 
 ### Outputs
 
-Each run writes both raw QD archives, the candidate ledger, a composite ledger,
+Each run writes one raw QD archive per stage, the candidate ledger, a composite ledger,
 `stage_references.json`, the independent validation report, and all validated
 composite hypotheses. `stage_references.json` records each stage's reference
 poses and the previous-stage record that supplied them.
@@ -482,22 +468,25 @@ Compression adds three downstream-only artifacts:
 
 The default configuration uses canonical `result.obj` geometry and the direct
 Newton-world poses in `params.npz`. All mesh, search-bound, shape, solver, objective, QD, and
-validation parameters are exposed in `Config_InitialArchive.yaml`; rendering
-is controlled by the command-line runner.
+validation parameters are exposed in [`configs/Config_InitialArchive.yaml`](configs/Config_InitialArchive.yaml).
+`visualization` controls replay videos, archive heatmaps and quality landscapes;
+`scene_visualization` controls final Blender rendering. The supplied YAML enables
+replay/analysis and disables final Blender rendering.
 
-Run in the Newton Conda environment:
+Run with the project Python environment:
 
 ```bash
-conda run --no-capture-output -n newton \
-  python sim_newton_world/run_initial_archive.py
+python sim_newton_world/run_initial_archive.py
 ```
+
+Use `--no-visualization` to disable replay videos, heatmaps, landscapes and
+compression/Blender figures. `--batch-size` overrides the **per-emitter** candidate
+count, not total worlds or validation batch size. `--duration` changes QD rollout
+duration, not `validation.duration` (10 s in the supplied YAML).
 
 Use `--render` to display batched hypothesis simulations, or
 `--no-validation` when debugging QD alone. The latter does not change raw QD
-behavior; it only skips the independent final validation pass. The
-`--no-capture-output` option is important for live progress: without it,
-Conda may buffer the preprocessing and per-iteration messages until the run
-finishes.
+behavior; it only skips the independent final validation pass. When using `conda run`, add `--no-capture-output` to see live progress.
 
 `--render --render-collision-proxies` hides the original visual mesh and shows
 the convex collision parts for debugging.
@@ -510,19 +499,17 @@ slot-to-composite mapping, and lays out the selected worlds in a grid.
 
 For the common single-scene case, this smaller entry point reads one row
 directly from `validated_initial_archive.json`. It opens the exact archived
-pose for `composite_id=1477`, runs the physics rollout, and shows MuJoCo
+pose for the default `composite_id=1477` (which must exist in your archive), runs the physics rollout, and shows MuJoCo
 contact points and forces by default:
 
 ```bash
-conda run --no-capture-output -n newton \
-  python sim_newton_world/visualize_initial_archive_seed.py
+python sim_newton_world/visualize_initial_archive_seed.py
 ```
 
 To inspect another composite, only pass its ID:
 
 ```bash
-conda run --no-capture-output -n newton \
-  python sim_newton_world/visualize_initial_archive_seed.py \
+python sim_newton_world/visualize_initial_archive_seed.py \
   --composite-id 1477
 ```
 
@@ -531,8 +518,7 @@ use `--no-rollout` for a static archived pose or `--no-mujoco-contacts` to hide
 the contact debug visualization:
 
 ```bash
-conda run --no-capture-output -n newton \
-  python sim_newton_world/visualize_initial_archive_seed.py \
+python sim_newton_world/visualize_initial_archive_seed.py \
   --composite-id 1477 --no-rollout --no-mujoco-contacts
 ```
 
@@ -545,8 +531,7 @@ loading Newton/CUDA.
 For filtering or comparing many scenes, use the full archive viewer below:
 
 ```bash
-conda run --no-capture-output -n newton \
-  python sim_newton_world/view_initial_archive.py \
+python sim_newton_world/view_initial_archive.py \
   --archive outputs/initial_archive/ExtractCupOnRack \
   --status failed --sort max_penetration --descending --count 16
 ```
@@ -555,67 +540,23 @@ Useful debug views include:
 
 ```bash
 # Only hypotheses rejected by the shared quality threshold.
-conda run --no-capture-output -n newton \
-  python sim_newton_world/view_initial_archive.py \
+python sim_newton_world/view_initial_archive.py \
   --status failed --failure-reason quality_below_threshold
 
 # Inspect exact composite IDs and render CoACD proxies.
-conda run --no-capture-output -n newton \
-  python sim_newton_world/view_initial_archive.py \
+python sim_newton_world/view_initial_archive.py \
   --ids 303,1071,2863,3695 --collision-proxies
 
 # Browser-based viewer; open http://localhost:8080.
-conda run --no-capture-output -n newton \
-  python sim_newton_world/view_initial_archive.py --backend viser
+python sim_newton_world/view_initial_archive.py --backend viser
 
 # Query and print a page without loading Newton/CUDA meshes.
 python sim_newton_world/view_initial_archive.py --list --status passed
 ```
 
-## Geometry-aware multi-contact pose transfer
+## Geometry-aware contact pose transfer
 
-`run_contact_pose_transfer.py` replays a validated initial-archive composite,
-records MuJoCo Warp native contacts during a stable window, and projects only
-those observed contacts to the topology-preserving FPSA meshes.  It clusters
-duplicate manifold samples, retaining force, impulse, and persistence.  The
-stored surface correspondence is `(face_id, barycentric)` plus a connected
-local face patch.
-
-For the active subgraph `Plane -> mug_tree -> manipulated_cup`, the optimizer
-first fixes the plane and solves the rack, then fixes the rack and solves the
-cup.  It creates local hypotheses from contact subsets, patch relocation, and
-weak contact-Jacobian directions.  Collision filtering and SE(3)
-deduplication run before one batched GPU physics validation.  Settled poses are
-reported as drift diagnostics only and are never used to repair a candidate.
-
-The default experiment interprets `1477` as `composite_id=1477`.  This matters:
-`candidate_ledger.jsonl` also has `record_id=1477`, but that is an infeasible
-stage-1 sample rather than the validated composite.
-
-```bash
-conda run --no-capture-output -n newton \
-  python sim_newton_world/run_contact_pose_transfer.py
-
-# Run just the source/source correspondence and optimizer identity test.
-conda run --no-capture-output -n newton \
-  python sim_newton_world/run_contact_pose_transfer.py --identity-only
-
-# Select a different FPSA geometry pair without QD or a broad pose search.
-conda run --no-capture-output -n newton \
-  python sim_newton_world/run_contact_pose_transfer.py \
-  --mug-tree-sample 2 --cup-sample 17 --hypotheses 16
-```
-
-Outputs are written below `outputs/contact_pose_transfer/ExtractCupOnRack`:
-
-- `source_contact_diagnostic.json`: native samples, clustered contacts,
-  forces/impulses/persistence, and FPSA surface anchors;
-- `<geometry-pair>/candidates.json`: optimizer losses, relocation, collision,
-  initial candidate poses, and physics drift/pass data;
-- `<geometry-pair>/metrics.json`: gap/normal/relocation summaries,
-  Success@K, valid-pose count, and optimization/physics runtimes;
-- `report.json`: compact cross-pair summary.
-
-The viewer starts a looped physics replay by default. Use `--paused` to start
-paused, `--static` to inspect only the optimized initial poses, and the
-viewer's Play/Pause, Step, and Reset controls for close inspection.
+独立实验现在按 `Plane → mug_tree → [manipulated_cup, static_cup]` 处理场景；
+两只杯子联合优化，即使 static cup 使用 identity geometry。完整配置、输入文件、
+CLI、输出和 identity 实验注意事项见 [PoseTransfer README](PoseTransfer/README.md)。
+批量几何采样及 DGE 见 [GeometrySampling README](GeometrySampling/README.md)。

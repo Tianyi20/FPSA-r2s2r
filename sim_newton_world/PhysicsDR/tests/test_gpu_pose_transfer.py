@@ -1,9 +1,11 @@
 """CUDA numerical and integration regressions (run in newton18_ab)."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
+import mujoco_warp as mjw
 import newton
 import numpy as np
 import torch
@@ -55,6 +57,104 @@ def evaluator():
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class GPUHypothesisTests(unittest.TestCase):
+    def test_session_reuses_reordered_subset_and_uneven_geometry_rows(self):
+        small, large = box_geometry(.1), box_geometry(.2)
+        large = replace(large, convex_parts=large.convex_parts * 2)
+        poses = {"a": np.eye(4), "b": np.eye(4)}
+        poses["a"][2, 3] = poses["b"][2, 3] = .4
+        poses["b"][0, 3] = .08
+        def request(geometry):
+            return SimpleNamespace(reference_poses=poses, fixed_objects={},
+                                   geometries={"a": geometry, "b": geometry})
+        a, b = request(small), request(large)
+        ev = evaluator()
+        engine = BatchedHypothesisEngine(ev, capacity=4)
+        try:
+            expected = {}
+            for r in (a, b):
+                h = WorldHypothesis(poses, geometries=r.geometries)
+                exact = NewtonBatchCollisionEvaluator(ev, h, ("a", "b"), capacity=1)
+                expected[id(r)] = tuple(v.clone() for v in exact.evaluate(
+                    tensor([[poses[n] for n in ("a", "b")]])
+                ))
+                del exact
+            for rows in ([a,b,a,b], [b,a,b,a], [b], [a,a,a,b], [a]*4, [b,a]):
+                bound = engine.mixed_session(rows)
+                values = bound.evaluate(tensor([[poses[n] for n in ("a","b")] for r in rows]))
+                for index, actual in enumerate(values):
+                    torch.testing.assert_close(actual, torch.cat([
+                        expected[id(r)][index] for r in rows
+                    ]), atol=2e-5, rtol=2e-5)
+                self.assertEqual(len(engine.sessions), 1)
+                self.assertEqual(engine.session_builds, 1)
+                self.assertEqual(bound.session.capacity, 4)
+                if len(rows) == 1:
+                    # Parked large/small worlds do not emit extra contacts.
+                    contacts = bound.session.native_contacts
+                    count = int(wp.to_torch(contacts["count"])[0])
+                    physical = bound.routes[0][1].item()
+                    self.assertTrue((wp.to_torch(contacts["world_id"])[:count] == physical).all())
+            c = request(box_geometry(.15))
+            engine.mixed_session([c])
+            self.assertEqual(engine.session_builds, 2)
+            self.assertEqual(len(engine.sessions), 1)
+        finally:
+            engine.close()
+            ev.close()
+
+    def test_routed_results_own_storage_and_overflow_fails_closed(self):
+        geometry = box_geometry()
+        poses = {"a": np.eye(4), "b": np.eye(4)}
+        poses["a"][2, 3] = poses["b"][2, 3] = .4
+        poses["b"][0, 3] = .08
+        r = SimpleNamespace(reference_poses=poses, fixed_objects={},
+                            geometries={"a": geometry, "b": geometry})
+        ev = evaluator()
+        engine = BatchedHypothesisEngine(ev, capacity=4)
+        try:
+            bound = engine.mixed_session([r]*4)
+            inputs = tensor([[poses[n] for n in ("a", "b")]] * 4)
+            first = bound.evaluate(inputs)
+            snapshot = tuple(v.clone() for v in first)
+            inputs[:, 1, 0, 3] = .5
+            bound.evaluate(inputs)
+            for actual, expected in zip(first, snapshot):
+                torch.testing.assert_close(actual, expected)
+            launch = wp.capture_launch
+            def overflow(graph):
+                launch(graph)
+                bound.session.batch.solver.mjw_data.overflow.fill_(int(mjw.OverflowType.CCD))
+            with patch.object(wp, "capture_launch", side_effect=overflow):
+                self.assertTrue(torch.isinf(bound.evaluate(inputs)[0]).all())
+            self.assertTrue(torch.isfinite(bound.evaluate(inputs)[0]).all())
+        finally:
+            engine.close()
+            ev.close()
+
+    def test_session_capacity_growth_and_layout_invalidation(self):
+        geometry = box_geometry()
+        poses = {"a": np.eye(4), "b": np.eye(4)}
+        poses["a"][2, 3] = poses["b"][2, 3] = .4
+        r = SimpleNamespace(reference_poses=poses, fixed_objects={},
+                            geometries={"a": geometry, "b": geometry})
+        ev = evaluator()
+        engine = BatchedHypothesisEngine(ev, capacity=8)
+        try:
+            self.assertEqual(engine.mixed_session([r]).session.capacity, 1)
+            self.assertEqual(engine.mixed_session([r]*5).session.capacity, 8)
+            self.assertEqual(engine.session_builds, 2)
+            self.assertEqual(engine.mixed_session([r]*3).session.capacity, 8)
+            self.assertEqual(engine.session_builds, 2)
+            # Same meshes, different object order: mapping must not be reused.
+            reverse = SimpleNamespace(reference_poses=dict(reversed(list(poses.items()))),
+                                      fixed_objects={}, geometries=r.geometries)
+            self.assertEqual(engine.mixed_session([reverse]).names, ("b", "a"))
+            self.assertEqual(engine.session_builds, 3)
+            self.assertEqual(len(engine.sessions), 1)
+        finally:
+            engine.close()
+            ev.close()
+
     def test_collision_only_pairs_pose_updates_and_no_rollout(self):
         geometry = box_geometry()
         poses = np.tile(np.eye(4), (2, 1, 1))

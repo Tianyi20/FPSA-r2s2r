@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import newton
 import numpy as np
 import warp as wp
 from scipy.spatial.transform import Rotation
@@ -127,8 +128,12 @@ class PhysicsCudaGraphConsistencyTests(unittest.TestCase):
         shape_ids = np.asarray(batch.shape_ids[0]["mug_tree"], dtype=np.int32)
 
         np.testing.assert_array_equal(
-            batch.model.mujoco.condim.numpy()[shape_ids],
-            np.full(len(shape_ids), 6, dtype=np.int32),
+            batch.model.shape_material_friction_mode.numpy()[shape_ids],
+            np.full(
+                len(shape_ids),
+                newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING,
+                dtype=np.int32,
+            ),
         )
         np.testing.assert_allclose(
             batch.model.shape_material_mu_torsional.numpy()[shape_ids],

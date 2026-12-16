@@ -1,8 +1,16 @@
-# Newton/MuJoCo migration
+# Sim Newton World
 
-This folder contains the Newton replacements for the shared simulation layer,
-visual domain randomization, `Sim_PickUp`, and `Sim_Assembly`. Gear, wrench,
-and the other task simulators remain on PyBullet for now.
+本目录包含 Newton/MuJoCo 机器人仿真、视觉随机化，以及场景图引导的物理世界采样。
+
+| 用途 | 入口与文档 |
+| --- | --- |
+| Pickup / Assembly 演示与数据采集 | 仓库根目录的 `demo_newton.py`、`CUDA_collectdata_newton.py`，见下文 |
+| 初始位姿采样、验证和压缩 | [PhysicsDR](PhysicsDR/README.md)、`run_initial_archive.py` |
+| 单组几何的接触位姿迁移 | [PoseTransfer](PhysicsDR/PoseTransfer/README.md)、`run_contact_pose_transfer.py` |
+| FPSA 几何数据集采样 | [GeometrySampling](PhysicsDR/GeometrySampling/README.md)、`run_geometry_dataset.py` |
+| 导出场景的静态渲染 | [scene_visualization](scene_visualization/README.md)、`run_scene_visualization.py` |
+
+以下命令均从仓库根目录运行，先激活安装了 Newton、Warp、MuJoCo Warp 和相关依赖的 Python 环境；环境名称不是接口要求。数据路径、模型文件与 FPSA manifests 需按对应 YAML 准备。机器人任务使用 mesh SDF，PhysicsDR 使用 CoACD 凸分解和 MuJoCo native contacts，两者的碰撞流程不同。
 
 ## Control architecture
 
@@ -26,53 +34,62 @@ The six reproduced states are `home`, `move_pregrasp`, `open_gripper`,
 `move_preassembly`, `assemble`, and `hold_assembled`. Both the parent and child
 use hard sparse mesh SDFs. `AssemblySim` and `PickUpSim` each inherit
 `BaseSimulation` directly; assembly owns its scene builder and does not import
-or invoke pickup task code. The parent remains dynamic and is connected to the
-gripper only through contact; there is no fixed or kinematic grasp path.
+or invoke pickup task code. 当前 `Config_Assembly.yaml` 启用
+`make_scene.fix_parent_to_gripper: true` 和 `randomize_object_in_hand_pose: true`：
+关闭夹爪后锁定并扰动物体相对末端的变换，随后每个物理子步强制维持该附着，
+并屏蔽 parent/gripper 接触。评估纯物理抓取时应关闭这两个选项。
 
 The square insertion target is treated as having four equivalent rotations
 about its assembly axis; the controller locks the equivalent target requiring
 the least post-grasp rotation. The three-second `assemble` state first removes
 the residual pose error using the original expert interpolation. State names,
-targets, and total durations remain identical to the PyBullet task. During
-close and all post-grasp states, each finger retains the configured 0.01 m
-target.
+targets, and total durations follow the scripted assembly schedule. Assembly
+按状态时长推进，不使用 Pickup 的位姿收敛门槛。关闭及后续状态的手指目标为
+0 m；启用附着后改用附着瞬间测得的两指平均位置，而不是固定 0.01 m。
 
 ## Physical grasp tuning
 
 The shared Panda is built only by `BaseSimulation`, so pickup and assembly use
-the same robot model. Its finger settings remain at the pre-grasp-tuning values:
-1,500 N/m drive stiffness, 600 N s/m damping, 3,000 N effort limit, 0.15 kg
-armature, and lateral friction coefficient 20. No collision geometry is
-resized, and the object keeps its authored mass and material properties.
+the same robot model. 当前手指驱动刚度为 2,000 N/m，阻尼为 400 N s/m，
+effort limit 为 1,500 N，armature 为 0.15；手部与手指碰撞形状的滑动、
+扭转、滚动摩擦系数分别为 3.0、0.005、0.0001。具体值见
+[`Base_Simulation.py`](Base_Simulation.py) 的 `build_franka()`。
 
-The simulation uses only the model's physical contact parameters. It does not
-inject gravity-compensation forces, a synthetic Panda TCP offset, or custom
-torsional/rolling contact torques.
+Panda 使用 MuJoCo 原生 body / joint actuator gravity compensation；没有额外注入
+自定义关节补偿力。TCP 从 MJCF 的 `gripper` site 读取，扭转和滚动摩擦使用
+模型接触参数。Assembly 的抓取后附着行为见上文。
 
 ## Run
 
-```bash
-conda run -n newton python demo_newton.py
+**当前入口限制：** `src/task_registry.py` 导入不存在的
+`sim_newton_world.source_worlds.WorldSampler.CupOnRackSim`；本仓库的
+`source_worlds/` 位于根目录。因此下面的 demo / collector 命令目前会在导入阶段
+报 `ModuleNotFoundError: No module named 'sim_newton_world.source_worlds'`，
+连 `--help` 也受影响。以下保留参数用法，需修复该入口导入后运行；PhysicsDR
+和静态场景渲染入口不经过此 registry。
 
-conda run -n newton python demo_newton.py \
+```bash
+python demo_newton.py
+
+python demo_newton.py \
   sim_newton_world/Config_Assembly.yaml
 ```
 
 For a non-visual smoke test:
 
 ```bash
-conda run -n newton python demo_newton.py \
+python demo_newton.py \
   --headless --max-steps 10 --no-background --no-distractors
 ```
 
 Collect 64 episodes in CUDA batches of 16 worlds (one process):
 
 ```bash
-conda run -n newton python CUDA_collectdata_newton.py \
+python CUDA_collectdata_newton.py \
   sim_newton_world/Config_PickUp.yaml \
   --num-episodes 64 --batch-size 16
 
-conda run -n newton python CUDA_collectdata_newton.py \
+python CUDA_collectdata_newton.py \
   sim_newton_world/Config_Assembly.yaml \
   --num-episodes 64 --batch-size 16
 ```
@@ -87,6 +104,12 @@ views also use a batched launch when their physical light configuration is
 shared. Each world is still saved as its own legacy episode folder.
 The collector overrides `sim_init.world_count` with the current batch size, so
 that field does not need to be edited for data collection.
+
+以上 64 episodes / 16 worlds 是显式覆盖示例。当前两个任务 YAML 的采集值均为
+3,000 episodes / batch size 300，输出根目录为 `/mnt/storage/FPSA_data/` 下的
+任务目录；可用 `--base-dir` 指定本机输出位置。已有 episode 默认跳过，
+`--overwrite` 会删除对应目录后重新采集。episode 的 `success` 同时要求任务成功
+和轨迹质量检查通过，状态机结束并不等于成功；诊断写入 `episode_meta.json`。
 
 Each world receives its own episode seed.  Separate derived seeds drive the
 Panda/skybox textures, initial end-effector pose, FPSA object choice, object
@@ -122,7 +145,7 @@ PyBullet and Newton use opposite directional-light conventions, so the sampled
 PyBullet-style `lightDirection` is negated when it is passed to Newton.
 Newton's fixed ambient model is also darker than PyBullet's; the configurable
 `sim_init.newton_light_exposure` linear-RGB multiplier has a class default of
-`3.0` (the supplied pickup YAML explicitly overrides it).
+`3.0` (both supplied task YAML files override it to `1.0`).
 The interactive `ViewerGL` window remains a diagnostic preview with one global
 display light; collected observations come from `SensorCamera` and use the
 per-world lighting path above.

@@ -1,10 +1,10 @@
 # Final scene visualization
 
-静态检查 **最终保留** 的 Geometry + Pose。独立入口只读取导出文件，不加载 Newton/Warp，不运行 Pose Transfer、DGE、Physics Validation、Deduplication 或 Compression。Blender 是可选的外部程序，默认关闭，无需安装 bpy 到 conda 环境或安装 BlenderToolbox；demo 实际使用的少量源码已随模块保存。
+静态检查 **最终保留** 的 Geometry + Pose。独立入口只读取导出文件，不加载 Newton/Warp，不运行 Pose Transfer、DGE、Physics Validation、Deduplication 或 Compression。Blender 是可选的外部程序：代码缺省与 Initial Archive YAML 关闭静态渲染，当前 Geometry Dataset YAML 则显式开启。无需安装 bpy 到 conda 环境或安装 BlenderToolbox；demo 实际使用的少量源码已随模块保存。
 
 ## 独立运行
 
-在 `newton18_ab` 环境、仓库根目录执行：
+在仓库根目录、具备本模块所需 Python 依赖（如 NumPy、PyYAML、Pillow）的环境执行；独立静态渲染不要求 Newton/Warp 环境。`blender` 必须能从 PATH 找到：
 
 ```bash
 python -m sim_newton_world.run_scene_visualization \
@@ -24,7 +24,7 @@ Geometry Dataset 使用 `geometry_manifest.json` 中的 Visual OBJ 和 `visual_a
 
 ## 配置与 Pipeline
 
-两条 Pipeline 的 YAML 都支持顶层配置：
+两条 Pipeline 的 YAML 都支持顶层配置。下面是可自定义的示例：
 
 ```yaml
 scene_visualization:
@@ -39,9 +39,18 @@ scene_visualization:
   edge_normals_subdivision: 2
 ```
 
+当前配置区别：
+
+| 配置 | 静态 Blender 渲染 | 采样热图 | modes / views |
+| --- | --- | --- | --- |
+| `Config_GeometryDataset.yaml` | 开启 | 开启 | `[edgeNormals]` / `[[45, 25]]` |
+| `Config_InitialArchive.yaml` | 关闭 | 未配置；该流程不输出此类热图 | `[edgeNormals, texture]` / `[[45, 25], [135, 25]]` |
+
+`visualize_sampling` 仅由 Geometry Dataset 采样循环消费；独立渲染入口不重建采样热图。
+
 - Geometry Dataset：每批 Final Validation → 质量筛选 → 增量去重后，只在 `scene_visualization/batch_0001/render_input.json` 等文件保存本批新产出且经累计 FPS 压缩后仍保留的 scenes。全部采样和 Dataset Export 完成、采样子进程退出后，主控制进程才逐批启动 Blender；主进程不加载 Newton/Warp。各批 Gallery 相互独立，不重复渲染前批保留记录。本批没有保留新场景时生成空 Gallery。历史 Gallery 中的场景可能在后续压缩中被替换；检查最终完整 Dataset 请使用独立入口。
 - Initial Archive：仅在本次压缩成功后读取 `compressed_initial_archive.json`，写入 `scene_visualization/`。关闭压缩或验证时不会把未压缩结果当成最终压缩结果。
-- `--no-visualization` 同时关闭此功能；原有 `final_validation` rollout 视频继续独立用于调试，可能包含未通过筛选/去重的候选。
+- 两条采样入口的 `--no-visualization` 会同时关闭静态渲染与各自的诊断可视化。若只想关闭 Blender 并保留 rollout 视频，应仅设置 `scene_visualization.visualize_configurations: false`，保留相应的诊断开关。`final_validation` 视频可能包含未通过筛选/去重的候选；独立 `run_scene_visualization` 入口没有 `--no-visualization` 参数。
 - 渲染全部保留 configurations，不设场景数量上限；每个场景渲染所有 mode × view。Pipeline 每批仅展示本批保留结果；独立入口展示导出 Dataset 的全部场景。Gallery 按 Geometry 分组分页展示。旧导出配置中的 `max_scenes` 会被忽略。
 - `views` 为 `[方位角, 仰角]`（度），Z 轴向上。一轮所有 geometry/pose 共用全局包围盒、45mm 透视镜头、灯光和背景，不逐个居中或缩放；每张图的视角、统一取景参数都写入清单。不同 batch 根据其保留集合重新取景。
 
@@ -51,13 +60,29 @@ Geometry Dataset 每批 FPS 后可通过 `visualize_sampling` 单独输出 `scen
 
 仅导入 Visual OBJ，保留 UV/MTL。使用 `T_world_object @ Rx(90°) @ scale`，与已有 SAM3D 局部坐标约定一致，不使用 COACD mesh，不施加额外 settle 或物理重放。保存的 mesh、pose 以及 Deduplication / Compression 结果不会被修改。
 
-`edgeNormals` 直接调用 [edgeNormals demo](https://github.com/HTDerekLiu/BlenderToolbox/blob/master/demos/demo_edgeNormals.py) 使用的 **BlenderToolbox 源码函数**：`setMat_singleColor` / `colorObj`、`setLight_sun`、`setLight_ambient`、`setCamera`、`subdivision` 和 `invisibleGround`（一处 Blender 5.3 属性路径适配）。少量上游源码保存在 `_vendor/blendertoolbox/`，固定 revision 并保留 Apache-2.0 许可证，运行时无需联网或安装整个工具箱。
+`edgeNormals` 使用随仓库保存的 BlenderToolbox 函数：`setMat_singleColor` /
+`colorObj`、`setLight_sun`、`setLight_ambient`、`setCamera`、`subdivision` 和
+`invisibleGround`。版本、来源与许可证见
+[`_vendor/blendertoolbox/UPSTREAM.md`](_vendor/blendertoolbox/UPSTREAM.md)；
+运行时无需联网或安装整个工具箱。
 
-材质使用完整 HSV → Bright/Contrast → AO/Gamma → Principled 节点链及 demo 原参数（derekBlue、contrast 2、AO strength 0、roughness 0.7），灯光使用 demo 的太阳方向、强度和柔和度。Smooth by Angle 10° 的后台资源加载、shadowThreshold(0.05, CARDINAL) 的 compositor 接口按 Blender 5.3 做了兼容适配。保持该 Blender 版本默认的 AgX 色彩管理，在颜色转换后合成白底，避免白底变灰。相机使用 demo 的 45mm 透视镜头；为适配不同尺寸的数据集，只调整统一取景距离，所有场景/视角共享距离和中心，不改保存位姿。相比旧版正交取景，画面中的主体也更大。
+材质使用 HSV → Bright/Contrast → AO/Gamma → Principled 节点链，
+包括 derekBlue、contrast 2、AO strength 0、roughness 0.7；渲染脚本包含
+Smooth by Angle 与 compositor 的版本兼容处理。相机为 45mm 透视镜头，
+按整批场景的统一包围盒确定距离与中心，不修改保存位姿。颜色转换后合成白底。
 
 `edge_normals_subdivision: 2` 对齐 demo 的平滑外观，可能轻微改变渲染轮廓，仅作用于渲染副本；检查原始网格细节时设为 `0`。同一 mesh 的法线/细分只求值一次，后续 pose 复用结果。`texture` 保留原始网格和 OBJ 材质；没有有效纹理时使用纯色并记录 `missing_texture`。所有模式共用相机、白色背景和灯光。
 
-Blender 由 PATH 查找，在独立后台进程运行 GPU Cycles（默认 100 samples，与 demo 一致），优先 OptiX，其次 CUDA，再尝试其他可用 GPU 后端；不混用 CPU 渲染，没有可用 GPU 时明确报错。Pipeline 在调用前清理 Pose Transfer collision sessions 和物理 rollout batch 缓存，回收循环引用，并归还 PyTorch / Warp 的空闲显存；日志输出释放前后的可用显存。Warp 内存池保留阈值随后恢复，下一批会按需重建缓存。串行执行不会自动释放这些缓存，仅清空 rollout cache 不足以避免大批次后的显存叠加。所有 Blender worker 退出后才继续执行；渲染进程之间并行，渲染与物理采样仍串行。实际后端和显卡名称写入 `render_manifest.json` 与 worker 日志。`samples` 可降低以加速；按 demo 关闭 denoising，避免破坏阴影透明度，低采样时可能出现噪声。首次使用新材质时，驱动的 GPU kernel 初始化可能让首帧明显变慢；后续帧复用渲染数据。当前机器 Blender 5.3 / RTX 5080 已验证。渲染错误会提示对应 worker 日志，不会修改源数据。
+Blender 在独立后台进程运行 GPU Cycles（默认 100 samples），优先 OptiX，
+其次 CUDA，再尝试其他可用 GPU 后端；没有可用 GPU 时明确报错。
+实际后端和显卡名称写入 `render_manifest.json` 与 worker 日志。
+Geometry Dataset CLI 在采样子进程退出后才启动 Blender，因此不会保留该进程的
+物理 CUDA 上下文；它不再逐批清理显存后交替采样和渲染。
+Initial Archive CLI 则在当前进程内调用 `sampler.evaluator.release_gpu_memory()`，
+随后渲染压缩结果。直接调用独立入口不加载物理求解器。
+
+`samples` 可降低以加速；当前脚本关闭 denoising，低采样可能出现噪声。
+渲染错误会提示 worker 日志，不会修改已导出的 Dataset 或源网格。
 
 `workers` 是同时运行的 Blender GPU 进程数（默认 2，设为 1 回到串行，也可用 CLI `--workers` 覆盖）。每个 worker 按全局 scene index 分配不同场景，文件名不冲突；所有 worker 读取同一份完整输入计算统一取景，合并后仍按确定顺序生成 Gallery。多个进程共用显卡会增加显存占用，并行数并非越多越快。`render_manifest.json` 记录实际 workers 和包含进程启动的 wall_seconds。
 

@@ -90,7 +90,7 @@ qd:
     bound_slack: 0.1
   early_stop:
     enabled: true
-    top_k: 16
+    top_k: 10
     min_iterations: 5
     patience: 5
     min_delta: 0.05

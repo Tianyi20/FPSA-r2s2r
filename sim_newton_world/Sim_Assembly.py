@@ -982,6 +982,7 @@ class AssemblySim(BaseSimulation):
             scene.begin_world() # Newton 会进入一个新的 World 上下文
             robot_shape_start = scene.shape_count
             scene.add_builder(robot_builder)
+            self.add_world_cameras(scene, world_id, world_body_start)
             world_gripper_shape_ids = [
                 robot_shape_start + shape_id
                 for shape_id, body_id in enumerate(robot_builder.shape_body)

@@ -1101,8 +1101,10 @@ class NewtonBatchEvaluator:
                         mesh=part,
                         cfg=self._shape_config(
                             is_visible=geometry.render_collision_proxies,
+                            friction_mode=(
+                                newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING
+                            ),
                         ),
-                        custom_attributes={"mujoco:condim": 6},
                         label=f"{name}/coacd_{part_id:03d}",
                     )
                     for part_id, part in enumerate(geometry.convex_parts)
@@ -1300,6 +1302,7 @@ class NewtonBatchEvaluator:
         *,
         has_shape_collision: bool = True,
         is_visible: bool = True,
+        friction_mode: newton.ShapeFrictionMode = newton.ShapeFrictionMode.SLIDING,
     ) -> newton.ModelBuilder.ShapeConfig:
         return newton.ModelBuilder.ShapeConfig(
             density=0.0,
@@ -1312,6 +1315,7 @@ class NewtonBatchEvaluator:
             gap=self.shape_config.gap,
             mu_torsional=self.shape_config.mu_torsional,
             mu_rolling=self.shape_config.mu_rolling,
+            friction_mode=friction_mode,
             has_shape_collision=has_shape_collision,
             has_particle_collision=False,
             collision_group=1 if has_shape_collision else 0,

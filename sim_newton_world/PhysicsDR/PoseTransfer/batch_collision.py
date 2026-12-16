@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import itertools
 import time
+from collections import defaultdict
 
 import mujoco_warp as mjw
+import numpy as np
 import torch
 import warp as wp
 
@@ -139,6 +141,25 @@ class NewtonBatchCollisionEvaluator:
         self.slot_to_input = torch.as_tensor(prepared.slot_to_input, device=str(self.device), dtype=torch.long)
         self.heterogeneous = hypotheses is not None
         self.batch = prepared.batch
+        self.geometry_slots = defaultdict(list)
+        for slot, world in enumerate(prepared.hypotheses):
+            signature = tuple(evaluator._geometry_for(world, n).signature for n in self.names)
+            self.geometry_slots[signature].append(slot)
+        # Idle slots must not consume the shared contact buffer. Park all bodies
+        # apart and above the plane, using bounds of the actual collision meshes.
+        geometries = {
+            evaluator._geometry_for(world, n).signature: evaluator._geometry_for(world, n)
+            for world in worlds for n in self.names
+        }
+        radius = max(
+            float(np.linalg.norm(np.asarray(part.vertices), axis=1).max())
+            for geometry in geometries.values() for part in geometry.convex_parts
+        )
+        spacing = 2.0 * radius + 1.0
+        parking = np.tile(np.eye(4, dtype=np.float32), (capacity, len(names), 1, 1))
+        parking[:, :, 0, 3] = np.arange(len(names)) * spacing
+        parking[:, :, 2, 3] = spacing
+        self.parking_poses = torch.as_tensor(parking, device=str(self.device))
         self.pairs = tuple(pairs or itertools.combinations((*self.names, PLANE), 2))
         mapping, lookup, _ = evaluator._contact_ids(self.batch, self.pairs, ())
         object_names = tuple(self.batch.shape_ids[0])
@@ -186,6 +207,7 @@ class NewtonBatchCollisionEvaluator:
         )
         solver._update_mjc_data(data, batch.model, batch.state_in)
         mjw.kinematics(solver.mjw_model, data)
+        data.overflow.zero_()
         mjw.collision(solver.mjw_model, data)
         self.depths.zero_()
         self.ids.fill_(2147483647)
@@ -241,7 +263,7 @@ class NewtonBatchCollisionEvaluator:
             "geometry_ids": data.contact.geom,
         }
 
-    def evaluate(self, poses):
+    def evaluate(self, poses, *, slots=None):
         """Return per-pair depths, positions, normals (first object -> second).
 
         Input is a CUDA tensor (B, objects, 4, 4), B <= capacity. Overflow is
@@ -252,13 +274,18 @@ class NewtonBatchCollisionEvaluator:
         count = len(poses)
         if not 0 < count <= self.capacity:
             raise ValueError("Collision batch exceeds capacity or is empty")
-        if self.heterogeneous:
+        if slots is not None:
+            if slots.shape != (count,):
+                raise ValueError("Each input pose needs one physical collision slot")
+            self.poses.copy_(self.parking_poses)
+            self.poses.index_copy_(0, slots, poses)
+        elif self.heterogeneous:
             if count != self.capacity:
                 raise ValueError("Mixed collision batches require explicit geometry for every slot")
             self.poses.copy_(poses[self.slot_to_input])
         else:
             self.poses[:count].copy_(poses)
-        if count < self.capacity:
+        if slots is None and count < self.capacity:
             self.poses[count:].copy_(
                 poses[:1].expand(self.capacity - count, -1, -1, -1)
             )
@@ -272,13 +299,65 @@ class NewtonBatchCollisionEvaluator:
             wp.capture_launch(self.graph)
         torch_stream.wait_stream(self.stream)
         data = self.batch.solver.mjw_data
-        depths = wp.to_torch(self.depths)[:count]
+        depths = wp.to_torch(self.depths)
         overflow = wp.to_torch(data.nacon)[0] > data.contact.dist.shape[0]
+        # CCD/broadphase overflow can truncate contacts before nacon reaches its
+        # limit. Reject that query as well, including with partially filled slots.
+        overflow = overflow | (wp.to_torch(data.overflow) != 0).any()
         depths.masked_fill_(overflow, float("inf"))
         end.record()
         self.timings.append((begin, end))
         self.calls += 1
+        if slots is not None:
+            return (depths[slots], wp.to_torch(self.points)[slots],
+                    wp.to_torch(self.normals)[slots])
         if self.heterogeneous:
             return (depths[self.input_to_slot], wp.to_torch(self.points)[self.input_to_slot],
                     wp.to_torch(self.normals)[self.input_to_slot])
-        return depths, wp.to_torch(self.points)[:count], wp.to_torch(self.normals)[:count]
+        return depths[:count], wp.to_torch(self.points)[:count], wp.to_torch(self.normals)[:count]
+
+
+class RoutedCollisionBatch:
+    """An input-order view of a reusable fixed-geometry session.
+
+    Mapping is computed once per logical batch, then reused by every refinement
+    iteration. Excess rows of one geometry run in waves on the same CUDA graph.
+    """
+
+    def __init__(self, session, signatures):
+        self.session = session
+        self.names, self.pairs = session.names, session.pairs
+        self.count = len(signatures)
+        rows = defaultdict(list)
+        for row, signature in enumerate(signatures):
+            rows[signature].append(row)
+        waves = max(
+            (len(indices) + len(session.geometry_slots[sig]) - 1)
+            // len(session.geometry_slots[sig])
+            for sig, indices in rows.items()
+        )
+        self.routes = []
+        for wave in range(waves):
+            inputs, slots = [], []
+            for sig, indices in rows.items():
+                available = session.geometry_slots[sig]
+                selected = indices[wave * len(available):(wave + 1) * len(available)]
+                inputs.extend(selected)
+                slots.extend(available[:len(selected)])
+            self.routes.append(tuple(
+                torch.tensor(x, dtype=torch.long, device=str(session.device))
+                for x in (inputs, slots)
+            ))
+        self.allocated_slots = waves * session.capacity
+
+    def evaluate(self, poses):
+        if len(poses) != self.count:
+            raise ValueError("Poses must match the bound geometry rows")
+        outputs = None
+        for rows, slots in self.routes:
+            values = self.session.evaluate(poses[rows], slots=slots)
+            if outputs is None:
+                outputs = tuple(v.new_empty((self.count, *v.shape[1:])) for v in values)
+            for out, value in zip(outputs, values):
+                out.index_copy_(0, rows, value)
+        return outputs
