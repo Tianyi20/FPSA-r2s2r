@@ -1,0 +1,21 @@
+simulation: KitchenStackSim
+sim_init:
+  world_count: 1
+  fps: 120
+  sim_substeps: 10
+  randomize_initial_ee_pose: false
+  newton_light_exposure: 1.25
+  verbose: false
+make_scene:
+  ycb_root: /mnt/storage/ycb
+  gso_root: /mnt/storage/GoogleScannedObjects
+  cluster_offset: [0.41, -0.09, 0.0]
+  cluster_yaw_deg: 105.0
+  cluster_xy_jitter: 0.0
+  cluster_yaw_jitter_deg: 0.0
+  # Keep camera orbit views clear of the parked Panda.
+  show_robot: false
+multi_view:
+  camera_target: [0.4, 0.0, 0.18]
+  camera_distance: 0.7
+  camera_pitch: -25.0

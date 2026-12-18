@@ -19,18 +19,18 @@ from scipy.spatial.transform import Rotation
 
 import newton
 
-from Base_Simulation import (
-    PANDA_ARM_DOF_COUNT,
-    PANDA_GRIPPER_DOF_COUNT,
-    PANDA_OPEN_POSITION,
-    BaseSimulation,
-)
-from VisualDR import PoseDR
-from src.mesh_utils import (
-    load_coacd_convex_meshes,
-    load_grasp_pose,
-    load_newton_mesh,
-)
+if __package__ in (None, ""):
+    from Base_Simulation import (
+        PANDA_ARM_DOF_COUNT, PANDA_GRIPPER_DOF_COUNT, PANDA_OPEN_POSITION, BaseSimulation,
+    )
+    from VisualDR import PoseDR
+    from src.mesh_utils import load_coacd_convex_meshes, load_grasp_pose, load_newton_mesh
+else:
+    from .Base_Simulation import (
+        PANDA_ARM_DOF_COUNT, PANDA_GRIPPER_DOF_COUNT, PANDA_OPEN_POSITION, BaseSimulation,
+    )
+    from .VisualDR import PoseDR
+    from .src.mesh_utils import load_coacd_convex_meshes, load_grasp_pose, load_newton_mesh
 
 
 WORLD_SAMPLER_ROOT = Path(__file__).resolve().parent
@@ -44,7 +44,7 @@ CUP_ON_RACK_JOINT_POSITIONS = (
     -1.3082166910171509,
     -0.028522048145532608,
     1.6143107414245605,
-    1.8031103610992432,
+    -1.33848229249055,
     PANDA_OPEN_POSITION,
     PANDA_OPEN_POSITION,
 )
@@ -291,6 +291,8 @@ class CupOnRackSim(BaseSimulation):
         ]
         self.clusterPoseDR = self.clusterPoseDRs[0]
         self.collplaneDR = self.collplaneDRs[0]
+        # The shared collector records no FPSA sample for this fixed-asset task.
+        self.fpsa_object_samples = [None] * self.world_count
         self.safe_grasp_offset = 0.05
         self.extraction_distance = 0.20
         self.state_idx = 0
@@ -412,7 +414,7 @@ class CupOnRackSim(BaseSimulation):
 
     def make_scene(
         self,
-        env_mesh_path="data/background/repaired_table/tabletop.obj",
+        env_mesh_path=None,
         manipulated_cup_path=None,
         static_cup_path=None,
         mug_tree_path=None,
@@ -456,7 +458,10 @@ class CupOnRackSim(BaseSimulation):
         robot_original_texture_prob=0.10,
         randomize_skybox=True,
         skybox_texture_patterns=("checkers", "gradient", "noise", "plain"),
-        skybox_texture_size=256,
+        skybox_texture_size=512,
+        randomize_table_texture=True,
+        table_texture_patterns=("checkers", "gradient", "noise", "plain"),
+        table_texture_size=512,
         randomize_plane_height=True,
         plane_height_jit=0.003,
         coacd_threshold=0.03,
@@ -516,11 +521,8 @@ class CupOnRackSim(BaseSimulation):
         initial_grasp_path = self._asset_path(
             initial_grasp_path, "objects/google_mug/grasp_pose.yaml"
         )
-        env_mesh_path = (
-            None
-            if env_mesh_path is None
-            else self._asset_path(env_mesh_path, env_mesh_path)
-        )
+        # Accept legacy background paths without loading the reconstructed scene.
+        del env_mesh_path
         self.manipulated_cup_path = str(manipulated_cup_path)
         self.static_cup_path = str(static_cup_path)
         self.mug_tree_path = str(mug_tree_path)
@@ -556,17 +558,6 @@ class CupOnRackSim(BaseSimulation):
         )
         manipulated_collision_meshes, static_collision_meshes, rack_collision_meshes = (
             collision_meshes
-        )
-        env_mesh = (
-            load_newton_mesh(
-                env_mesh_path,
-                compute_inertia=False,
-                is_solid=False,
-                color=(1.0, 1.0, 1.0),
-                load_texture=True,
-            )
-            if env_mesh_path is not None
-            else None
         )
         grasp = load_grasp_pose(initial_grasp_path)
         self.pregrasp_finger_position = float(
@@ -672,7 +663,7 @@ class CupOnRackSim(BaseSimulation):
             has_shape_collision=False,
             has_particle_collision=False,
             collision_group=0,
-            is_visible=False,
+            is_visible=True,
         )
         collision_cfg = newton.ModelBuilder.ShapeConfig(
             density=0.0,
@@ -682,7 +673,7 @@ class CupOnRackSim(BaseSimulation):
             margin=0.0,
             gap=0.001,
             restitution=0.0,
-            is_visible=True,
+            is_visible=False,
         )
 
         for world_id in range(self.world_count):
@@ -690,6 +681,7 @@ class CupOnRackSim(BaseSimulation):
             world_body_start = scene.body_count
             robot_shape_start = scene.shape_count
             scene.add_builder(robot_builder)
+            self.add_world_cameras(scene, world_id, world_body_start)
             world_gripper_shapes = [
                 robot_shape_start + shape_id
                 for shape_id, body_id in enumerate(robot_builder.shape_body)
@@ -698,7 +690,7 @@ class CupOnRackSim(BaseSimulation):
                 & newton.ShapeFlags.COLLIDE_SHAPES
             ]
             texture_cfg = robot_texture_cfgs[world_id]
-            if texture_cfg is not None and texture_cfg["mode"] == "procedural":
+            if texture_cfg is not None and texture_cfg["applied"]:
                 self._apply_robot_textures_to_builder(
                     scene, robot_builder, robot_shape_start, texture_cfg
                 )
@@ -709,24 +701,10 @@ class CupOnRackSim(BaseSimulation):
                     skybox_texture_patterns,
                     skybox_texture_size,
                 )
-            if env_mesh is not None:
-                background_cfg = newton.ModelBuilder.ShapeConfig(
-                    density=0.0,
-                    has_shape_collision=False,
-                    has_particle_collision=False,
-                    collision_group=0,
-                    is_visible=True,
-                )
-                scene.add_shape_mesh(
-                    -1,
-                    mesh=env_mesh,
-                    xform=wp.transform(
-                        wp.vec3(0.0, 0.0, -0.005), wp.quat_identity()
-                    ),
-                    cfg=background_cfg,
-                    color=(1.0, 1.0, 1.0),
-                    label="background",
-                )
+            self._add_table(
+                scene, world_id, randomize_table_texture,
+                table_texture_patterns, table_texture_size,
+            )
 
             position = cluster_positions[world_id]
             quaternion = cluster_quaternions[world_id]
@@ -869,17 +847,12 @@ class CupOnRackSim(BaseSimulation):
             ],
             dtype=np.float32,
         )
-        self.initial_rack_pos = np.asarray(
-            [
-                body_q[
-                    world_id * self.num_bodies_per_world
-                    + self.rack_body_index,
-                    :3,
-                ]
-                for world_id in range(self.world_count)
-            ],
-            dtype=np.float32,
+        rack_indices = (
+            np.arange(self.world_count) * self.num_bodies_per_world + self.rack_body_index
         )
+        self.initial_rack_pose = body_q[rack_indices].copy()
+        self.initial_rack_pos = self.initial_rack_pose[:, :3]
+        self.policy_success_frames = np.zeros(self.world_count, dtype=int)
         self.initial_cup_rack_distance = np.linalg.norm(
             self.initial_obj_pos - self.initial_rack_pos, axis=1
         )
@@ -1217,8 +1190,68 @@ class CupOnRackSim(BaseSimulation):
             )[int(world_id)]
         )
 
+    def _cup_contacts(self):
+        self.solver.update_contacts(self.contacts, self.state_0)
+        count = int(self.contacts.rigid_contact_count.numpy()[0])
+        shape0 = self.contacts.rigid_contact_shape0.numpy()[:count]
+        shape1 = self.contacts.rigid_contact_shape1.numpy()[:count]
+        shape_body = self.model.shape_body.numpy()
+        fingers = np.zeros((self.world_count, 2), dtype=bool)
+        detached = np.ones(self.world_count, dtype=bool)
+        active = self.solver.mjw_data.contact.efc_address.numpy()[:count, 0] >= 0
+        for first, second, engaged in zip(shape0, shape1, active):
+            if first < 0 or second < 0:
+                continue
+            bodies = int(shape_body[first]), int(shape_body[second])
+            for cup, other in (bodies, bodies[::-1]):
+                if cup < 0 or cup % self.num_bodies_per_world != self.object_body_index:
+                    continue
+                world = cup // self.num_bodies_per_world
+                local = other - world * self.num_bodies_per_world
+                if local in (self.rack_body_index, self.static_cup_body_index):
+                    detached[world] = False
+                for finger, index in enumerate(self.robot_gripper_body_indices[-2:]):
+                    if local == index and engaged:
+                        fingers[world, finger] = True
+        return fingers, detached
+
+    def _extraction_conditions(self):
+        poses = self.state_0.body_q.numpy().reshape(
+            self.world_count, self.num_bodies_per_world, 7
+        )
+        cup, rack = poses[:, self.object_body_index], poses[:, self.rack_body_index]
+        rack_move = rack[:, :3] - self.initial_rack_pose[:, :3]
+        relative_move = cup[:, :3] - self.initial_obj_pos - rack_move
+        distance = np.linalg.norm(relative_move, axis=1)
+        rack_distance = np.linalg.norm(rack_move, axis=1)
+        dot = np.abs(np.sum(rack[:, 3:] * self.initial_rack_pose[:, 3:], axis=1))
+        rack_rotation = np.rad2deg(2 * np.arccos(np.clip(dot, 0, 1)))
+        fingers, detached = self._cup_contacts()
+        mask = (distance >= 0.10) & (cup[:, 2] > 0.10)
+        if getattr(self, "require_outward_extraction", False):
+            mask &= (cup[:, 0] > rack[:, 0]) & (relative_move[:, 0] >= 0.10)
+        mask &= (rack_distance <= 0.02) & (rack_rotation <= 10.0)
+        metrics = dict(
+            relative_displacement=distance.tolist(),
+            relative_displacement_x=relative_move[:, 0].tolist(),
+            cup_height=cup[:, 2].tolist(),
+            finger_contacts=fingers.tolist(),
+            detached=detached.tolist(),
+            rack_displacement=rack_distance.tolist(),
+            rack_rotation_deg=rack_rotation.tolist(),
+        )
+        return mask & fingers.all(axis=1) & detached, metrics
+
+    def step_policy(self, actions, frame_count=1, active_mask=None):
+        super().step_policy(actions, frame_count=frame_count, active_mask=active_mask)
+        extracted, _ = self._extraction_conditions()
+        frames = np.where(extracted, self.policy_success_frames + frame_count, 0)
+        if active_mask is not None:
+            frames = np.where(active_mask, frames, self.policy_success_frames)
+        self.policy_success_frames = frames
+
     def get_policy_successes(self):
-        return self.is_successes()
+        return self.policy_success_frames >= max(1, round(0.5 * self.fps))
 
 
 CupOnRackSimulation = CupOnRackSim

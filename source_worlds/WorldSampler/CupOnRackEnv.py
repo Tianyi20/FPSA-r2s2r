@@ -8,7 +8,7 @@ from pathlib import Path
 import gym
 import numpy as np
 
-from ...Env import NewtonTaskVectorEnv
+from sim_newton_world.Env import NewtonTaskVectorEnv
 
 
 DEFAULT_CONFIG_PATH = str(

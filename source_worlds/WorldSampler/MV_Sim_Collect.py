@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,24 +18,38 @@ from PIL import Image
 
 from newton.sensors import SensorCamera
 
-from CupOnRackSim import CupOnRackSim
-from Base_Simulation import PANDA_DEFAULT_JOINT_POSITIONS
-from src.config import load_config
-from src.mesh_utils import matrix_to_transform
-from utility import (
-    build_scene_level_points,
-    convert_save_glb,
-    convert_save_ply,
-    depth_to_pointmap,
-    downsample_points,
-    pointmap_to_sam3d_format,
-)
+if __package__ in (None, ""):
+    from BookshelfStackSim import BookshelfStackSim
+    from BulbAssemblySim import BulbAssemblySim
+    from CupOnRackSim import CupOnRackSim
+    from KitchenStackSim import KitchenStackSim
+    from LaptopSupportSim import LaptopSupportSim
+    from Base_Simulation import PANDA_DEFAULT_JOINT_POSITIONS
+    from src.config import load_config
+    from src.mesh_utils import matrix_to_transform
+    from utility import (
+        build_scene_level_points, convert_save_glb, convert_save_ply,
+        depth_to_pointmap, downsample_points, pointmap_to_sam3d_format,
+    )
+else:
+    from .BookshelfStackSim import BookshelfStackSim
+    from .BulbAssemblySim import BulbAssemblySim
+    from .CupOnRackSim import CupOnRackSim
+    from .KitchenStackSim import KitchenStackSim
+    from .LaptopSupportSim import LaptopSupportSim
+    from .Base_Simulation import PANDA_DEFAULT_JOINT_POSITIONS
+    from .src.config import load_config
+    from .src.mesh_utils import matrix_to_transform
+    from .utility import (
+        build_scene_level_points, convert_save_glb, convert_save_ply,
+        depth_to_pointmap, downsample_points, pointmap_to_sam3d_format,
+    )
 
 MV_DEFAULT_INITIAL_EE_Z_LIFT = 0.30
 
 
-class MV_Sim(CupOnRackSim):
-    """CupOnRack simulation plus deterministic orbit-camera capture."""
+class _MultiViewCapture:
+    """Capture a settled WorldSampler scene from a deterministic camera orbit."""
 
     def __init__(
         self,
@@ -51,6 +64,7 @@ class MV_Sim(CupOnRackSim):
         sim_kwargs.setdefault("joint_positions", PANDA_DEFAULT_JOINT_POSITIONS)
         sim_kwargs.setdefault("initial_ee_z_offset", initial_ee_z_lift)
         super().__init__(viewer=viewer, **sim_kwargs)
+        self._mv_sensor_camera = None
         self.num_views = int(num_views)
         if self.num_views < 1:
             raise ValueError("num_views must be positive")
@@ -153,6 +167,13 @@ class MV_Sim(CupOnRackSim):
         world_id: int,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         self._ensure_sensor_camera()
+        # Orbit views have arbitrary resolutions and poses; keep them separate
+        # from the bound agent/wrist Model Cameras used by policy observations.
+        if self._mv_sensor_camera is None:
+            self._mv_sensor_camera = SensorCamera(self.model)
+            self._mv_sensor_camera.default_render_config.enable_shadows = True
+            self._mv_sensor_camera.default_render_config.enable_textures = True
+        sensor = self._mv_sensor_camera
         camera_transforms = wp.array(
             [camera_transform], dtype=wp.transform, device=self.device
         )
@@ -165,17 +186,23 @@ class MV_Sim(CupOnRackSim):
             cy=float(intrinsic[1, 2]),
             device=self.device,
         )
-        color = self.sensor_camera.allocate_image_color(1, width, height)
-        depth = self.sensor_camera.allocate_image_depth_forward(1, width, height)
-        shape_index = self.sensor_camera.allocate_image_shape_index(
+        color = sensor.allocate_image_color(1, width, height)
+        depth = sensor.allocate_image_depth_forward(1, width, height)
+        shape_index = sensor.allocate_image_shape_index(
             1, width, height
         )
         world_indices = wp.array(
             [int(world_id)], dtype=wp.int32, device=self.device
         )
         self.model.bvh_refit_shapes(self.state_0)
-        self._set_sensor_light(self.lightingDRs[int(world_id)].light_cfg)
-        self.sensor_camera.update(
+        light = self.lightingDRs[int(world_id)].light_cfg
+        direction = np.asarray(light["lightDirection"], dtype=np.float32)
+        direction /= max(float(np.linalg.norm(direction)), 1.0e-8)
+        sensor.create_default_light(
+            direction=wp.vec3(*(-direction)),
+            enable_shadows=bool(light.get("enable_shadows", light.get("shadow", 1))),
+        )
+        sensor.update(
             self.state_0,
             camera_transforms,
             rays,
@@ -203,7 +230,7 @@ class MV_Sim(CupOnRackSim):
         world_id: int,
     ) -> Dict[str, str]:
         saved = {}
-        for object_name in ("mug_tree", "static_cup", "manipulated_cup"):
+        for object_name in self.object_shape_indices:
             mask_dir = output_dir / object_name
             mask_dir.mkdir(parents=True, exist_ok=True)
             shape_id = int(self.object_shape_indices[object_name][int(world_id)])
@@ -230,6 +257,7 @@ class MV_Sim(CupOnRackSim):
         output_file: Optional[str] = None,
         process_res: Optional[int] = None,
         world_id: int = 0,
+        camera_azimuths: Optional[List[float]] = None,
     ) -> Dict[str, Any]:
         if not 0 <= int(world_id) < self.world_count:
             raise IndexError(f"world_id must be in [0, {self.world_count})")
@@ -237,6 +265,11 @@ class MV_Sim(CupOnRackSim):
             raise ValueError("width and height must be positive")
         if not 0.0 < near < far:
             raise ValueError("expected 0 < near < far")
+        view_angles = self.view_angles
+        if camera_azimuths is not None:
+            view_angles = np.asarray(camera_azimuths, dtype=np.float32)
+            if view_angles.shape != (self.num_views,) or not np.all(np.isfinite(view_angles)):
+                raise ValueError("camera_azimuths must contain one finite angle per view")
         # Re-check immediately before capture.  A timeout raises, so no image
         # can be written from a scene whose movable objects are still active.
         self.wait_for_scene_stability(print_velocities=True)
@@ -251,7 +284,7 @@ class MV_Sim(CupOnRackSim):
         image_files: List[Path] = []
         mask_files: List[Dict[str, str]] = []
 
-        for index, angle in enumerate(self.view_angles):
+        for index, angle in enumerate(view_angles):
             transform, intrinsic, extrinsic = self._build_camera_matrices(
                 angle_deg=float(angle),
                 width=width,
@@ -330,7 +363,7 @@ class MV_Sim(CupOnRackSim):
             image_files=np.asarray([str(path) for path in image_files]),
             mask_files=np.asarray([json.dumps(paths) for paths in mask_files]),
             process_res=process_res,
-            view_angles=self.view_angles.astype(np.float32),
+            view_angles=view_angles,
         )
         return {
             "rgb": rgb,
@@ -347,14 +380,36 @@ class MV_Sim(CupOnRackSim):
         }
 
 
+class MV_Sim(_MultiViewCapture, CupOnRackSim):
+    """CupOnRack simulation and its legacy multi-view export."""
+
+
+class MV_KitchenStackSim(_MultiViewCapture, KitchenStackSim):
+    """Kitchen stack simulation and multi-view export."""
+
+
+class MV_BookshelfStackSim(_MultiViewCapture, BookshelfStackSim):
+    """Bookshelf and floor stack simulation and multi-view export."""
+
+
+class MV_BulbAssemblySim(_MultiViewCapture, BulbAssemblySim):
+    """Capture the settled starting state of the bulb assembly scene."""
+
+
+class MV_LaptopSupportSim(_MultiViewCapture, LaptopSupportSim):
+    """Capture the settled laptop and both supports."""
+
+
 def build_argparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--config",
         default=str(Path(__file__).resolve().with_name("Config_CupOnRack.yaml")),
     )
-    parser.add_argument("--output_dir", default="./dataset/ExtractCupOnRack")
-    parser.add_argument("--num_views", type=int, default=4)
+    parser.add_argument("--output_dir")
+    parser.add_argument(
+        "--num_views", type=int, help="Defaults to the configured azimuth count or 4."
+    )
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=960)
     parser.add_argument("--fov_y", type=float, default=60.0)
@@ -373,6 +428,23 @@ def build_argparser() -> argparse.ArgumentParser:
 def main():
     args = build_argparser().parse_args()
     config = load_config(args.config)
+    simulation = config.get("simulation", "CupOnRackSim")
+    collectors = {
+        "CupOnRackSim": (MV_Sim, "./dataset/ExtractCupOnRack"),
+        "Sim_CupOnRack": (MV_Sim, "./dataset/ExtractCupOnRack"),
+        "KitchenStackSim": (MV_KitchenStackSim, "./dataset/KitchenStack"),
+        "BookshelfStackSim": (MV_BookshelfStackSim, "./dataset/BookshelfStack"),
+        "BulbAssemblySim": (MV_BulbAssemblySim, "./dataset/BulbAssembly"),
+        "LaptopSupportSim": (MV_LaptopSupportSim, "./dataset/LaptopSupport"),
+    }
+    if simulation not in collectors:
+        raise ValueError(f"No multi-view collector for {simulation!r}")
+    collector, default_output_dir = collectors[simulation]
+    multi_view_config = config.get("multi_view", {})
+    camera_azimuths = multi_view_config.get("camera_azimuths")
+    num_views = args.num_views
+    if num_views is None:
+        num_views = len(camera_azimuths) if camera_azimuths is not None else 4
     sim_config = deepcopy(config.get("sim_init", {}))
     sim_config.update(
         world_count=1,
@@ -380,20 +452,21 @@ def main():
         seed=args.seed,
         viewer=None,
     )
-    sim = MV_Sim(
-        num_views=args.num_views,
+    sim = collector(
+        num_views=num_views,
         initial_ee_z_lift=args.initial_ee_z_lift,
         **sim_config,
     )
     sim.make_scene(**deepcopy(config["make_scene"]))
     result = sim.collect_multi_view_observations(
-        output_dir=args.output_dir,
+        output_dir=args.output_dir or default_output_dir,
         width=args.width,
         height=args.height,
         fov_y=args.fov_y,
         near=args.near,
         far=args.far,
         world_id=args.world_id,
+        **multi_view_config,
     )
     print(f"Saved multi-view observations to: {result['output_file']}")
 

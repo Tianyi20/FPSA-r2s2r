@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import math
 import time
 from pathlib import Path
 
-import cv2
 import mujoco_warp as mjw
 import numpy as np
 import warp as wp
@@ -55,17 +53,6 @@ PANDA_MJCF_PATH = (
     Path(__file__).resolve().parents[2]
     / "data/franka_panda_menagerie/mjx_panda.xml"
 )
-
-
-@wp.kernel(enable_backward=False)
-def fill_body_camera_transforms_kernel(
-    body_q: wp.array[wp.transform],
-    body_indices: wp.array[wp.int32],
-    local_transforms: wp.array[wp.transform],
-    output: wp.array[wp.transform],
-):
-    tid = wp.tid()
-    output[tid] = body_q[body_indices[tid]] * local_transforms[tid]
 
 
 @wp.kernel(enable_backward=False)
@@ -193,6 +180,8 @@ class BaseSimulation:
         sim_substeps=10,
         seed=42,
         world_seeds=None,
+        ambientcg_path="/mnt/storage/ambientCG",
+        ambientcg_prob=0.5,
         device=None,
         verbose=True,
         use_cuda_graph=True,
@@ -204,6 +193,8 @@ class BaseSimulation:
         initial_ee_eul_jit=0.12,
         initial_ee_z_offset=0.0,
         newton_light_exposure=3.0,
+        lighting_group_azimuth_bins=8,
+        lighting_group_elevation_bins=4,
         status_check_interval=None,
         viewer_world_limit=16,
         trajectory_quality_max_position_step=0.05,
@@ -274,6 +265,8 @@ class BaseSimulation:
         self.newton_light_exposure = float(newton_light_exposure)
         if not np.isfinite(self.newton_light_exposure) or self.newton_light_exposure <= 0.0:
             raise ValueError("newton_light_exposure must be finite and positive")
+        self.lighting_group_azimuth_bins = max(1, int(lighting_group_azimuth_bins))
+        self.lighting_group_elevation_bins = max(1, int(lighting_group_elevation_bins))
         self.status_check_interval = max(
             1,
             int(self.fps if status_check_interval is None else status_check_interval),
@@ -306,6 +299,8 @@ class BaseSimulation:
         self.start_time = None
         self.graph = None
         self.graph_ik = None
+        self.ambientcg_path = ambientcg_path
+        self.ambientcg_prob = ambientcg_prob
         self._init_domain_randomizers()
         self._init_camera_model()
 
@@ -319,6 +314,7 @@ class BaseSimulation:
             "object_color": 601,
             "robot_texture": 701,
             "skybox_texture": 751,
+            "table_texture": 773,
             "camera_intrinsic": 809,
             "initial_ee_pose": 907,
         }
@@ -338,8 +334,21 @@ class BaseSimulation:
         self.camposeDRs = [PoseDR(seed=seeds["camera_pose"]) for seeds in self.world_randomization_seeds]
         self.fisheyeCamDRs = [PoseDR(seed=seeds["fisheye_pose"]) for seeds in self.world_randomization_seeds]
         self.objectColorDRs = [ObjectColorDR(seed=seeds["object_color"]) for seeds in self.world_randomization_seeds]
-        self.robotTextureDRs = [TextureDR(seed=seeds["robot_texture"]) for seeds in self.world_randomization_seeds]
-        self.skyboxTextureDRs = [TextureDR(seed=seeds["skybox_texture"]) for seeds in self.world_randomization_seeds]
+        self.robotTextureDRs = [
+            TextureDR(seed=seeds["robot_texture"], ambientcg_path=self.ambientcg_path,
+                      ambientcg_prob=self.ambientcg_prob)
+            for seeds in self.world_randomization_seeds
+        ]
+        self.skyboxTextureDRs = [
+            TextureDR(seed=seeds["skybox_texture"], ambientcg_path=self.ambientcg_path,
+                      ambientcg_prob=self.ambientcg_prob)
+            for seeds in self.world_randomization_seeds
+        ]
+        self.tableTextureDRs = [
+            TextureDR(seed=seeds["table_texture"], ambientcg_path=self.ambientcg_path,
+                      ambientcg_prob=self.ambientcg_prob)
+            for seeds in self.world_randomization_seeds
+        ]
         self.camIntrinsicDRs = [IntrinsicDR(seed=seeds["camera_intrinsic"]) for seeds in self.world_randomization_seeds]
         self.initialEePoseDRs = [PoseDR(seed=seeds["initial_ee_pose"]) for seeds in self.world_randomization_seeds]
         # World-zero aliases preserve the old single-world API.
@@ -351,6 +360,7 @@ class BaseSimulation:
         self.objectColorDR = self.objectColorDRs[0]
         self.robotTextureDR = self.robotTextureDRs[0]
         self.skyboxTextureDR = self.skyboxTextureDRs[0]
+        self.tableTextureDR = self.tableTextureDRs[0]
         self.camIntrinsicDR = self.camIntrinsicDRs[0]
         self.initialEePoseDR = self.initialEePoseDRs[0]
 
@@ -457,10 +467,8 @@ class BaseSimulation:
             scene.shape_source[global_shape_id] = textured
             scene.shape_color[global_shape_id] = (1.0, 1.0, 1.0)
 
-    def _add_randomized_skybox(
-        self, scene, world_id, patterns, texture_size
-    ):
-        """Add the same randomized enclosure used by the Newton scenes."""
+    def _add_randomized_skybox(self, scene, world_id, patterns, texture_size):
+        """Reproduce the four textured walls and one dark wall from PyBullet."""
         center_x, center_y, base_z = map(float, self.offset)
         specs = (
             ((0.01, 1.2, 1.2), (center_x + 1.2, center_y, base_z + 0.5), True),
@@ -476,22 +484,19 @@ class BaseSimulation:
             collision_group=0,
             is_visible=True,
         )
-        for wall_id, (half_extents, position, randomize_texture) in enumerate(
-            specs
-        ):
+        for wall_id, (half_extents, position, randomize_texture) in enumerate(specs):
             mesh_template = self._skybox_mesh_templates.get(half_extents)
             if mesh_template is None:
-                mesh_template = newton.Mesh.create_box(
-                    *half_extents, compute_inertia=False
-                )
+                mesh_template = newton.Mesh.create_box(*half_extents, compute_inertia=False)
                 self._skybox_mesh_templates[half_extents] = mesh_template
             mesh = mesh_template
             color = (0.0, 0.0, 0.0)
             if randomize_texture:
+                # Material/texture are mesh properties, so textured walls still
+                # need a lightweight copy.  Box construction and UV generation
+                # are shared by all worlds.
                 mesh = mesh_template.copy()
-                texture_cfg = self.skyboxTextureDRs[
-                    world_id
-                ].sample_procedural_texture(
+                texture_cfg = self.skyboxTextureDRs[world_id].sample_texture(
                     patterns=patterns,
                     texture_size=texture_size,
                 )
@@ -506,6 +511,30 @@ class BaseSimulation:
                 color=color,
                 label=f"skybox_wall_{wall_id}",
             )
+
+    def _add_table(self, scene, world_id, randomize_texture, patterns, texture_size):
+        """Add a visual tabletop flush with the existing collision plane."""
+        mesh = newton.Mesh.create_box(1.2, 1.2, 0.025, compute_inertia=False)
+        color = (0.65, 0.65, 0.65)
+        if randomize_texture:
+            mesh.texture = self.tableTextureDRs[world_id].sample_texture(
+                patterns=patterns, texture_size=texture_size,
+            )["image"]
+            color = (1.0, 1.0, 1.0)
+        mesh.roughness = 0.95
+        scene.add_shape_mesh(
+            -1, mesh=mesh,
+            xform=wp.transform(
+                wp.vec3(float(self.offset[0]), float(self.offset[1]),
+                        self.ground_heights[world_id] - 0.025),
+                wp.quat_identity(),
+            ),
+            cfg=newton.ModelBuilder.ShapeConfig(
+                density=0.0, has_shape_collision=False, has_particle_collision=False,
+                collision_group=0, is_visible=True,
+            ),
+            color=color, label="table",
+        )
 
     def build_franka(self, robot_base_pos=(0.0, 0.0, 0.0)):
         builder = newton.ModelBuilder()
@@ -634,8 +663,7 @@ class BaseSimulation:
         if contact_budget is not None:
             self.model.rigid_contact_max = int(contact_budget) * self.world_count
 
-        self.solver = newton.solvers.SolverMuJoCo(
-            self.model,
+        solver_options = dict(
             solver="newton",
             integrator="implicitfast",
             iterations=20,
@@ -646,6 +674,8 @@ class BaseSimulation:
             impratio=1.0,
             use_mujoco_contacts=True,
         )
+        solver_options.update(getattr(self, "solver_options", {}))
+        self.solver = newton.solvers.SolverMuJoCo(self.model, **solver_options)
         self.solver.mjw_model.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
@@ -976,13 +1006,67 @@ class BaseSimulation:
         )
 
     @staticmethod
-    def _fov_from_intrinsic(K, height):
-        return 2.0 * math.atan(float(height) / (2.0 * float(K[1, 1])))
+    def _model_camera_intrinsics(K, width, height):
+        """Convert an OpenCV K matrix to Model Camera aperture units."""
+        K = np.asarray(K, dtype=np.float64)
+        focal_length = 1.0
+        horizontal_aperture = float(width) / float(K[0, 0])
+        vertical_aperture = float(height) / float(K[1, 1])
+        horizontal_offset = (0.5 * float(width) - float(K[0, 2])) / float(K[0, 0])
+        vertical_offset = (float(K[1, 2]) - 0.5 * float(height)) / float(K[1, 1])
+        # Model Camera conforms apertures to the output aspect ratio.  Preserve
+        # a calibrated non-square pixel aspect instead of silently changing fy.
+        pixel_aspect_ratio = (
+            horizontal_aperture / vertical_aperture / (float(width) / float(height))
+        )
+        return {
+            "focal_length": focal_length,
+            "horizontal_aperture": horizontal_aperture,
+            "vertical_aperture": vertical_aperture,
+            "horizontal_aperture_offset": horizontal_offset,
+            "vertical_aperture_offset": vertical_offset,
+            "pixel_aspect_ratio": pixel_aspect_ratio,
+        }
+
+    def add_world_cameras(self, scene, world_id, robot_body_start):
+        """Declare this world's agent and wrist cameras on the ModelBuilder."""
+        cv_to_newton = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
+        agent_intrinsics = self._model_camera_intrinsics(
+            self.agentview_intrinsics[world_id],
+            self.agentview_width,
+            self.agentview_height,
+        )
+        scene.add_camera(
+            -1,
+            xform=matrix_to_transform(self.extrinsic_cams[world_id] @ cv_to_newton),
+            clipping_range=(0.01, 10.0),
+            label=f"agentview_{world_id}",
+            **agent_intrinsics,
+        )
+
+        # Newton 1.9 has a native Model Camera entity but only the PINHOLE lens.
+        # The wrist camera keeps its Model Camera frame and is assigned the
+        # calibrated OpenCV fisheye ray bundle below with set_camera_rays().
+        eye_intrinsics = self._model_camera_intrinsics(
+            self.eye_Ks[world_id],
+            self.eye_obs_width,
+            self.eye_obs_height,
+        )
+        scene.add_camera(
+            robot_body_start + self.robot_tcp_body_index,
+            xform=matrix_to_transform(self.T_eye_parent_cams[world_id] @ cv_to_newton),
+            clipping_range=(0.01, 10.0),
+            label=f"eye_in_hand_{world_id}",
+            **eye_intrinsics,
+        )
 
     def _setup_sensor_camera(self):
-        self.sensor_camera = SensorCamera(self.model)
-        # SensorCamera owns one shared light rig.  _render_with_world_lighting
-        # switches that rig between world renders whenever lighting differs.
+        self.sensor_camera = SensorCamera(
+            self.model,
+            cameras=["agentview_*", "eye_in_hand_*"],
+            width=self.agentview_width,
+            height=self.agentview_height,
+        )
         light = self.lightingDR.light_cfg
         self._sensor_light_orientation_array = None
         self._sensor_light_shadow_array = None
@@ -990,41 +1074,38 @@ class BaseSimulation:
         self.sensor_camera.default_render_config.enable_shadows = True
         self.sensor_camera.default_render_config.enable_textures = True
         self._sensor_light_cfgs = [randomizer.light_cfg for randomizer in self.lightingDRs]
-        signatures = [self._light_signature(config) for config in self._sensor_light_cfgs]
-        self._sensor_lighting_is_shared = all(
-            signature == signatures[0] for signature in signatures[1:]
+        lighting_groups = {}
+        for world_id, config in enumerate(self._sensor_light_cfgs):
+            lighting_groups.setdefault(self._light_signature(config), []).append(world_id)
+        self._lighting_groups = tuple(
+            np.asarray(worlds, dtype=np.int32) for worlds in lighting_groups.values()
         )
-        # SensorCamera accepts one ray bundle for a batched render.  Use the
-        # per-world intrinsics directly whenever lighting already forces
-        # per-world rendering.  Only the shared-light batched path needs one
-        # nominal ray bundle plus an image-plane intrinsic remap.
-        self.agent_render_intrinsic = (
-            self.agentview_intrinsics[0].copy()
-            if self.world_count == 1
-            else self.agentview_base_intrinsic.copy()
+        # Bound SensorCamera computes every model-camera pose from state.  The
+        # native pinhole views need no ray buffer; fisheye views get one cached
+        # OpenCV ray bundle per world during setup and never regenerate rays in
+        # the frame loop.
+        camera_ids = self.sensor_camera.view_camera.numpy()
+        labels = [self.model.camera_label[int(index)] for index in camera_ids]
+        self._agent_view_indices = np.asarray(
+            [i for i, label in enumerate(labels) if label.startswith("agentview_")],
+            dtype=np.int32,
         )
-        self.eye_render_K = self.eye_Ks[0].copy() if self.world_count == 1 else self.eye_base_K.copy()
-        self.agent_rays = None
-        self.eye_rays = None
-        self._agent_per_world_rays = None
-        self._eye_per_world_rays = None
-        if self._sensor_lighting_is_shared:
-            self.agent_rays = SensorCamera.compute_camera_rays_pinhole_opencv(
-                self.agentview_width,
-                self.agentview_height,
-                fx=float(self.agent_render_intrinsic[0, 0]),
-                fy=float(self.agent_render_intrinsic[1, 1]),
-                cx=float(self.agent_render_intrinsic[0, 2]),
-                cy=float(self.agent_render_intrinsic[1, 2]),
-                device=self.device,
-            )
-            self.eye_rays = SensorCamera.compute_camera_rays_fisheye_opencv(
+        self._eye_view_indices = np.asarray(
+            [i for i, label in enumerate(labels) if label.startswith("eye_in_hand_")],
+            dtype=np.int32,
+        )
+        if len(self._agent_view_indices) != self.world_count or len(self._eye_view_indices) != self.world_count:
+            raise RuntimeError("Bound camera selection did not produce one view per world and camera")
+        self._view_world_ids = self.sensor_camera.view_world.numpy().astype(np.int32, copy=False)
+        for world_id, view_index in enumerate(self._eye_view_indices):
+            del view_index
+            rays = SensorCamera.compute_camera_rays_fisheye_opencv(
                 self.eye_obs_width,
                 self.eye_obs_height,
-                fx=float(self.eye_render_K[0, 0]),
-                fy=float(self.eye_render_K[1, 1]),
-                cx=float(self.eye_render_K[0, 2]),
-                cy=float(self.eye_render_K[1, 2]),
+                fx=float(self.eye_Ks[world_id][0, 0]),
+                fy=float(self.eye_Ks[world_id][1, 1]),
+                cx=float(self.eye_Ks[world_id][0, 2]),
+                cy=float(self.eye_Ks[world_id][1, 2]),
                 image_width=640.0,
                 image_height=480.0,
                 k1=float(self.eye_D[0]),
@@ -1033,82 +1114,12 @@ class BaseSimulation:
                 k4=float(self.eye_D[3]),
                 device=self.device,
             )
-        else:
-            # Reuse one bundle per camera.  At 224x224 each is about 1.15 MiB;
-            # caching both bundles for every world would cost about 689 MiB for
-            # a 300-world batch.  Warm generation is cheaper than the removed
-            # CPU warpPerspective and adds no device-to-host transfer.
-            self._agent_per_world_rays = wp.empty(
-                (self.agentview_height, self.agentview_width, 1, 2),
-                dtype=wp.vec3,
-                device=self.device,
-            )
-            self._eye_per_world_rays = wp.empty(
-                (self.eye_obs_height, self.eye_obs_width, 1, 2),
-                dtype=wp.vec3,
-                device=self.device,
-            )
-            # Compile/warm both ray kernels during camera setup rather than on
-            # the first recorded frame.
-            self._compute_agent_world_rays(0)
-            self._compute_eye_world_rays(0)
-        # Stored calibration matrices use OpenCV camera axes (+Z forward,
-        # +Y down); SensorCamera rays use OpenGL axes (-Z forward, +Y up).
-        cv_to_newton = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
-        self.agent_camera_transforms = wp.array(
-            [matrix_to_transform(matrix @ cv_to_newton) for matrix in self.extrinsic_cams],
-            dtype=wp.transform,
-            device=self.device,
-        )
-        self.eye_camera_transforms = wp.empty(self.world_count, dtype=wp.transform, device=self.device)
-        self.eye_body_indices = wp.array(
-            [world * self.num_bodies_per_world + self.ee_index for world in range(self.world_count)],
-            dtype=wp.int32,
-            device=self.device,
-        )
-        self.eye_local_transforms = wp.array(
-            [matrix_to_transform(matrix @ cv_to_newton) for matrix in self.T_eye_parent_cams],
-            dtype=wp.transform,
-            device=self.device,
-        )
-        if self._sensor_lighting_is_shared:
-            self.agent_intrinsic_homographies = [
-                self._intrinsic_homography(
-                    self.agent_render_intrinsic,
-                    intrinsic,
-                    self.agentview_width,
-                    self.agentview_height,
-                )
-                for intrinsic in self.agentview_intrinsics
-            ]
-            self.eye_intrinsic_homographies = [
-                self._intrinsic_homography(
-                    self.eye_render_K,
-                    intrinsic,
-                    self.eye_obs_width,
-                    self.eye_obs_height,
-                    calibration_size=(640.0, 480.0),
-                )
-                for intrinsic in self.eye_Ks
-            ]
-        else:
-            # Intrinsics are already represented by the camera rays.
-            self.agent_intrinsic_homographies = [None] * self.world_count
-            self.eye_intrinsic_homographies = [None] * self.world_count
+            self.sensor_camera.set_camera_rays(rays, cameras=f"eye_in_hand_{world_id}")
         self._lighting_luts = [
             self._build_lighting_lut(randomizer.light_cfg) for randomizer in self.lightingDRs
         ]
-        self.agent_color = self.sensor_camera.allocate_image_color(
-            self.world_count, self.agentview_width, self.agentview_height
-        )
-        self.eye_color = self.sensor_camera.allocate_image_color(
-            self.world_count, self.eye_obs_width, self.eye_obs_height
-        )
-        self._sensor_world_indices = wp.array(
-            np.arange(self.world_count, dtype=np.int32),
-            dtype=wp.int32,
-            device=self.device,
-        )
+        self._color = self.sensor_camera.allocate_image_color()
+        self._sensor_group_world_indices = {}
         target_body_index = getattr(self, "object_body_index", None)
         if target_body_index is None:
             raise RuntimeError(
@@ -1126,41 +1137,9 @@ class BaseSimulation:
             target_shape_mask, dtype=wp.int32, device=self.device
         )
         self._target_pixel_counts = wp.zeros(
-            self.world_count, dtype=wp.int32, device=self.device
+            self.sensor_camera.view_count, dtype=wp.int32, device=self.device
         )
         self._visibility_shape_images = {}
-
-    def _compute_agent_world_rays(self, world_id):
-        intrinsic = self.agentview_intrinsics[int(world_id)]
-        return SensorCamera.compute_camera_rays_pinhole_opencv(
-            self.agentview_width,
-            self.agentview_height,
-            fx=float(intrinsic[0, 0]),
-            fy=float(intrinsic[1, 1]),
-            cx=float(intrinsic[0, 2]),
-            cy=float(intrinsic[1, 2]),
-            out_rays=self._agent_per_world_rays,
-            device=self.device,
-        )
-
-    def _compute_eye_world_rays(self, world_id):
-        intrinsic = self.eye_Ks[int(world_id)]
-        return SensorCamera.compute_camera_rays_fisheye_opencv(
-            self.eye_obs_width,
-            self.eye_obs_height,
-            fx=float(intrinsic[0, 0]),
-            fy=float(intrinsic[1, 1]),
-            cx=float(intrinsic[0, 2]),
-            cy=float(intrinsic[1, 2]),
-            image_width=640.0,
-            image_height=480.0,
-            k1=float(self.eye_D[0]),
-            k2=float(self.eye_D[1]),
-            k3=float(self.eye_D[2]),
-            k4=float(self.eye_D[3]),
-            out_rays=self._eye_per_world_rays,
-            device=self.device,
-        )
 
     def _set_sensor_light(self, light_cfg):
         """Set one world's PyBullet-style light on the shared Newton renderer.
@@ -1205,58 +1184,63 @@ class BaseSimulation:
             self._sensor_light_orientation_array = None
             self._sensor_light_shadow_array = None
 
-    @staticmethod
-    def _light_signature(light_cfg):
-        """Fields natively consumed by Newton's directional-light renderer."""
+    def _light_signature(self, light_cfg):
+        """Group nearby directions while preserving per-world color/exposure DR."""
         direction = np.asarray(light_cfg["lightDirection"], dtype=np.float64)
         norm = max(float(np.linalg.norm(direction)), 1.0e-12)
         direction = direction / norm
+        azimuth = (np.arctan2(direction[1], direction[0]) + 2.0 * np.pi) % (2.0 * np.pi)
+        elevation = np.arcsin(np.clip(direction[2], -1.0, 1.0))
+        azimuth_bin = int(
+            np.floor(
+                azimuth / (2.0 * np.pi) * self.lighting_group_azimuth_bins
+            )
+        )
+        elevation_bin = min(
+            self.lighting_group_elevation_bins - 1,
+            int(
+                np.floor(
+                    np.clip(elevation / (0.5 * np.pi), 0.0, 1.0)
+                    * self.lighting_group_elevation_bins
+                )
+            ),
+        )
         shadows = bool(light_cfg.get("enable_shadows", light_cfg.get("shadow", 1)))
-        return (*np.round(direction, decimals=7).tolist(), shadows)
+        return azimuth_bin, elevation_bin, shadows
 
     def _render_with_world_lighting(
         self,
-        camera_transforms,
-        camera_rays,
-        color_image,
+        camera_name,
         *,
-        world_ray_fn=None,
         shape_index_image=None,
     ):
-        """Render cameras with the light sampled for their corresponding world.
+        """Render one camera type in grouped-light batches.
 
-        Newton's SensorCamera has a single shared light array.  When every world
-        has the same light we keep the fast batched launch.  Otherwise each view
-        is rendered with an explicit world index after switching the shared
-        directional light, which preserves per-world direction and shadows.
+        Newton 1.9 keeps one directional light rig per SensorCamera.  The
+        DISABLE_PRESERVE world flag lets each lighting group share one batched
+        launch without clearing views rendered by earlier groups.
         """
-        light_cfgs = self._sensor_light_cfgs
-        if self._sensor_lighting_is_shared:
-            self._set_sensor_light(light_cfgs[0])
+        view_indices = (
+            self._agent_view_indices
+            if camera_name == "agentview"
+            else self._eye_view_indices
+        )
+        preserve = int(SensorCamera.WorldRenderFlag.DISABLE_PRESERVE)
+        for group_index, worlds in enumerate(self._lighting_groups):
+            key = (camera_name, tuple(int(world) for world in worlds))
+            world_indices = self._sensor_group_world_indices.get(key)
+            if world_indices is None:
+                mapping = np.full(self.sensor_camera.view_count, preserve, dtype=np.int32)
+                mapping[view_indices[worlds]] = worlds
+                world_indices = wp.array(mapping, dtype=wp.int32, device=self.device)
+                self._sensor_group_world_indices[key] = world_indices
+            self._set_sensor_light(self._sensor_light_cfgs[int(worlds[0])])
             self.sensor_camera.update(
                 self.state_0,
-                camera_transforms,
-                camera_rays,
-                color_image=color_image,
+                color_image=self._color,
                 shape_index_image=shape_index_image,
-            )
-            return
-
-        for world_id, light_cfg in enumerate(light_cfgs):
-            self._set_sensor_light(light_cfg)
-            world_rays = world_ray_fn(world_id) if world_ray_fn is not None else camera_rays
-            self.sensor_camera.update(
-                self.state_0,
-                camera_transforms[world_id : world_id + 1],
-                world_rays,
-                color_image=color_image[world_id : world_id + 1],
-                shape_index_image=(
-                    None
-                    if shape_index_image is None
-                    else shape_index_image[world_id : world_id + 1]
-                ),
-                world_indices=self._sensor_world_indices[world_id : world_id + 1],
-                sync_deformables=world_id == 0,
+                world_indices=world_indices,
+                sync_deformables=group_index == 0,
             )
 
     def _pending_visibility_shape_image(self, camera_name, width, height):
@@ -1266,7 +1250,7 @@ class BaseSimulation:
         image = self._visibility_shape_images.get(key)
         if image is None:
             image = self.sensor_camera.allocate_image_shape_index(
-                self.world_count, key[0], key[1]
+                self.sensor_camera.view_count, key[0], key[1]
             )
             self._visibility_shape_images[key] = image
         return image
@@ -1285,7 +1269,14 @@ class BaseSimulation:
             ],
             device=self.device,
         )
-        counts = self._target_pixel_counts.numpy().astype(np.int64, copy=True)
+        view_counts = self._target_pixel_counts.numpy().astype(np.int64, copy=True)
+        view_indices = (
+            self._agent_view_indices
+            if camera_name == "agentview"
+            else self._eye_view_indices
+        )
+        counts = np.zeros(self.world_count, dtype=np.int64)
+        counts[self._view_world_ids[view_indices]] = view_counts[view_indices]
         self._trajectory_initial_target_pixels[camera_name] = counts
         self._trajectory_visibility_checked[camera_name] = True
         self._fail_trajectory_quality(
@@ -1299,10 +1290,10 @@ class BaseSimulation:
     def _apply_lighting_response(self, image, light_cfg):
         """Approximate PyBullet's light color/intensity in linear RGB.
 
-        Newton currently exposes directional-light orientation and shadows but
-        not PyBullet's light color or coefficient controls.  Applying their
-        combined response before camera-noise DR preserves the episode-level
-        illumination color/exposure variation without altering geometry.
+        Newton's native directional light does not expose PyBullet's ambient,
+        diffuse, and specular coefficients. Applying their combined response
+        before camera-noise DR preserves the episode-level color/exposure
+        variation without altering geometry.
         """
         light_color = np.asarray(light_cfg.get("lightColor", [1.0, 1.0, 1.0]), dtype=np.float32)
         ambient = float(light_cfg.get("lightAmbientCoeff", 0.55))
@@ -1351,45 +1342,6 @@ class BaseSimulation:
         rgba = packed.numpy().view(np.uint8).reshape((*packed.shape, 4))
         return rgba[..., :3].copy()
 
-    @staticmethod
-    def _apply_intrinsic_map(image, source_K, target_K, calibration_size=None):
-        height, width = image.shape[:2]
-        homography = BaseSimulation._intrinsic_homography(
-            source_K,
-            target_K,
-            width,
-            height,
-            calibration_size=calibration_size,
-        )
-        return BaseSimulation._apply_homography(image, homography)
-
-    @staticmethod
-    def _intrinsic_homography(source_K, target_K, width, height, calibration_size=None):
-        source = np.asarray(source_K, dtype=np.float64).copy()
-        target = np.asarray(target_K, dtype=np.float64).copy()
-        if calibration_size is not None:
-            calibration_width, calibration_height = map(float, calibration_size)
-            scale = np.diag([width / calibration_width, height / calibration_height, 1.0])
-            source = scale @ source
-            target = scale @ target
-        homography = target @ np.linalg.inv(source)
-        if np.allclose(homography, np.eye(3), atol=1.0e-7):
-            return None
-        return homography
-
-    @staticmethod
-    def _apply_homography(image, homography):
-        if homography is None:
-            return image
-        height, width = image.shape[:2]
-        return cv2.warpPerspective(
-            image,
-            homography,
-            (width, height),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_REFLECT_101,
-        )
-
     def get_agentview_images(self, *, refit_bvh=True):
         """Render every Newton world with its independently sampled light."""
         self._ensure_sensor_camera()
@@ -1398,28 +1350,21 @@ class BaseSimulation:
         shape_index_image = self._pending_visibility_shape_image(
             "agentview", self.agentview_width, self.agentview_height
         )
-        self._render_with_world_lighting(
-            self.agent_camera_transforms,
-            self.agent_rays,
-            self.agent_color,
-            world_ray_fn=self._compute_agent_world_rays,
-            shape_index_image=shape_index_image,
-        )
+        self._render_with_world_lighting("agentview", shape_index_image=shape_index_image)
         if shape_index_image is not None:
             self._record_initial_target_visibility(
                 "agentview", shape_index_image
             )
-        images = self._unpack_color_batch(self.agent_color)
+        rendered = self._unpack_color_batch(self._color)
+        images = np.empty(
+            (self.world_count, self.agentview_height, self.agentview_width, 3),
+            dtype=rendered.dtype,
+        )
+        images[self._view_world_ids[self._agent_view_indices]] = rendered[self._agent_view_indices]
         return np.stack(
             [
                 self.agentviewImgDRs[world_id].apply_image_noise(
-                    self._apply_lighting_lut(
-                        self._apply_homography(
-                            image,
-                            self.agent_intrinsic_homographies[world_id],
-                        ),
-                        self._lighting_luts[world_id],
-                    )
+                    self._apply_lighting_lut(image, self._lighting_luts[world_id])
                 )
                 for world_id, image in enumerate(images)
             ]
@@ -1431,40 +1376,26 @@ class BaseSimulation:
     def get_eye_in_hand_images(self, *, refit_bvh=True):
         """Render every wrist camera with its world's sampled light."""
         self._ensure_sensor_camera()
-        wp.launch(
-            fill_body_camera_transforms_kernel,
-            dim=self.world_count,
-            inputs=[self.state_0.body_q, self.eye_body_indices, self.eye_local_transforms],
-            outputs=[self.eye_camera_transforms],
-            device=self.device,
-        )
         if refit_bvh:
             self.model.bvh_refit_shapes(self.state_0)
         shape_index_image = self._pending_visibility_shape_image(
             "eye_in_hand", self.eye_obs_width, self.eye_obs_height
         )
-        self._render_with_world_lighting(
-            self.eye_camera_transforms,
-            self.eye_rays,
-            self.eye_color,
-            world_ray_fn=self._compute_eye_world_rays,
-            shape_index_image=shape_index_image,
-        )
+        self._render_with_world_lighting("eye_in_hand", shape_index_image=shape_index_image)
         if shape_index_image is not None:
             self._record_initial_target_visibility(
                 "eye_in_hand", shape_index_image
             )
-        images = self._unpack_color_batch(self.eye_color)
+        rendered = self._unpack_color_batch(self._color)
+        images = np.empty(
+            (self.world_count, self.eye_obs_height, self.eye_obs_width, 3),
+            dtype=rendered.dtype,
+        )
+        images[self._view_world_ids[self._eye_view_indices]] = rendered[self._eye_view_indices]
         return np.stack(
             [
                 self.eyeImgDRs[world_id].apply_image_noise(
-                    self._apply_lighting_lut(
-                        self._apply_homography(
-                            image,
-                            self.eye_intrinsic_homographies[world_id],
-                        ),
-                        self._lighting_luts[world_id],
-                    )
+                    self._apply_lighting_lut(image, self._lighting_luts[world_id])
                 )
                 for world_id, image in enumerate(images)
             ]

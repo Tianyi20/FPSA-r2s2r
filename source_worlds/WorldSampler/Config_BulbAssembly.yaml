@@ -1,0 +1,16 @@
+simulation: BulbAssemblySim
+sim_init:
+  world_count: 1
+  fps: 120
+  sim_substeps: 10
+  randomize_initial_ee_pose: false
+  newton_light_exposure: 1.25
+  verbose: false
+make_scene:
+  cluster_offset: [0.42, 0.04, 0.0]
+  show_robot: false
+multi_view:
+  camera_target: [0.39, 0.02, 0.13]
+  camera_distance: 0.52
+  camera_pitch: -23.0
+  camera_azimuths: [135.0, 225.0, 315.0]

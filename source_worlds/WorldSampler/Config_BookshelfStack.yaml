@@ -1,0 +1,16 @@
+simulation: BookshelfStackSim
+sim_init:
+  world_count: 1
+  fps: 120
+  sim_substeps: 10
+  randomize_initial_ee_pose: false
+  newton_light_exposure: 1.25
+  verbose: false
+make_scene:
+  cluster_offset: [0.39, 0.0, 0.0]
+  show_robot: false
+multi_view:
+  camera_target: [0.44, 0.025, 0.148]
+  camera_distance: 0.81
+  camera_pitch: -28.0
+  camera_azimuths: [225, 255, 285, 318]

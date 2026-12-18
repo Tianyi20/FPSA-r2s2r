@@ -1,10 +1,12 @@
 simulation: CupOnRackSim
 sim_init:
   world_count: 16
+  ambientcg_path: /mnt/storage/ambientCG
+  ambientcg_prob: 0.5
   fps: 120
   sim_substeps: 10
   offset: [0.0, 0.0, 0.0]
-  randomize_initial_ee_pose: true
+  randomize_initial_ee_pose: false
   initial_ee_x_jit: 0.04
   initial_ee_y_jit: 0.05
   initial_ee_z_jit: 0.05
@@ -30,7 +32,6 @@ cuda_collect:
   max_steps: 900
   record_every_n_frames: 12
 make_scene:
-  env_mesh_path: data/background/repaired_table/tabletop.obj
   manipulated_cup_path: objects/google_mug/model.obj
   static_cup_path: objects/YCB_mug/textured.obj
   mug_tree_path: objects/mug_tree/mug_tree.obj
@@ -56,7 +57,7 @@ make_scene:
   coacd_threshold: 0.03
   coacd_preprocess_resolution: 100
   rigid_contact_max_per_world: 192
-  randomize_lighting: false
+  randomize_lighting: true
   randomize_plane_height: true
   plane_height_jit: 0.003
   randomize_campose: true
@@ -72,8 +73,13 @@ make_scene:
   object_color_strength: 0.35
   randomize_robot_texture: true
   robot_texture_patterns: [checkers, gradient, noise, plain]
-  randomize_skybox: false
+  robot_original_texture_prob: 0.10
+  randomize_skybox: true
   skybox_texture_patterns: [checkers, gradient, noise, plain]
+  skybox_texture_size: 512
+  randomize_table_texture: true
+  table_texture_patterns: [checkers, gradient, noise, plain]
+  table_texture_size: 512
 collect_observation:
   use_agent_cam: true
   use_eye_in_hand: true

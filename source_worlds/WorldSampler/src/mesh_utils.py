@@ -177,3 +177,29 @@ def matrix_to_transform(matrix: np.ndarray):
     matrix = np.asarray(matrix, dtype=np.float32)
     quat = Rotation.from_matrix(matrix[:3, :3]).as_quat()
     return wp.transform(wp.vec3(*matrix[:3, 3]), wp.quat(*quat))
+
+
+def load_textured_mesh_assets(path, names):
+    asset = trimesh.load(path, force="scene", process=False)
+    meshes = {}
+    texture_hashes = {}
+    for name in names:
+        transform, geometry_name = asset.graph[name]
+        mesh = asset.geometry[geometry_name]
+        image = mesh.visual.material.baseColorTexture
+        image_id = id(image)
+        if image_id not in texture_hashes:
+            texture = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            texture_hashes[image_id] = (texture, _full_texture_hash(texture))
+        texture, texture_hash = texture_hashes[image_id]
+        visual = newton.Mesh(
+            np.asarray(mesh.vertices, dtype=np.float32),
+            np.asarray(mesh.faces, dtype=np.int32).ravel(),
+            normals=np.asarray(mesh.vertex_normals, dtype=np.float32),
+            uvs=np.asarray(mesh.visual.uv, dtype=np.float32),
+            texture=texture,
+            compute_inertia=False,
+        )
+        visual._texture_hash = texture_hash
+        meshes[name] = (visual, transform)
+    return meshes

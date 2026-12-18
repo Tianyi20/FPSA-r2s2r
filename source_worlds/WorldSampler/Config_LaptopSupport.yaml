@@ -1,0 +1,17 @@
+simulation: LaptopSupportSim
+sim_init:
+  world_count: 1
+  fps: 120
+  sim_substeps: 10
+  randomize_initial_ee_pose: false
+  newton_light_exposure: 1.25
+  verbose: false
+make_scene:
+  gso_root: /mnt/storage/GoogleScannedObjects
+  cluster_offset: [0.47, 0.0, 0.0]
+  show_robot: false
+multi_view:
+  camera_target: [0.55, -0.04, 0.11]
+  camera_distance: 0.65
+  camera_pitch: -23.0
+  camera_azimuths: [225, 315]
