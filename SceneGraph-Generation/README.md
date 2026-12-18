@@ -177,7 +177,7 @@ cd /home/render1/tianyi/FPSA-r2s2r/SceneGraph-Generation
 
 VLLM_WORKER_MULTIPROC_METHOD=spawn \
   python infer.py \
-  --config configs/extract_cup_on_rack.json \
+  --config configs/WorldSampler/extract_cup_on_rack.json \
   --max-new-tokens 1024
 ```
 
