@@ -960,8 +960,12 @@ def make_figure(
     candidate_count: int,
     feasible_count: int,
 ) -> go.Figure:
-    if not np.any(np.isfinite(surface.mountain_z)):
-        raise ValueError("All feasible surface cells were masked; reduce min_density")
+    if not np.any(np.isfinite(_combined_objective_grid(surface))):
+        raise ValueError("All sampled surface cells were masked; reduce min_density")
+    sparse_note = (
+        "<br>Feasible points fall below the surface density threshold; see the raw PCA heatmap."
+        if feasible_count and not np.any(np.isfinite(surface.mountain_z)) else ""
+    )
     variance = np.asarray(explained_variance_ratio, dtype=np.float64) * 100.0
     figure = go.Figure(data=[_combined_surface_trace(surface)])
     figure.update_layout(
@@ -973,7 +977,8 @@ def make_figure(
                 f"{feasible_count:,} feasible · {candidate_count - feasible_count:,} "
                 "hard-zero candidates included"
                 "<br>Gaussian smoothing is limited to feasible support · sampled "
-                "zero-only PCA cells remain exact discontinuous zeros</sup>"
+                "zero-only PCA cells remain exact discontinuous zeros"
+                f"{sparse_note}</sup>"
             ),
             "x": 0.5,
             "xanchor": "center",

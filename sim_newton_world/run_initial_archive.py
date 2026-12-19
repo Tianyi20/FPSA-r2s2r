@@ -1,4 +1,4 @@
-"""Command-line entry point for the ExtractCupOnRack initial archive."""
+"""Command-line entry point for scene-graph-guided initial archives."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from sim_newton_world.src.config import load_config  # noqa: E402
 
 
 DEFAULT_CONFIG = (
-    Path(__file__).resolve().parent / "PhysicsDR/configs/Config_InitialArchive.yaml"
+    Path(__file__).resolve().parent / "PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_InitialArchive.yaml"
 )
 DEFAULT_OUTPUT = REPOSITORY / "outputs/initial_archive/ExtractCupOnRack_debug"
 
@@ -30,7 +30,9 @@ def parse_args() -> argparse.Namespace:
         description="Build a scene-graph-guided initial physics archive."
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--pose-source", choices=("raw", "optimized"),
+                        help="Override the configured MV-SAM3D initialization pose")
     parser.add_argument("--iterations", type=int)
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--duration", type=float)
@@ -45,6 +47,8 @@ def parse_args() -> argparse.Namespace:
 
 def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
     config = copy.deepcopy(config)
+    if args.pose_source is not None:
+        config["meshes"]["pose_source"] = args.pose_source
     if args.iterations is not None:
         config["qd"]["iterations"] = args.iterations
     if args.batch_size is not None:
@@ -71,7 +75,10 @@ def apply_overrides(config: dict, args: argparse.Namespace) -> dict:
 def main() -> None:
     args = parse_args()
     config = apply_overrides(load_config(args.config), args)
-    output_dir = args.output.expanduser().resolve()
+    output_dir = Path(args.output or config.get("output", DEFAULT_OUTPUT)).expanduser()
+    if not output_dir.is_absolute():
+        output_dir = REPOSITORY / output_dir
+    output_dir = output_dir.resolve()
     viewer = None
     if args.render:
         from sim_newton_world.src.viewer import LimitedWorldViewerGL
@@ -105,6 +112,8 @@ def main() -> None:
                 "Archive compression skipped: physics validation is disabled.",
                 flush=True,
             )
+        elif not validated:
+            raise RuntimeError(f"No hypotheses passed physics validation; inspect {output / 'physics_validation.json'}")
         else:
             optimization_plan_path = Path(
                 config["scene_graph"]["optimization_plan_path"]

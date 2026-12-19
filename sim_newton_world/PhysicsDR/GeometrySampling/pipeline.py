@@ -198,7 +198,7 @@ class GeometryDatasetPipeline:
             self.repository,
             config.get(
                 "physics_config",
-                "sim_newton_world/PhysicsDR/configs/Config_InitialArchive.yaml",
+                "sim_newton_world/PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_InitialArchive.yaml",
             ),
         )
         physics_config = load_config(physics_path)

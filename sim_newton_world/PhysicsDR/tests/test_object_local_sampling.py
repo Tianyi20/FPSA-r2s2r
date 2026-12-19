@@ -30,6 +30,7 @@ from sim_newton_world.PhysicsDR.core import (
     _collision_proxy_debug_color,
     newton_world_pose,
     sam3d_local_vertices,
+    sam3d_camera_pose_to_newton_world,
 )
 from sim_newton_world.PhysicsDR.simulation import confirmed_terminal_contacts
 
@@ -441,6 +442,10 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         self.assertEqual(config.early_stop.min_delta, 0.05)
         self.assertEqual(config.early_stop.min_best_quality, 0.8)
 
+    def test_historical_batch_limit_does_not_affect_qd_config(self) -> None:
+        # Saved run_config.json files must remain readable after removing QD splitting.
+        self.assertEqual(QDConfig.from_mapping({"max_worlds_per_batch": 128}), QDConfig.from_mapping({}))
+
     def test_qd_physics_feedback_config(self) -> None:
         config = QDConfig.from_mapping(
             {
@@ -456,11 +461,12 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         self.assertEqual(config.physics_feedback.sigma, 0.04)
         self.assertEqual(config.physics_feedback.bound_slack, 0.0)
 
-    def test_feedback_admission_rejects_only_nonfinite(
+    def test_feedback_admission_and_physics_priority(
         self,
     ) -> None:
         codec = HypothesisCodec(self.plan, self.assets, self.bounds)
         sampler = object.__new__(QD_Sampling)
+        sampler.objective_config = MotionObjectiveConfig(max_penetration=0.002)
         hypotheses = [codec.decode(np.zeros(6)) for _ in range(8)]
         settled = []
         normalized_x = (0.2, 0.2, 0.2, 1.2, 0.2, 0.2, 0.2, 0.2)
@@ -481,10 +487,14 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             forbidden_contact_detected=np.asarray(
                 [False, False, False, False, False, False, True, False]
             ),
+            terminal_forbidden_contacts=np.asarray([[False], [False], [False], [False], [False], [False], [True], [False]]),
+            max_penetrations=np.full(8, 0.001),
+            motion_costs=np.zeros(8),
+            drift_costs=np.zeros(8),
             settled_poses=tuple(settled),
         )
 
-        solutions, objectives, stats = sampler._collect_physics_feedback(
+        solutions, objectives, priorities, stats = sampler._collect_physics_feedback(
             codec, self.plan, hypotheses, evaluation
         )
 
@@ -496,12 +506,14 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                 "rejected_nonfinite": 2,
             },
         )
-        np.testing.assert_allclose(solutions[:, 0], (0.2, 0.2, 0.2, 1.2, 0.2, 0.2))
+        np.testing.assert_allclose(solutions[::2, 0], (0.2, 0.2, 0.2, 1.2, 0.2, 0.2))
+        np.testing.assert_allclose(solutions[1::2], 0.0, atol=1.0e-12)
         np.testing.assert_allclose(solutions[:, 1:], 0.0, atol=1.0e-12)
-        # A zero objective remains admissible; objective is only seed-ranking data.
         np.testing.assert_array_equal(
-            objectives, np.asarray([0.0, 0.9, 0.8, 0.7, 0.5, 0.4])
+            objectives, np.repeat([0.0, 0.9, 0.8, 0.7, 0.5, 0.4], 2)
         )
+        self.assertEqual(priorities[0], 0.0)
+        self.assertGreater(priorities[2], priorities[0])
 
     def test_objective_diagnostics_report_shapes_and_physical_ranges(self) -> None:
         sampler = object.__new__(QD_Sampling)
@@ -585,7 +597,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             10: SimpleNamespace(composite_id=10, hypothesis=object()),
             11: SimpleNamespace(composite_id=11, hypothesis=object()),
         }
-        sampler.validation_config = SimpleNamespace(
+        sampler.validation_config = ValidationConfig(
             batch_size=16,
             duration=1.0,
             quality_threshold=0.8,
@@ -667,7 +679,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             index: SimpleNamespace(composite_id=index, hypothesis=hypothesis)
             for index, hypothesis in enumerate(hypotheses)
         }
-        sampler.validation_config = SimpleNamespace(
+        sampler.validation_config = ValidationConfig(
             batch_size=2, duration=1.0, quality_threshold=0.5
         )
         sampler.evaluator = SimpleNamespace(
@@ -744,7 +756,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                 },
             ),
         )
-        sampler.validation_config = SimpleNamespace(top_k_per_stage=1)
+        sampler.validation_config = ValidationConfig(top_k_per_stage=1)
         sampler.assets = {
             "parent": SimpleNamespace(nominal_pose=parent_nominal),
             "child": SimpleNamespace(nominal_pose=child_nominal),
@@ -762,6 +774,98 @@ class ObjectLocalSamplingTests(unittest.TestCase):
             composite.poses["child"],
             parent_settled @ np.linalg.inv(reference_parent) @ child_settled,
         )
+
+    def test_four_stage_composition_and_nonadjacent_parent_reference(self) -> None:
+        sampler = object.__new__(QD_Sampling)
+        names = ("shelf", "floor", "top", "leaning")
+        sampler.assets = {name: SimpleNamespace(nominal_pose=np.eye(4)) for name in names}
+        sampler.stage_results = []
+        sampler.composites = {}
+        sampler.validation_config = ValidationConfig(top_k_per_stage=2, max_composites=3)
+        sampler.qd_config = QDConfig(seed=42)
+        sampler._elite_records = lambda archive: archive
+        for index, (name, parent) in enumerate(zip(names, (PLANE, PLANE, "floor", "shelf"))):
+            plan = StagePlan(index, (name,), (parent,))
+            references, reference_record_id = sampler._stage_reference_poses(plan)
+            if index == 3:
+                self.assertEqual(reference_record_id, 0)
+                np.testing.assert_allclose(references["shelf"][:3, 3], (1, 0, 0))
+            records = []
+            for candidate in range(2):
+                hypothesis = WorldHypothesis({key: pose.copy() for key, pose in references.items()})
+                hypothesis.poses[name][0, 3] += 1 + candidate
+                records.append(SimpleNamespace(record_id=2 * index + candidate, quality=0.9,
+                                               settled_hypothesis=hypothesis.copy))
+            sampler.stage_results.append(SimpleNamespace(plan=plan, archive=records,
+                                                         reference_poses=references))
+        sampler._compose_stage_elites()
+        self.assertEqual(len(sampler.composites), 3)
+        best = sampler.composites[0]
+        self.assertEqual(best.stage_record_ids, (0, 2, 4, 6))
+        np.testing.assert_allclose([best.hypothesis.poses[name][0, 3] for name in names], (1, 1, 2, 2))
+        self.assertEqual(best.to_dict()["stage_4_record_id"], 6)
+
+    def test_raw_and_optimized_sam3d_initialization_pose(self) -> None:
+        reconstruction = DATASET.parent / "KitchenStack/MV_SAM3D"
+        object_dir = reconstruction / "spoon"
+        with np.load(object_dir / "params.npz", allow_pickle=False) as raw:
+            expected_raw = newton_world_pose(raw["translation"].reshape(3), raw["rotation"].reshape(4))
+            converted_raw = sam3d_camera_pose_to_newton_world(
+                raw["camera_to_world"], raw["sam3d_translation"].reshape(3), raw["sam3d_rotation_wxyz"].reshape(4)
+            )
+            np.testing.assert_allclose(converted_raw, expected_raw, atol=1e-6)
+            with np.load(object_dir / "pose_optimization/optimized_params.npz", allow_pickle=False) as optimized:
+                expected_optimized = sam3d_camera_pose_to_newton_world(
+                    raw["camera_to_world"], optimized["translation"].reshape(3), optimized["rotation"].reshape(4)
+                )
+                optimized_scale = optimized["scale"].reshape(3)
+        for source, expected in (("raw", expected_raw), ("optimized", expected_optimized)):
+            config = MeshConfig.from_mapping({"reconstruction_dir": str(reconstruction), "pose_source": source}, repository=REPOSITORY)
+            catalog = MeshCatalog(config)
+            with mock.patch.object(catalog, "_build_asset") as build:
+                catalog.load(["spoon"])
+            args = build.call_args.kwargs
+            np.testing.assert_allclose(newton_world_pose(args["translation"], args["rotation_wxyz"]), expected, atol=1e-6)
+            if source == "optimized":
+                self.assertEqual(args["parameter_path"].name, "optimized_params.npz")
+                np.testing.assert_allclose(args["scale"], optimized_scale)
+            else:
+                self.assertEqual(args["parameter_path"].name, "params.npz")
+        angular_delta = Rotation.from_matrix(expected_raw[:3, :3].T @ expected_optimized[:3, :3]).magnitude()
+        self.assertGreater(np.rad2deg(angular_delta), 40.0)
+        with self.assertRaisesRegex(ValueError, "meshes.pose_source"):
+            MeshConfig.from_mapping({"reconstruction_dir": str(reconstruction), "pose_source": "unknown"}, repository=REPOSITORY)
+
+    def test_bookshelf_contact_pairs_follow_object_relations(self) -> None:
+        graph_dir = DATASET.parent / "BookshelfStack/scene_graph_artifacts_codex"
+        graph = SceneGraphPlan(graph_dir / "optimization_plan.json",
+                               relations_path=graph_dir / "scene_graph_vlm.json")
+        stage = graph.stages[2]
+        self.assertIn(("floor_leaning", PLANE), stage.required_contact_pairs)
+        self.assertIn(("floor_stack_top", "floor_stack_bottom"), stage.required_contact_pairs)
+        self.assertNotIn(("floor_stack_top", PLANE), stage.required_contact_pairs)
+        self.assertNotIn(("floor_leaning", "floor_stack_bottom"), stage.required_contact_pairs)
+
+    def test_kitchen_touch_policy_and_required_containment_contact(self) -> None:
+        graph_dir = DATASET.parent / "KitchenStack/scene_graph_artifacts_codex"
+        plan, relations = (graph_dir / "optimization_plan.json", graph_dir / "scene_graph_vlm.json")
+        default = SceneGraphPlan(plan, relations_path=relations)
+        spoon_mug = frozenset(("spoon", "tall_mug"))
+        spoon_bowl = frozenset(("spoon", "top_bowl"))
+        self.assertTrue({spoon_mug, spoon_bowl} <= {frozenset(pair) for pair in default.stages[3].allowed_contact_pairs})
+        strict = SceneGraphPlan(plan, relations_path=relations, touch_policy="required",
+                                required_contact_pairs=[("spoon", "top_bowl")])
+        for constraints in (strict.stages[3].contact_constraints((*strict.stages[3].unit, *strict.stages[3].conditioned_on)),
+                            strict.contact_constraints((*strict.object_names, PLANE))):
+            self.assertTrue({spoon_mug, spoon_bowl} <= {frozenset(pair) for pair in constraints.required})
+            self.assertFalse({spoon_mug, spoon_bowl} & {frozenset(pair) for pair in constraints.allowed})
+        with self.assertRaisesRegex(ValueError, "missing from scene graph"):
+            SceneGraphPlan(plan, relations_path=relations, required_contact_pairs=[("spoon", "sponge")])
+        bookshelf = DATASET.parent / "BookshelfStack/scene_graph_artifacts_codex"
+        allowed = SceneGraphPlan(bookshelf / "optimization_plan.json", relations_path=bookshelf / "scene_graph_vlm.json",
+                                 touch_policy="allowed")
+        # A pair that also has an independent lean relation remains required.
+        self.assertIn(("floor_leaning", "floor_stack_top"), allowed.stages[2].required_contact_pairs)
 
     def test_next_stage_references_previous_best_settled_parent(self) -> None:
         parent_nominal = np.eye(4)
@@ -800,6 +904,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         self.assertEqual(record_id, 7)
         np.testing.assert_allclose(references["parent"], parent_settled)
         np.testing.assert_allclose(references["child"], transport @ child_nominal)
+
 
 
 if __name__ == "__main__":

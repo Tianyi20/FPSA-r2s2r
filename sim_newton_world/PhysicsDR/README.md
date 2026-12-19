@@ -77,6 +77,20 @@ $T_i^{\mathrm{ref},1}=T_i^0$. Later stages derive their reference poses from
 the previous stage's best feasible settled elite, as described below. The
 SAM3D poses stored in each asset remain immutable.
 
+Select the initialization source in the Initial Archive YAML:
+
+```yaml
+meshes:
+  pose_source: optimized  # raw (default) or optimized
+```
+
+`raw` loads the Newton-world pose from `params.npz`. `optimized` loads the
+per-object `pose_optimization/optimized_params.npz` and converts its SAM3D
+camera pose using `camera_to_world` in `params.npz`. The optimized scale is
+applied to both the original mesh and its collision proxies. The manifest
+records the selected parameter file. Missing optimized pose files cause an
+explicit error. The CLI argument `--pose-source raw|optimized` overrides YAML.
+
 ### Scene-graph factorization
 
 Sampling follows `scene_graph_artifacts/optimization_plan.json`. For
@@ -86,12 +100,32 @@ ExtractCupOnRack the graph produces two ordered optimization units:
 2. Jointly optimize `manipulated_cup` and `static_cup` conditioned on
    `mug_tree`.
 
-PhysicsDR derives the mesh-object registry, stage order, conditioned objects,
-and joint-unit contact allowances from this one file. Contacts between objects
-inside a joint unit are allowed but are not required terminal contacts. It does
-not read `object_inventory.json`, `scene_graph_vlm.json`, or
-`scene_graph_vlm_raw.json`; those are generation-stage evidence and diagnostic
-artifacts, not runtime sources of truth.
+PhysicsDR derives the mesh-object registry, stage order, and conditioned objects
+from the optimization plan. Any number of ordered stages is supported. A stage
+may reference conditioning objects optimized in any earlier stage. Independent
+stages use their original world reference. When `scene_graph.relations_path` is
+provided, the object-level graph determines required and allowed contacts:
+stack, lean, hanging, and strong touch relations are required; other listed
+relations are allowed. This avoids requiring all joint-unit members to touch
+every conditioning object. Plans without a relations file retain their original
+unit-level contact rules.
+
+The Initial Archive YAML can override the graph contact policy, which applies
+both during stage sampling and full-scene validation:
+
+```yaml
+scene_graph:
+  touch_policy: required  # strong (default), required, or allowed
+  required_contact_pairs:
+    - [spoon, top_bowl]
+```
+
+`strong` requires only strongly coupled touch edges, `required` requires every
+touch edge, and `allowed` makes touch edges optional. Other mandatory support
+relations still contribute their own requirements. Explicit pairs must exist
+in the object-level relation graph and are promoted to required contacts (for
+example a containment relation). A missing required terminal contact forces
+quality to zero.
 
 The stages keep separate CMA-ME archives but their reference frames are
 sequential. Stage 1 simulates a dynamic mug tree against the plane. After it
@@ -205,6 +239,109 @@ confirmation uses consecutive substep samples to reject one-frame jitter.
 These contact gates apply during QD evaluation as well as final validation;
 they are not only post-hoc filters. Non-finite quality is also set to zero.
 Penetration and contact failures are hard constraints, not continuous losses.
+
+### Physics feedback seed priority and refinement
+
+Each QD iteration produces physics diagnostics for every evaluated world.
+Even when the hard-constrained quality $Q(x)=0$, these diagnostics provide a
+ranking for selecting promising seeds for the next physics-feedback emitter
+iteration.
+
+For a candidate $x$, define:
+
+| Quantity | Definition |
+| --- | --- |
+| $M(x)$ | Number of required contact pairs missing during the terminal contact window |
+| $F(x)$ | Number of forbidden contact pairs confirmed during the terminal contact window |
+| $p(x)$ | Maximum penetration measured during the initial penetration window, in metres |
+| $p_{\max}$ | Configured hard penetration limit, `objective.max_penetration` |
+| $E_p(x)$ | Penetration excess $\max(0,p(x)-p_{\max})$ |
+| $C(x)$ | $J_{\mathrm{motion}}(x)+\lambda_{\mathrm{drift}}L_{\mathrm{drift}}(x)$, the same continuous cost used by the physics quality |
+
+Contact counts refer to object pairs, using the same contact-confirmation
+logic as the hard constraints above. The penetration excess is zero whenever
+the candidate satisfies the configured penetration limit.
+
+The **feedback priority** $P(x)$ is
+
+$$
+P(x)=
+\begin{cases}
+1+Q(x), & Q(x)>0,\\
+-\left[2.5M(x)+1.5F(x)+300E_p(x)
++0.03\min(C(x),50)\right], & Q(x)=0.
+\end{cases}
+$$
+
+$P(x)$ is maximized. Every positive-quality candidate receives priority
+above 1, while zero-quality candidates receive priority at or below 0. Among
+zero-quality candidates, the four penalties are additive, allowing a candidate
+with some constraint violations to outrank one with more severe violations.
+The coefficients are fixed in `QD_Sampling._collect_physics_feedback()`.
+
+| Penalty | Weight | Interpretation |
+| --- | ---: | --- |
+| Missing required contact | 2.5 | One missing required pair adds 2.5 to the loss |
+| Forbidden contact | 1.5 | One confirmed forbidden pair adds 1.5 |
+| Excess penetration | 300 per metre | Every additional millimetre beyond the limit adds 0.3 |
+| Motion and drift | 0.03 | Each unit of continuous cost adds 0.03, capped at 1.5 |
+
+For example, with a 2 mm penetration limit and continuous cost $C=0.4$:
+
+| Candidate | Missing pairs | Forbidden pairs | Maximum penetration | Quality $Q$ | Priority $P$ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 0 | 0 | 1 mm | 0.714 | 1.714 |
+| B | 0 | 0 | 3 mm | 0 | -0.312 |
+| C | 0 | 1 | 2 mm | 0 | -1.512 |
+| D | 1 | 0 | 1 mm | 0 | -2.512 |
+| E | 1 | 1 | 4 mm | 0 | -4.612 |
+
+The resulting feedback allocation order is A, B, C, D, E. These priorities
+are used exclusively by the physics-feedback seed pool. The scheduler and
+GridArchive receive the original $Q(x)$ and every proposed candidate is
+evaluated against the complete physics constraints.
+
+#### Feedback pool and emitter allocation
+
+1. After each rollout, encode both the sampled pose and the settled pose into
+   the current stage's normalized solution coordinates. For the settled pose,
+   replace only the optimized objects' poses and preserve the conditioned
+   objects' poses. Both entries inherit the priority and quality of the
+   evaluated rollout and are evaluated again when proposed.
+2. Discard candidates with non-finite quality, non-finite priority, or invalid
+   pose encodings.
+   The shared `PhysicsFeedbackManager` replaces its pool with candidates
+   from the latest iteration, sorts them by descending priority, and removes
+   exactly duplicate solution vectors while keeping the highest-ranked entry.
+3. Each `PhysicsFeedbackEmitter` requests up to 16 ranked seeds from the shared
+   pool, with each direct seed allocated at most once across emitters in that
+   iteration. Its batch of 32 proposals contains these direct replays and
+   one mutation per allocated seed. If fewer than 16 direct seeds are
+   available, it fills the remaining proposals by mutating randomly selected
+   pool entries. With an empty pool, it samples uniformly within the nominal
+   search bounds.
+
+#### Local refinement
+
+Let $z$ be a selected normalized seed and let $\sigma_0$ be the configured
+`qd.physics_feedback.sigma`. A mutation samples Gaussian perturbation
+$\epsilon\sim\mathcal N(0,\sigma^2 I)$ and proposes $z'=z+\epsilon$.
+
+- For $Q>0$, the initial mutation scale is $\sigma=\sigma_0$.
+- For $Q=0$, the initial scale is $\sigma=k\sigma_0$, with $k$ chosen
+  uniformly from $\{1,3,6,12\}$. This mixes fine adjustments and larger local
+  moves to establish missing contacts or break unwanted ones.
+- For $Q=0$ in a joint optimization unit, each mutation attempt has a 65%
+  probability of choosing one object uniformly and perturbing only its six
+  pose parameters. The other objects retain their seed coordinates. The
+  remaining 35% of attempts perturb the entire joint solution.
+
+Direct replay and mutation candidates must satisfy the normalized proposal
+bounds, including any configured `qd.physics_feedback.bound_slack`.
+Out-of-bounds proposals are rejected. Each mutation tries up to 128 samples
+per scale (up to six scale levels), increasing the scale after unsuccessful
+attempts to reach the admissible region. If all attempts fail, the emitter
+falls back to uniform sampling within the nominal bounds.
 
 ### Diversity descriptor
 
@@ -376,16 +513,19 @@ For the Stage 1 elite that supplied the Stage 2 reference, the second transform
 is identity. For every other elite it preserves the settled Stage 2 child-parent
 configuration while moving it into that elite's world pose.
 
-For this two-stage configuration with `validation.top_k_per_stage: 64`, the
-resulting Cartesian product contains at most 4096 hypotheses; other plans and
-configured limits change this bound. Validation
-replays all three objects as dynamic bodies for the configured validation
-duration by calling the same `evaluate()` path used by QD. Motion and drift use
-the final stage's optimized objects, matching the Stage 2 objective, while
-contact constraints cover the complete three-object scene. A composite is
-retained when its validation quality is at least
-`validation.quality_threshold`. Validation never feeds results back into
-CMA-ME.
+For arbitrary stage counts, composition visits the stages in plan order and
+transports each unit relative to its first non-plane conditioning object, if
+present. The top `validation.top_k_per_stage` elites from each stage define the
+Cartesian product. If that product exceeds `validation.max_composites`, a
+seeded sample includes the best-elite combination and additional combinations
+without materializing the full product. The original two-stage configuration
+of 64 elites per stage yields all 4096 combinations.
+
+Validation replays the complete scene as dynamic bodies using the same
+`evaluate()` path as QD. Set `validation.objective_all_objects: true` to score
+motion and drift of all objects; otherwise the objective uses the final stage's
+unit. Contact constraints cover the complete scene. A composite is retained
+when its quality is at least `validation.quality_threshold`.
 
 ### Relative-pose archive compression
 
@@ -444,7 +584,8 @@ compression but suppresses its PCA figure.
 Each run writes one raw QD archive per stage, the candidate ledger, a composite ledger,
 `stage_references.json`, the independent validation report, and all validated
 composite hypotheses. `stage_references.json` records each stage's reference
-poses and the previous-stage record that supplied them.
+poses and the conditioning record that supplied the transport frame. Composite
+records include `stage_record_ids` in plan order.
 Candidate records include motion cost, drift cost, per-object position and
 rotation drift, per-object drift terms, and maximum initial-window penetration.
 Validation records contain the reused full-world quality and its component
@@ -468,7 +609,7 @@ Compression adds three downstream-only artifacts:
 
 The default configuration uses canonical `result.obj` geometry and the direct
 Newton-world poses in `params.npz`. All mesh, search-bound, shape, solver, objective, QD, and
-validation parameters are exposed in [`configs/Config_InitialArchive.yaml`](configs/Config_InitialArchive.yaml).
+validation parameters are exposed in [`configs/worldSampler/ExtractCupOnRack/Config_InitialArchive.yaml`](configs/worldSampler/ExtractCupOnRack/Config_InitialArchive.yaml).
 `visualization` controls replay videos, archive heatmaps and quality landscapes;
 `scene_visualization` controls final Blender rendering. The supplied YAML enables
 replay/analysis and disables final Blender rendering.
@@ -476,13 +617,18 @@ replay/analysis and disables final Blender rendering.
 Run with the project Python environment:
 
 ```bash
-python sim_newton_world/run_initial_archive.py
+python sim_newton_world/run_initial_archive.py --config sim_newton_world/PhysicsDR/configs/worldSampler/BookshelfStack/Config_InitialArchive.yaml
 ```
+
+The YAML `output` selects the archive directory; `--output` overrides it.
 
 Use `--no-visualization` to disable replay videos, heatmaps, landscapes and
 compression/Blender figures. `--batch-size` overrides the **per-emitter** candidate
-count, not total worlds or validation batch size. `--duration` changes QD rollout
-duration, not `validation.duration` (10 s in the supplied YAML).
+count, not total worlds or validation batch size. Each QD iteration evaluates the
+entire population in one parallel GPU rollout. Tune `qd.single_object_emitters`
+and `qd.multi_object_emitters` to the available GPU memory and the heaviest stage
+in each category. `--duration` changes QD rollout duration; final validation uses
+`validation.duration` (10 s in the supplied YAML).
 
 Use `--render` to display batched hypothesis simulations, or
 `--no-validation` when debugging QD alone. The latter does not change raw QD

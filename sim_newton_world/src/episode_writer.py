@@ -66,6 +66,7 @@ class EpisodeWriter:
             "fps": self.fps,
             **self.extra_meta,
         }
-        (self.episode_dir / "episode_meta.json").write_text(
-            json.dumps(metadata, indent=2), encoding="utf-8"
-        )
+        metadata_path = self.episode_dir / "episode_meta.json"
+        temp_path = metadata_path.with_suffix(".tmp")
+        temp_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        temp_path.replace(metadata_path)

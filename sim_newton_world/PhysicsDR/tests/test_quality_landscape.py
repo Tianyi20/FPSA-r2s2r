@@ -83,6 +83,21 @@ class QualityLandscapeTests(unittest.TestCase):
         np.testing.assert_allclose(model.transform(features), coordinates)
         self.assertEqual(model.components_.shape, (2, 6))
 
+    def test_all_hard_zero_candidates_can_be_rendered(self) -> None:
+        rng = np.random.default_rng(11)
+        coordinates = rng.normal(size=(300, 2))
+        surface = build_smoothed_surface(
+            coordinates, np.zeros(300), np.zeros(300, dtype=bool),
+            QualityLandscapeSettings(grid_size=30, bandwidth_bins=1.0, min_density=0.01),
+        )
+        figure = MODULE.make_figure(
+            surface, stage_number=1, stage_name="stage_1_object", feature_type="translation",
+            explained_variance_ratio=np.array([0.5, 0.3]), candidate_count=300, feasible_count=0,
+        )
+        rendered = np.asarray(figure.data[0].z, dtype=float)
+        self.assertGreater(np.count_nonzero(np.isfinite(rendered)), 0)
+        np.testing.assert_allclose(rendered[np.isfinite(rendered)], 0.0)
+
     def test_smoothing_preserves_hard_zero_discontinuity(self) -> None:
         rng = np.random.default_rng(11)
         feasible_coordinates = rng.normal(loc=(-0.35, 0.0), scale=0.25, size=(300, 2))

@@ -13,8 +13,8 @@ compressed archive + FPSA manifests
 ## 运行与输入选择
 
 从仓库根目录、已安装 Newton/Warp 等依赖的 Python 环境运行。默认配置为
-[`Config_GeometryDataset.yaml`](../configs/Config_GeometryDataset.yaml)，通过
-`pose_transfer_config` 合并 [`Config_PoseTransferShared.yaml`](../configs/Config_PoseTransferShared.yaml)。
+[`Config_GeometryDataset.yaml`](../configs/worldSampler/ExtractCupOnRack/Config_GeometryDataset.yaml)，通过
+`pose_transfer_config` 合并 [`Config_PoseTransferShared.yaml`](../configs/worldSampler/ExtractCupOnRack/Config_PoseTransferShared.yaml)。
 `initial_archive` 必须指向 `compressed_initial_archive.json`；先完成
 [Initial Archive](../README.md) 的验证和压缩。还需准备 `physics_config`
 引用的重建资产、SceneGraph 及 `geometry.manifests` 中的 FPSA 文件。
@@ -54,7 +54,7 @@ sampling:
 
 ```bash
 python -m sim_newton_world.run_geometry_dataset \
-  --config sim_newton_world/PhysicsDR/configs/Config_GeometryDataset.yaml \
+  --config sim_newton_world/PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_GeometryDataset.yaml \
   --test-mode --composite-ids 192 \
   --smoke --no-visualization --output outputs/geometry_dataset/smoke
 ```

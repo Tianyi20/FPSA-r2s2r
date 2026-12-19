@@ -1,0 +1,40 @@
+simulation: ArchivePickUpSim
+sim_init:
+  world_count: 8
+  fps: 120
+  sim_substeps: 10
+  randomize_initial_ee_pose: false
+  verbose: false
+  newton_light_exposure: 1.0
+demo:
+  seed: 43
+  max_steps: 1800
+cuda_collect:
+  output_root: outputs/archive_demonstrations/ExtractCupOnRack
+  exclude_archive_scene_ids: [1032, 1033, 1034, 1035, 1036, 1037, 1038, 1039, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047]
+  num_episodes: 1048
+  batch_size: 4
+  base_seed: 43
+  fps: 10
+  max_steps: 1800
+  record_every_n_frames: 12
+make_scene:
+  archive_dir: outputs/geometry_dataset/ExtractCupOnRack
+  randomize_cluster_pose: true
+  cluster_x_jit: 0.02
+  cluster_y_jit: 0.02
+  # Jitter the grasp TCP in world XY, then solve the cluster pose to face HOME.
+  grasp_anchor_xy: [0.44, 0.0]
+  require_outward_extraction: false
+  randomize_lighting: true
+  randomize_image_noise: true
+  randomize_camera_intrinsic: true
+  randomize_campose: true
+  randomize_fisheye_cam: true
+  randomize_robot_texture: true
+  randomize_skybox: true
+  randomize_table_texture: true
+collect_observation:
+  use_agent_cam: true
+  use_eye_in_hand: true
+  direct: false

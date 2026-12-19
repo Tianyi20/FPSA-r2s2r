@@ -233,20 +233,24 @@ class PhysicsFeedbackTests(unittest.TestCase):
         self.assertEqual(scales[: emitter.MUTATION_ATTEMPTS_PER_SCALE], [0.05] * 128)
         self.assertGreater(scales[-1], emitter._sigma)
 
-    def test_zero_objective_uses_uniform_candidate_without_gaussian_retry(self) -> None:
+    def test_zero_objective_uses_local_mutation(self) -> None:
         emitter = self._emitter()
-
-        def unexpected_normal(**_kwargs) -> np.ndarray:
-            self.fail("zero-objective seed should not use Gaussian mutation")
-
         emitter._rng = SimpleNamespace(
-            normal=unexpected_normal,
-            uniform=lambda lower, upper: (lower + upper) / 2.0,
+            choice=lambda scales: scales[0],
+            normal=lambda **kwargs: np.full(6, 0.01),
         )
+        candidate = emitter._mutate_with_rejection(np.full(6, 0.5), 0.0)
+        np.testing.assert_allclose(candidate, 0.51)
 
-        candidate = emitter._mutate_with_rejection(np.full(6, 1.2), 0.0)
-
-        np.testing.assert_array_equal(candidate, np.zeros(6))
+    def test_physics_priorities_rank_zero_quality_candidates(self) -> None:
+        manager = PhysicsFeedbackManager(2)
+        solutions = np.asarray([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+        manager.update_feedback(
+            solutions, np.asarray([0.0, 0.0, 0.8]),
+            priorities=np.asarray([-4.0, -0.3, 1.8]),
+        )
+        np.testing.assert_array_equal(manager.mutation_pool, solutions[[2, 1, 0]])
+        np.testing.assert_array_equal(manager.objectives, [0.8, 0.0, 0.0])
 
     def test_supports_pose_dimensions(self) -> None:
         for solution_dim in (6, 12, 18):

@@ -84,11 +84,12 @@ def _print_record(record: Mapping[str, Any], archive_json: Path) -> None:
     validation = record["validation"]
     print(f"Archive JSON: {archive_json}")
     print(f"composite_id: {int(record['composite_id'])}")
-    print(
-        "stage record IDs: "
-        f"stage_1={record.get('stage_1_record_id')}  "
-        f"stage_2={record.get('stage_2_record_id')}"
-    )
+    record_ids = record.get("stage_record_ids")
+    if record_ids is None:
+        record_ids = [record.get("stage_1_record_id"), record.get("stage_2_record_id")]
+    print("stage record IDs: " + "  ".join(
+        f"stage_{index + 1}={record_id}" for index, record_id in enumerate(record_ids)
+    ))
     print(
         "validation: "
         f"passed={bool(validation.get('passed'))}  "

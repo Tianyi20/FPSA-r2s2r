@@ -1,9 +1,9 @@
 pose_transfer_config: Config_PoseTransferShared.yaml
-physics_config: sim_newton_world/PhysicsDR/configs/Config_InitialArchive.yaml
-output: outputs/contact_pose_transfer/ExtractCupOnRack
+physics_config: sim_newton_world/PhysicsDR/configs/worldSampler/BookshelfStack/Config_InitialArchive.yaml
+output: outputs/contact_pose_transfer/BookshelfStack
 initial_archive:
-  directory: outputs/initial_archive/ExtractCupOnRack
-  composite_id: 1477
+  directory: source_worlds/WorldSampler/dataset/BookshelfStack/initial_archive
+  composite_id: 0  # 运行时通过 --composite-id 选择实际通过验证的场景
   require_validated: true
 physics_validation:
   duration: 3.0
@@ -25,8 +25,5 @@ visualization:
   figure_dpi: 140
   mesh_face_limit: 1200
   contact_normal_length: 0.02
-run_identity: false
-geometry_pairs:
-- name: mug_tree_000001__cup_000001
-  mug_tree_sample_id: 1
-  manipulated_cup_sample_id: 1
+run_identity: true
+geometry_pairs: []  # 新场景暂使用 identity；等待 FPSA 样本和通用 geometry_pairs 支持

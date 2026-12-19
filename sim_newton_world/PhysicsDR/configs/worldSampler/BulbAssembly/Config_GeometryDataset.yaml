@@ -1,0 +1,77 @@
+pose_transfer_config: Config_PoseTransferShared.yaml
+physics_config: sim_newton_world/PhysicsDR/configs/worldSampler/BulbAssembly/Config_InitialArchive.yaml
+initial_archive: source_worlds/WorldSampler/dataset/BulbAssembly/initial_archive/compressed_initial_archive.json
+output: outputs/geometry_dataset/BulbAssembly
+geometry:
+  dataset: BulbAssembly
+  manifests:
+    book: source_worlds/WorldSampler/dataset/BulbAssembly/MV_SAM3D/book/fpsa_aug_outputs/manifest.jsonl
+    guard: source_worlds/WorldSampler/dataset/BulbAssembly/MV_SAM3D/guard/fpsa_aug_outputs/manifest.jsonl
+    lamp_holder: source_worlds/WorldSampler/dataset/BulbAssembly/MV_SAM3D/lamp_holder/fpsa_aug_outputs/manifest.jsonl
+    bulb: source_worlds/WorldSampler/dataset/BulbAssembly/MV_SAM3D/bulb/fpsa_aug_outputs/manifest.jsonl
+
+sampling:
+  target_num_scenes: 1000
+  batch_size: 100 # 每轮抽取的完整组合数上限；整轮验证、FPS 压缩后检查目标，与 Stage 求解小批独立
+  uniform_sampling_ratio: 0.9 # 每个对象：80% 均匀分布 + 20% 按最终保留频次的逆频次分布；范围 [0, 1]
+  test_mode: false
+
+  composite_ids: null  # null 表示全部有效 composite
+  sample_ids: {}  # 使用全部有效 samples
+
+dataset_generation:
+  seed: 42
+  bootstrap_duration: 1.0  # Bootstrap / DGE 每次物理评估的仿真秒数
+  final_duration: 10.0  # 最终完整场景验证时长；
+  quality_threshold: 0.9
+  # Stage 内按实际求解路径分小批；不决定 sampling.batch_size
+  batch:
+    max_geometries_per_support_epoch: 500 # 平面支撑 shortcut；成功时每个组合仅 1 个 hypothesis
+    max_geometries_per_complex_epoch: 20 # 复杂接触生成；每组合使用 hypothesis_count 预算，含 shortcut 失败回退
+    stage_max_worlds: 2560 # Bootstrap/DGE 每次物理 rollout 的环境数上限，与生成批次独立
+    final_max_worlds: 1024
+  dge:
+    min_rounds: 1
+    max_rounds: 10  # 最多执行 10 轮；仍可因连续无改善提前停止
+    patience: 5    # early stop patience 轮次
+    top_k: 16      # 计算上述质量总和时取前 k 个解
+    min_delta: 0.05  # 质量总和至少提升此值才算有进展
+    # gaussian mutation; no hard bounds for DGE in geometry randomization
+    translation_sigma: 0.0005  # 平移 Gaussian 标准差，m；不限制累计位移
+    rotation_sigma_deg: 0.45  # 旋转向量 Gaussian 标准差，度
+    success_threshold: 0.9  # 仅用于中间阶段保留，不触发早停；最终使用 quality_threshold
+    max_pool_size: 256  # 每个 context 的正质量 seed pool 上限
+    proposals_per_round: 32  # 每个 active context 每轮提出的候选数
+  coverage:  # 每个完整 Geometry Identity 组合独立执行 FPS；没有独立 Coverage Phase
+    max_scenes_per_geometry: 8  # 每组最多保留数量；达到上限时允许覆盖半径超过阈值
+    dedup_distance_threshold: 1.5  # 所有候选到最近代表的最大归一化距离不超过此值时提前停止
+    translation_scale: 0.02  # 平移距离归一化尺度，单位 m
+    rotation_scale_deg: 15.0 # 旋转距离归一化尺度，单位度
+
+  visualization:
+    enabled: false 
+    transferred_anchors: true # FPSA anchor、patch、
+    hypotheses: true      # 候选图；全失败组合额外保存 optimizer_rejected 调试图，不参与仿真
+    final_validation: true # final validation rollout.mp4 and JSON；
+    every_dge_round: true  # DGE rollout video
+    strict: false          
+    headless: true         # offscreen rendering
+    video_fps: 20          
+    hypothesis_top_k: 32   # Top K hypotheses
+    rollout_top_k: 32      
+    figure_dpi: 140        
+    mesh_face_limit: 2000 
+  # 最终验证视频是验证候选的只读重放（每个 Geometry 组一个视频），不是最终去重 Dataset 的全集。
+
+# 每批保存本批 FPS 保留场景；全部采样/导出完成且采样进程退出后，再逐批渲染。各批 Gallery 独立。
+# 与 final_validation 调试视频完全独立。
+scene_visualization:
+  visualize_sampling: true # 每批 FPS 后输出累计采样次数和当前保留场景数热图；不依赖 Blender
+  visualize_configurations: true # 可选依赖；关闭时不会启动或检查 Blender
+  render_modes: [edgeNormals] # 示例浅蓝细分风格 / OBJ 材质纹理；缺纹理记录在 manifest 中
+  resolution: [512, 512] # 每张图片的宽、高
+  views: [[45, 25]] # [方位角, 仰角]，单位度，Z 轴向上；所有场景使用统一取景
+  gallery: true # 各 Geometry 组合的拼图及 index.html
+  workers: 2 # 采样进程退出后同时运行的 Blender GPU 进程数；1 为串行
+  samples: 100 # 与 BlenderToolbox demo 一致；降低可加速，但阴影噪声会增加
+  edge_normals_subdivision: 2 # 复现示例的二级细分，仅渲染副本；0 用于检查原始几何

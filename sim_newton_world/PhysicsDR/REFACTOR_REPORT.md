@@ -102,7 +102,7 @@ heterogeneous batches 按实际行数构建，末批不伪造候选；目标/con
 
 ```bash
 conda run -n newton18_ab python -m sim_newton_world.run_contact_pose_transfer \
-  --config sim_newton_world/PhysicsDR/configs/Config_ContactPoseTransfer.yaml \
+  --config sim_newton_world/PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_ContactPoseTransfer.yaml \
   --composite-id 1477 --mug-tree-sample 2 --cup-sample 10 \
   --output outputs/pose_transfer_debug/seed_1477_tree_2_cup_10
 ```

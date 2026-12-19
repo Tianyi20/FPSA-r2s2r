@@ -9,12 +9,12 @@
 ```bash
 python -m sim_newton_world.run_scene_visualization \
   --input outputs/geometry_dataset/ExtractCupOnRack \
-  --config sim_newton_world/PhysicsDR/configs/Config_GeometryDataset.yaml \
+  --config sim_newton_world/PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_GeometryDataset.yaml \
   --output outputs/scene_review/geometry --workers 2
 
 python -m sim_newton_world.run_scene_visualization \
   --input outputs/initial_archive/ExtractCupOnRack/compressed_initial_archive.json \
-  --config sim_newton_world/PhysicsDR/configs/Config_InitialArchive.yaml \
+  --config sim_newton_world/PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_InitialArchive.yaml \
   --output outputs/scene_review/archive
 ```
 

@@ -37,6 +37,8 @@ class PhysicsFeedbackManager:
         self,
         solutions: np.ndarray,
         objectives: np.ndarray,
+        *,
+        priorities: np.ndarray | None = None,
     ) -> int:
         """Replace the pool with the latest feedback, ranked and deduplicated."""
         values = np.asarray(solutions, dtype=np.float64)
@@ -53,10 +55,14 @@ class PhysicsFeedbackManager:
                 f"Expected objectives shape {(len(values),)}, got {scores.shape}"
             )
 
+        ranking_scores = scores if priorities is None else np.asarray(priorities, dtype=np.float64)
+        if ranking_scores.shape != scores.shape:
+            raise ValueError("Feedback priorities must match objectives")
         finite_solutions = np.all(np.isfinite(values), axis=1)
+        ranking_scores = ranking_scores[finite_solutions]
         values = values[finite_solutions]
         scores = scores[finite_solutions]
-        ranking_scores = np.where(np.isfinite(scores), scores, -np.inf)
+        ranking_scores = np.where(np.isfinite(ranking_scores), ranking_scores, -np.inf)
         order = np.argsort(-ranking_scores, kind="stable")
 
         unique_indices = []

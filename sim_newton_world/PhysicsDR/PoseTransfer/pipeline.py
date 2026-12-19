@@ -273,7 +273,7 @@ def run_experiment(config: Mapping[str, Any], *, repository: str | Path) -> Path
         repository,
         config.get(
             "physics_config",
-            "sim_newton_world/PhysicsDR/configs/Config_InitialArchive.yaml",
+            "sim_newton_world/PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_InitialArchive.yaml",
         ),
     )
     from sim_newton_world.src.config import load_config

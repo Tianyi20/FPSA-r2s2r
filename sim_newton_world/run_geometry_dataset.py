@@ -15,7 +15,7 @@ if str(REPOSITORY) not in sys.path:
     sys.path.insert(0, str(REPOSITORY))
 
 DEFAULT_CONFIG = (
-    Path(__file__).resolve().parent / "PhysicsDR/configs/Config_GeometryDataset.yaml"
+    Path(__file__).resolve().parent / "PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_GeometryDataset.yaml"
 )
 
 

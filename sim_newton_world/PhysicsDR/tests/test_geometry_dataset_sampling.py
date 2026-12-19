@@ -216,7 +216,7 @@ class GeometryDatasetSamplingTest(unittest.TestCase):
 
     def test_runtime_defaults_and_production_config_load(self) -> None:
         config = load_config(
-            REPOSITORY / "sim_newton_world/PhysicsDR/configs/Config_GeometryDataset.yaml"
+            REPOSITORY / "sim_newton_world/PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_GeometryDataset.yaml"
         )
         # Validate user-tunable YAML, but assert defaults on the default config.
         GeometryDatasetRuntimeConfig.from_mapping(config["dataset_generation"])

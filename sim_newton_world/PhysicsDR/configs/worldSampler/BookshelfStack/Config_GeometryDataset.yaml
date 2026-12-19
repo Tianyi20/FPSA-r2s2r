@@ -1,12 +1,16 @@
 pose_transfer_config: Config_PoseTransferShared.yaml
-physics_config: sim_newton_world/PhysicsDR/configs/Config_InitialArchive.yaml
-initial_archive: outputs/initial_archive/ExtractCupOnRack/compressed_initial_archive.json
-output: outputs/geometry_dataset/ExtractCupOnRack
+physics_config: sim_newton_world/PhysicsDR/configs/worldSampler/BookshelfStack/Config_InitialArchive.yaml
+initial_archive: source_worlds/WorldSampler/dataset/BookshelfStack/initial_archive/compressed_initial_archive.json
+output: outputs/geometry_dataset/BookshelfStack
 geometry:
-  dataset: CupOnRack
+  dataset: BookshelfStack
   manifests:
-    mug_tree: source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/mug_tree/fpsa_aug_outputs/manifest.jsonl
-    manipulated_cup: source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D/manipulated_cup/fpsa_aug_outputs/manifest.jsonl
+    bookshelf: source_worlds/WorldSampler/dataset/BookshelfStack/MV_SAM3D/bookshelf/fpsa_aug_outputs/manifest.jsonl
+    floor_stack_bottom: source_worlds/WorldSampler/dataset/BookshelfStack/MV_SAM3D/floor_stack_bottom/fpsa_aug_outputs/manifest.jsonl
+    floor_leaning: source_worlds/WorldSampler/dataset/BookshelfStack/MV_SAM3D/floor_leaning/fpsa_aug_outputs/manifest.jsonl
+    floor_stack_top: source_worlds/WorldSampler/dataset/BookshelfStack/MV_SAM3D/floor_stack_top/fpsa_aug_outputs/manifest.jsonl
+    shelf_leaning: source_worlds/WorldSampler/dataset/BookshelfStack/MV_SAM3D/shelf_leaning/fpsa_aug_outputs/manifest.jsonl
+    shelf_upright: source_worlds/WorldSampler/dataset/BookshelfStack/MV_SAM3D/shelf_upright/fpsa_aug_outputs/manifest.jsonl
 
 sampling:
   target_num_scenes: 1000
@@ -14,10 +18,8 @@ sampling:
   uniform_sampling_ratio: 0.9 # 每个对象：80% 均匀分布 + 20% 按最终保留频次的逆频次分布；范围 [0, 1]
   test_mode: false
 
-  composite_ids: [192, 2510]  # 测试时按此顺序循环；null 表示全部有效 composite
-  sample_ids:
-    mug_tree: [8, 9]
-    manipulated_cup: [5, 10]
+  composite_ids: null  # null 表示全部有效 composite
+  sample_ids: {}  # 使用全部有效 samples
 
 dataset_generation:
   seed: 42

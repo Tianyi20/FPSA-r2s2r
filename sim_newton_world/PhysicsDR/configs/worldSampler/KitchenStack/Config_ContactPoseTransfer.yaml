@@ -1,0 +1,29 @@
+pose_transfer_config: Config_PoseTransferShared.yaml
+physics_config: sim_newton_world/PhysicsDR/configs/worldSampler/KitchenStack/Config_InitialArchive.yaml
+output: outputs/contact_pose_transfer/KitchenStack
+initial_archive:
+  directory: source_worlds/WorldSampler/dataset/KitchenStack/initial_archive
+  composite_id: 0  # 运行时通过 --composite-id 选择实际通过验证的场景
+  require_validated: true
+physics_validation:
+  duration: 3.0
+  quality_threshold: 0.8
+visualization:
+  enabled: true
+  source_contacts: true
+  transferred_anchors: true
+  optimization_hypotheses: true
+  physics_validation: true
+  physics_rollout: true
+  strict: false
+  headless: true
+  video_fps: 30
+  rollout_top_k: 32
+  rollout_page_size: 32
+  hypothesis_top_k: 32
+  hypothesis_page_size: 32
+  figure_dpi: 140
+  mesh_face_limit: 1200
+  contact_normal_length: 0.02
+run_identity: true
+geometry_pairs: []  # 新场景暂使用 identity；等待 FPSA 样本和通用 geometry_pairs 支持

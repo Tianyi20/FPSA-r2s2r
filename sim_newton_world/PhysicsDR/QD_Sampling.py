@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import gc
 import json
+import math
+import random
 import time
 import warnings
 from dataclasses import dataclass
@@ -120,15 +122,15 @@ class StageResult:
 @dataclass(frozen=True)
 class CompositeRecord:
     composite_id: int
-    stage_1_record_id: int
-    stage_2_record_id: int
+    stage_record_ids: tuple[int, ...]
     hypothesis: WorldHypothesis
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "composite_id": self.composite_id,
-            "stage_1_record_id": self.stage_1_record_id,
-            "stage_2_record_id": self.stage_2_record_id,
+            "stage_record_ids": list(self.stage_record_ids),
+            **{f"stage_{index + 1}_record_id": record_id
+               for index, record_id in enumerate(self.stage_record_ids)},
             "hypothesis": _hypothesis_to_dict(self.hypothesis),
         }
 
@@ -191,6 +193,10 @@ class QD_Sampling:
         graph_config = config["scene_graph"]
         self.scene_graph = SceneGraphPlan(
             self._repository_path(graph_config["optimization_plan_path"]),
+            relations_path=(self._repository_path(graph_config["relations_path"])
+                            if graph_config.get("relations_path") else None),
+            touch_policy=graph_config.get("touch_policy", "strong"),
+            required_contact_pairs=graph_config.get("required_contact_pairs", ()),
         )
         self.object_names = self.scene_graph.object_names
         search_config = config.get("search", {})
@@ -207,10 +213,10 @@ class QD_Sampling:
         )
 
         mesh_start = time.perf_counter()
-        # Keep mesh vertices object-local; params.npz supplies the nominal world pose.
+        # Keep mesh vertices object-local with the configured nominal world pose.
         base_assets = MeshCatalog(self.mesh_config).load(self.object_names)
         print(
-            "[mesh_preprocessing] source=params.npz (newton_world), "
+            f"[mesh_preprocessing] pose_source={self.mesh_config.pose_source} (newton_world), "
             "collision=mujoco/coacd, inertia=watertight/coacd, "
             f"objects={len(base_assets)}, elapsed="
             f"{time.perf_counter() - mesh_start:.3f}s",
@@ -266,6 +272,10 @@ class QD_Sampling:
                 self.stage_results.append(result)
                 if not self._elite_records(result.archive):
                     raise RuntimeError(f"{plan.name} produced no archive elites")
+                # The next stage has a different topology and may need nearly
+                # the whole GPU. Retire the completed stage's solver and pool
+                # before allocating the next full-iteration batch.
+                self.evaluator.release_gpu_memory()
         finally:
             if self._visualizer is not None:
                 self._visualizer.close()
@@ -339,7 +349,9 @@ class QD_Sampling:
             json.dumps(validated_payload, indent=2), encoding="utf-8"
         )
         mesh_manifest = {
-            "source": "params.npz",
+            "source": ("pose_optimization/optimized_params.npz"
+                       if self.mesh_config.pose_source == "optimized" else "params.npz"),
+            "pose_source": self.mesh_config.pose_source,
             "collision": "mujoco/coacd",
             "objects": {
                 name: {
@@ -638,12 +650,13 @@ class QD_Sampling:
                     kinematic_objects=kinematic_objects,
                 )
             if physics_emitters:
-                feedback_solutions, feedback_objectives, feedback_stats = (
+                feedback_solutions, feedback_objectives, feedback_priorities, feedback_stats = (
                     self._collect_physics_feedback(codec, plan, hypotheses, evaluation)
                 )
                 feedback_manager.update_feedback(
                     feedback_solutions,
                     feedback_objectives,
+                    priorities=feedback_priorities,
                 )
                 print(
                     "[physics_feedback] "
@@ -715,8 +728,22 @@ class QD_Sampling:
         plan: StagePlan,
         hypotheses: list[WorldHypothesis],
         evaluation: BatchEvaluation,
-    ) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
-        """Encode admissible settled poses for the next QD iteration."""
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, int]]:
+        """Rank sampled and settled poses using physical feasibility diagnostics."""
+        missing = np.count_nonzero(~evaluation.terminal_required_contacts, axis=1)
+        forbidden = np.count_nonzero(evaluation.terminal_forbidden_contacts, axis=1)
+        penetration_excess = np.maximum(
+            0.0, evaluation.max_penetrations - self.objective_config.max_penetration
+        )
+        cost = evaluation.motion_costs + self.objective_config.drift_weight * evaluation.drift_costs
+        # This priority is used exclusively by the feedback pool. The archive
+        # and scheduler receive the original hard-constrained quality.
+        priorities = np.where(
+            evaluation.qualities > 0.0,
+            1.0 + evaluation.qualities,
+            -(2.5 * missing + 1.5 * forbidden + 300.0 * penetration_excess
+              + 0.03 * np.minimum(cost, 50.0)),
+        )
         stats = {
             "collected": len(hypotheses),
             "accepted": 0,
@@ -724,12 +751,14 @@ class QD_Sampling:
         }
         accepted_solutions = []
         accepted_objectives = []
+        accepted_priorities = []
 
         for index, sampled_hypothesis in enumerate(hypotheses):
             objective = evaluation.qualities[index]
             settled = [evaluation.settled_poses[index][name] for name in plan.unit]
             if not (
                 np.isfinite(objective)
+                and np.isfinite(priorities[index])
                 and all(np.all(np.isfinite(pose)) for pose in settled)
             ):
                 stats["rejected_nonfinite"] += 1
@@ -742,22 +771,26 @@ class QD_Sampling:
                 settled_hypothesis.poses[name] = pose.copy()
             try:
                 solution = codec.encode(settled_hypothesis)
+                sampled_solution = codec.encode(sampled_hypothesis)
             except (ValueError, np.linalg.LinAlgError):
                 stats["rejected_nonfinite"] += 1
                 continue
-            if not np.all(np.isfinite(solution)):
+            if not np.all(np.isfinite(solution)) or not np.all(np.isfinite(sampled_solution)):
                 stats["rejected_nonfinite"] += 1
                 continue
 
-            accepted_solutions.append(solution)
-            accepted_objectives.append(float(objective))
+            # Replay both the actual evaluated pose and its settled state
+            # (the latter may resolve a launch transient or penetration).
+            accepted_solutions.extend((solution, sampled_solution))
+            accepted_objectives.extend((float(objective), float(objective)))
+            accepted_priorities.extend((priorities[index], priorities[index]))
             stats["accepted"] += 1
 
         solutions = np.asarray(accepted_solutions, dtype=np.float64).reshape(
             -1, codec.solution_dim
         )
         objectives = np.asarray(accepted_objectives, dtype=np.float64)
-        return solutions, objectives, stats
+        return solutions, objectives, np.asarray(accepted_priorities), stats
 
     def _print_objective_diagnostics(
         self,
@@ -803,56 +836,49 @@ class QD_Sampling:
         )
 
     def _compose_stage_elites(self) -> None:
-        if len(self.stage_results) != 2:
-            raise ValueError(
-                "Initial archive composition currently requires exactly two stages"
-            )
-        first_stage, second_stage = self.stage_results
         limit = self.validation_config.top_k_per_stage
-        # Top K candidates from stage1
-        first_elites = self._elite_records(first_stage.archive)[:limit]
-        # Top K candidates from stage2
-        second_elites = self._elite_records(second_stage.archive)[:limit]
-        parent_name = next(
-            name
-            for name in second_stage.plan.conditioned_on
-            if name in first_stage.plan.unit
+        elite_lists = [
+            self._elite_records(stage.archive)[:limit] for stage in self.stage_results
+        ]
+        counts = [len(elites) for elites in elite_lists]
+        total = math.prod(counts)
+        budget = self.validation_config.max_composites
+        if total > budget:
+            # Always include the combination of best elites, then sample the
+            # remaining Cartesian product without materializing it.
+            rng = random.Random(self.qd_config.seed)
+            indices = [0, *sorted(rng.sample(range(1, total), budget - 1))]
+        else:
+            indices = range(total)
+        print(
+            f"[composition] stages={len(counts)}, elite_counts={counts}, "
+            f"combinations={total}, selected={len(indices)}",
+            flush=True,
         )
-        reference_parent_inverse = np.linalg.inv(
-            second_stage.reference_poses[parent_name]
-        )
-        # Then do a Cartesian product of two stages Top K candidates
-        composite_id = 0
-        for first_record in first_elites:
-            first_hypothesis = first_record.settled_hypothesis()
-            parent_transport = (
-                first_hypothesis.poses[parent_name] @ reference_parent_inverse
+        for composite_id, index in enumerate(indices):
+            digits = []
+            for count in reversed(counts):
+                index, digit = divmod(index, count)
+                digits.append(digit)
+            hypothesis = WorldHypothesis(
+                poses={name: asset.nominal_pose.copy() for name, asset in self.assets.items()}
             )
-            for second_record in second_elites:
-                second_hypothesis = second_record.settled_hypothesis()
-                hypothesis = WorldHypothesis(
-                    poses={
-                        name: asset.nominal_pose.copy()
-                        for name, asset in self.assets.items()
-                    },
-                    geometries={
-                        **first_hypothesis.geometries,
-                        **second_hypothesis.geometries,
-                    },
+            record_ids = []
+            for stage, elites, digit in zip(self.stage_results, elite_lists, reversed(digits)):
+                record = elites[digit]
+                settled = record.settled_hypothesis()
+                parent = self._transport_parent(stage.plan)
+                transport = (
+                    hypothesis.poses[parent] @ np.linalg.inv(stage.reference_poses[parent])
+                    if parent is not None else np.eye(4)
                 )
-                for name in first_stage.plan.unit:
-                    hypothesis.poses[name] = first_hypothesis.poses[name].copy()
-                for name in second_stage.plan.unit:
-                    hypothesis.poses[name] = (
-                        parent_transport @ second_hypothesis.poses[name]
-                    )
-                self.composites[composite_id] = CompositeRecord(
-                    composite_id=composite_id,
-                    stage_1_record_id=first_record.record_id,
-                    stage_2_record_id=second_record.record_id,
-                    hypothesis=hypothesis,
-                )
-                composite_id += 1
+                for name in stage.plan.unit:
+                    hypothesis.poses[name] = transport @ settled.poses[name]
+                hypothesis.geometries.update(settled.geometries)
+                record_ids.append(record.record_id)
+            self.composites[composite_id] = CompositeRecord(
+                composite_id, tuple(record_ids), hypothesis
+            )
 
     def _validate_composites(self) -> None:
         records = list(self.composites.values())
@@ -860,7 +886,10 @@ class QD_Sampling:
         contact_constraints = self.scene_graph.contact_constraints(
             (*self.object_names, PLANE)
         )
-        objective_objects = self.stage_results[-1].plan.unit
+        objective_objects = (
+            self.object_names if self.validation_config.objective_all_objects
+            else self.stage_results[-1].plan.unit
+        )
         groups: dict[str, list[tuple[int, CompositeRecord]]] = {}
         for record_index, record in enumerate(records):
             signature = self.evaluator.geometry_signature(
@@ -923,34 +952,30 @@ class QD_Sampling:
         references = {
             name: asset.nominal_pose.copy() for name, asset in self.assets.items()
         }
-        if not self.stage_results:
-            return references, None
+        parent = self._transport_parent(plan)
+        reference_record_id = None
+        for previous in self.stage_results:
+            parents = set(plan.conditioned_on).intersection(previous.plan.unit)
+            if not parents:
+                continue
+            source = self._elite_records(previous.archive)[0]
+            if source.quality <= 0.0:
+                raise RuntimeError(f"{previous.plan.name} has no feasible elite for {plan.name}")
+            settled = source.settled_hypothesis()
+            for name in parents:
+                references[name] = settled.poses[name].copy()
+            if parent in parents:
+                reference_record_id = source.record_id
+        if parent is not None:
+            transport = references[parent] @ np.linalg.inv(self.assets[parent].nominal_pose)
+            for name in plan.unit:
+                references[name] = transport @ self.assets[name].nominal_pose
+        return references, reference_record_id
 
-        previous = self.stage_results[-1]
-        parents = [
-            name for name in plan.conditioned_on if name in previous.plan.unit
-        ]
-        if not parents:
-            return references, None
-        if len(parents) != 1:
-            raise ValueError(
-                f"{plan.name} requires exactly one parent from {previous.plan.name}"
-            )
-
-        source = self._elite_records(previous.archive)[0]
-        if source.quality <= 0.0:
-            raise RuntimeError(
-                f"{previous.plan.name} has no feasible elite for {plan.name}"
-            )
-        parent = parents[0]
-        settled = source.settled_hypothesis()
-        parent_transport = settled.poses[parent] @ np.linalg.inv(
-            self.assets[parent].nominal_pose
-        )
-        references[parent] = settled.poses[parent].copy()
-        for name in plan.unit:
-            references[name] = parent_transport @ self.assets[name].nominal_pose
-        return references, source.record_id
+    def _transport_parent(self, plan: StagePlan) -> str | None:
+        # Plane is a fixed world constraint. Otherwise use a deterministic
+        # conditioning object as the rigid reference for the entire unit.
+        return next((name for name in plan.conditioned_on if name != PLANE), None)
 
     @staticmethod
     def _physics_feedback_candidate_indices(

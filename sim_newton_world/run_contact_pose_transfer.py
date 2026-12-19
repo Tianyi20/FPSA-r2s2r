@@ -15,7 +15,7 @@ from sim_newton_world.PhysicsDR.PoseTransfer.pipeline import run_experiment  # n
 from sim_newton_world.PhysicsDR.PoseTransfer.config import load_config  # noqa: E402
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parent / "PhysicsDR/configs/Config_ContactPoseTransfer.yaml"
+DEFAULT_CONFIG = Path(__file__).resolve().parent / "PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_ContactPoseTransfer.yaml"
 
 
 def parse_args() -> argparse.Namespace:

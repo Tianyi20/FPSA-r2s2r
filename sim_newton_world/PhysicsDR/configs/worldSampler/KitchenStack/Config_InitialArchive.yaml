@@ -1,20 +1,43 @@
+output: source_worlds/WorldSampler/dataset/KitchenStack/initial_archive_auto_refine_full_2s
 device: cuda:0
 
 meshes:
-  reconstruction_dir: source_worlds/WorldSampler/dataset/ExtractCupOnRack/MV_SAM3D
+  pose_source: optimized  # raw: SAM3D 初始位姿；optimized: pose_optimization 结果
+  reconstruction_dir: source_worlds/WorldSampler/dataset/KitchenStack/MV_SAM3D
   coacd_threshold: 0.03
   coacd_preprocess_resolution: 100
   coacd_max_hull_vertices: 64
   render_collision_proxies: false
 
 scene_graph:
-  optimization_plan_path: source_worlds/WorldSampler/dataset/ExtractCupOnRack/scene_graph_artifacts/optimization_plan.json
+  optimization_plan_path: source_worlds/WorldSampler/dataset/KitchenStack/scene_graph_artifacts_codex/optimization_plan.json
+  relations_path: source_worlds/WorldSampler/dataset/KitchenStack/scene_graph_artifacts_codex/scene_graph_vlm.json
+  touch_policy: required  # strong: 强耦合 touch 必须接触；required: 全部 touch 必须接触；allowed: touch 可选
+  required_contact_pairs:  # 可将其它已声明关系也提升为必须接触
+    - [spoon, top_bowl]
 
 search:
   default:
     # Bounds define each object's local Delta_T_O in T_WO' = T_WO^0 @ Delta_T_O.
     translation: [0.03, 0.03, 0.03]
-    rotation_deg: [45.0, 45.0, 45.0]
+    rotation_deg: [20.0, 20.0, 25.0]
+  plate:
+    translation: [0.04, 0.04, 0.05]
+    rotation_deg: [12.0, 12.0, 20.0]
+  bottom_bowl:
+    translation: [0.04, 0.04, 0.07]
+  middle_bowl:
+    translation: [0.04, 0.04, 0.07]
+  top_bowl:
+    translation: [0.06, 0.06, 0.08]
+  spoon:
+    translation: [0.08, 0.08, 0.08]
+    rotation_deg: [90.0, 90.0, 90.0]   # 局部旋转向量各分量的搜索半宽
+  tall_mug:
+    translation: [0.07, 0.07, 0.06]
+    rotation_deg: [15.0, 15.0, 20.0]
+  sponge:
+    translation: [0.05, 0.05, 0.06]
 shape:
   density: 500.0
   ke: 2500.0
@@ -28,7 +51,7 @@ shape:
   mu_torsional: 0.005
   # Keep this slightly above MuJoCo Warp's MJ_MINMU=1e-5 after float32 conversion.
   mu_rolling: 0.0005
-  friction: 0.2  # Fixed lateral friction for objects and ground.
+  friction: 0.5  # Fixed lateral friction for objects and ground.
 
 simulation:
   batch_cache_max_entries: 1
@@ -36,12 +59,12 @@ simulation:
   sim_substeps: 10
   # Give contacts enough time to dissipate the launch transient before scoring.
   # The previous 0.5 s rollout was still measuring residual cup motion.
-  duration: 1.0
+  duration: 2.0
   gravity: [0.0, 0.0, -9.81]
   iterations: 60
   line_search_iterations: 100
-  nconmax: 1000
-  njmax: 2000
+  nconmax: 2000
+  njmax: 12000  # Nested bowl meshes can generate thousands of contact constraints.
   impratio: 10.0
   # Free-joint viscous damping removes the persistent Stage-2 sliding mode.
   # A scan on a contact-feasible two-cup pose raised q from 0.73 to 0.993.
@@ -70,11 +93,11 @@ diversity:
 
 qd:
   seed: 42
-  iterations: 300
+  iterations: 60
   # All emitters are active; the count is divided across the enabled strategies.
-  single_object_emitters: 300
-  multi_object_emitters: 64
-  emitter_batch_size: 32
+  single_object_emitters: 50
+  multi_object_emitters: 50
+  emitter_batch_size: 16
   # Target total GridArchive cells, balanced across the measure dimensions.
   grid_cells: 256
   es_sigma0: 0.10
@@ -99,8 +122,10 @@ qd:
 validation:
   enabled: true
   duration: 10.0
-  batch_size: 1024
-  top_k_per_stage: 64
+  batch_size: 16
+  top_k_per_stage: 16
+  objective_all_objects: true
+  max_composites: 256  # Cap the Cartesian product across all stage archives.
   quality_threshold: 0.8
 
 # Post-validation CPU-only compression. This does not feed back into QD or run
@@ -120,7 +145,7 @@ visualization:
   enabled: true
   source: archive_top_elites  # archive_top_elites | physics_feedback_ask
   top_k: 10
-  headless: false
+  headless: true
   video_fps: 60
   save_video: true
   # Three pyribs heatmaps: XY, XZ, and YZ max-objective projections.
@@ -130,12 +155,12 @@ visualization:
   quality_landscape: true
   landscape_grid_size: 100
   landscape_bandwidth_bins: 4.0
-  landscape_min_density: 0.10
+  landscape_min_density: 0.001  # 稀疏硬接触可行点的可视化阈值
   landscape_export_png: true
 
 # 最终保留场景的静态 Blender 渲染；与 final_validation 调试视频完全独立。
 scene_visualization:
-  visualize_configurations: false # 可选依赖；关闭时不会启动或检查 Blender
+  visualize_configurations: true  # 静态 Blender 渲染最终压缩场景
   render_modes: [edgeNormals, texture] # 示例浅蓝细分风格 / OBJ 材质纹理；缺纹理记录在 manifest 中
   resolution: [512, 512] # 每张图片的宽、高
   views: [[45, 25], [135, 25]] # [方位角, 仰角]，单位度，Z 轴向上；所有场景使用统一取景

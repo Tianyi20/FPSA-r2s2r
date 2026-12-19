@@ -110,6 +110,33 @@ def newton_world_pose(
     return pose
 
 
+def sam3d_camera_pose_to_newton_world(
+    camera_to_world: np.ndarray,
+    translation: Sequence[float],
+    rotation_wxyz: Sequence[float],
+) -> np.ndarray:
+    """Convert the SAM3D optimizer's camera-space pose to Newton world space.
+
+    The SAM3D export applies the quaternion matrix to row vectors, flips the
+    camera X/Y axes, and then applies the calibrated camera-to-world transform.
+    The object's Rx(90°) and scale are already included in the local mesh.
+    """
+    camera_to_world = np.asarray(camera_to_world, dtype=np.float64)
+    if (camera_to_world.shape != (4, 4) or not np.all(np.isfinite(camera_to_world))
+            or not np.allclose(camera_to_world[3], [0, 0, 0, 1])):
+        raise ValueError("camera_to_world must be a finite 4x4 rigid transform")
+    camera_rotation = camera_to_world[:3, :3]
+    if (not np.allclose(camera_rotation.T @ camera_rotation, np.eye(3), atol=1e-5)
+            or not np.isclose(np.linalg.det(camera_rotation), 1.0, atol=1e-5)):
+        raise ValueError("camera_to_world rotation must be orthonormal and right-handed")
+    sam3d_pose = newton_world_pose(translation, rotation_wxyz)
+    camera_axes = camera_rotation @ np.diag([-1.0, -1.0, 1.0])
+    pose = np.eye(4, dtype=np.float64)
+    pose[:3, :3] = camera_axes @ sam3d_pose[:3, :3].T
+    pose[:3, 3] = camera_axes @ sam3d_pose[:3, 3] + camera_to_world[:3, 3]
+    return pose
+
+
 @dataclass(frozen=True)
 class SearchBounds:
     translation: np.ndarray
@@ -375,7 +402,9 @@ class QDConfig:
             "early_stop",
             "physics_feedback",
         }
-        unknown = set(data) - allowed
+        # Historical run_config.json snapshots may contain the former rollout
+        # batch limit. Ignore it so saved archives can still be replayed.
+        unknown = set(data) - allowed - {"max_worlds_per_batch"}
         if unknown:
             raise ValueError(f"Unknown qd fields: {sorted(unknown)}")
 
@@ -481,6 +510,8 @@ class ValidationConfig:
     batch_size: int = 16
     top_k_per_stage: int = 64
     quality_threshold: float = 0.8
+    max_composites: int = 4096
+    objective_all_objects: bool = False
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "ValidationConfig":
@@ -489,7 +520,9 @@ class ValidationConfig:
             duration=float(data.get("duration", 1.0)),
             batch_size=max(1, int(data.get("batch_size", 16))),
             top_k_per_stage=max(1, int(data.get("top_k_per_stage", 64))),
+            max_composites=max(1, int(data.get("max_composites", 4096))),
             quality_threshold=float(data.get("quality_threshold", 0.8)),
+            objective_all_objects=bool(data.get("objective_all_objects", False)),
         )
         if not np.isfinite(config.duration) or config.duration <= 0.0:
             raise ValueError("validation.duration must be finite and positive")
@@ -596,6 +629,7 @@ class MeshConfig:
     coacd_preprocess_resolution: int = 100
     coacd_max_hull_vertices: int = 64
     render_collision_proxies: bool = False
+    pose_source: str = "raw"
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], *, repository: Path) -> "MeshConfig":
@@ -610,7 +644,10 @@ class MeshConfig:
             ),
             coacd_max_hull_vertices=int(data.get("coacd_max_hull_vertices", 64)),
             render_collision_proxies=bool(data.get("render_collision_proxies", False)),
+            pose_source=str(data.get("pose_source", "raw")),
         )
+        if config.pose_source not in {"raw", "optimized"}:
+            raise ValueError("meshes.pose_source must be raw or optimized")
         if config.coacd_threshold <= 0.0:
             raise ValueError("meshes.coacd_threshold must be positive")
         if config.coacd_preprocess_resolution < 1:
@@ -882,6 +919,8 @@ class StagePlan:
     index: int
     unit: tuple[str, ...]
     conditioned_on: tuple[str, ...]
+    explicit_required_contacts: tuple[tuple[str, str], ...] | None = None
+    explicit_allowed_contacts: tuple[tuple[str, str], ...] | None = None
 
     @property
     def name(self) -> str:
@@ -889,6 +928,8 @@ class StagePlan:
 
     @property
     def required_contact_pairs(self) -> tuple[tuple[str, str], ...]:
+        if self.explicit_required_contacts is not None:
+            return self.explicit_required_contacts
         return tuple(
             (object_name, parent_name)
             for object_name in self.unit
@@ -897,6 +938,8 @@ class StagePlan:
 
     @property
     def allowed_contact_pairs(self) -> tuple[tuple[str, str], ...]:
+        if self.explicit_allowed_contacts is not None:
+            return self.explicit_allowed_contacts
         return tuple(
             (self.unit[first], self.unit[second])
             for first in range(len(self.unit))
@@ -958,8 +1001,9 @@ class IdentityGeometryProvider(GeometryProvider):
 
 
 class MeshCatalog:
-    def __init__(self, config: MeshConfig):
+    def __init__(self, config: MeshConfig, *, read_only: bool = False):
         self.config = config
+        self.read_only = read_only
 
     def load(self, object_names: Sequence[str]) -> dict[str, ObjectAsset]:
         names = tuple(dict.fromkeys(object_names))
@@ -999,6 +1043,10 @@ class MeshCatalog:
             local_frame_convention = self._parameter_string(
                 parameters, "local_frame_convention", parameter_path
             )
+            if self.config.pose_source == "optimized":
+                if "camera_to_world" not in parameters:
+                    raise ValueError(f"{parameter_path}: optimized pose requires camera_to_world")
+                camera_to_world = np.asarray(parameters["camera_to_world"], dtype=np.float64)
         if pose_frame != "newton_world":
             raise ValueError(
                 f"{parameter_path}:pose_frame must be 'newton_world', got "
@@ -1014,6 +1062,19 @@ class MeshCatalog:
                 f"{parameter_path}:local_frame_convention must be "
                 f"{SAM3D_FRAME_CONVENTION!r}, got {local_frame_convention!r}"
             )
+        if self.config.pose_source == "optimized":
+            parameter_path = object_dir / "pose_optimization" / "optimized_params.npz"
+            if not parameter_path.is_file():
+                raise FileNotFoundError(parameter_path)
+            with np.load(parameter_path, allow_pickle=False) as parameters:
+                scale = self._parameter_vector(parameters, "scale", 3, parameter_path)
+                optimized_pose = sam3d_camera_pose_to_newton_world(
+                    camera_to_world,
+                    self._parameter_vector(parameters, "translation", 3, parameter_path),
+                    self._parameter_vector(parameters, "rotation", 4, parameter_path),
+                )
+            translation = optimized_pose[:3, 3]
+            rotation_wxyz = Rotation.from_matrix(optimized_pose[:3, :3]).as_quat()[[3, 0, 1, 2]]
         return self._build_asset(
             name,
             mesh,
@@ -1084,8 +1145,11 @@ class MeshCatalog:
             name, source_path, scale
         )
         nominal_pose = newton_world_pose(translation, rotation_wxyz)
-        reconstruction_error = self._world_reconstruction_error(
-            name, local_vertices, nominal_pose
+        # object_world.obj was exported with the raw SAM3D pose. It cannot
+        # serve as a reconstruction oracle for an optimized initialization.
+        reconstruction_error = (
+            self._world_reconstruction_error(name, local_vertices, nominal_pose)
+            if self.config.pose_source == "raw" else None
         )
         return ObjectAsset(
             name=name,
@@ -1116,22 +1180,27 @@ class MeshCatalog:
         from sim_newton_world.src.mesh_utils import coacd_convex_decomposition
 
         output_hint = input_path.with_name(f"{input_path.stem}_coacd.obj")
-        metadata_path = output_hint.with_suffix(".meta.json")
-        signature = self._coacd_signature(input_path)
-        if output_hint.exists() and self._coacd_cache_is_stale(
-            output_hint, metadata_path, signature
-        ):
-            output_hint.unlink()
-        output_path = Path(
-            coacd_convex_decomposition(
-                str(input_path),
-                threshold=self.config.coacd_threshold,
-                preprocess_resolution=self.config.coacd_preprocess_resolution,
+        if self.read_only:
+            if not output_hint.is_file():
+                raise FileNotFoundError(output_hint)
+            output_path = output_hint.resolve()
+        else:
+            metadata_path = output_hint.with_suffix(".meta.json")
+            signature = self._coacd_signature(input_path)
+            if output_hint.exists() and self._coacd_cache_is_stale(
+                output_hint, metadata_path, signature
+            ):
+                output_hint.unlink()
+            output_path = Path(
+                coacd_convex_decomposition(
+                    str(input_path),
+                    threshold=self.config.coacd_threshold,
+                    preprocess_resolution=self.config.coacd_preprocess_resolution,
+                )
+            ).resolve()
+            metadata_path.write_text(
+                json.dumps(signature, indent=2, sort_keys=True), encoding="utf-8"
             )
-        ).resolve()
-        metadata_path.write_text(
-            json.dumps(signature, indent=2, sort_keys=True), encoding="utf-8"
-        )
         parts = self._load_coacd_parts(output_path)
         local_parts = tuple(
             trimesh.Trimesh(
@@ -1239,7 +1308,33 @@ class MeshCatalog:
 
 
 class SceneGraphPlan:
-    def __init__(self, optimization_plan_path: Path):
+    def __init__(
+        self,
+        optimization_plan_path: Path,
+        *,
+        relations_path: Path | None = None,
+        touch_policy: str = "strong",
+        required_contact_pairs: Sequence[Sequence[str]] = (),
+    ):
+        if touch_policy not in {"strong", "required", "allowed"}:
+            raise ValueError("touch_policy must be strong, required, or allowed")
+        self.touch_policy = touch_policy
+        self.required_contact_overrides = set()
+        for pair in required_contact_pairs:
+            if (isinstance(pair, str) or len(pair) != 2
+                    or not all(isinstance(name, str) and name for name in pair)
+                    or pair[0] == pair[1]):
+                raise ValueError(f"Invalid required contact pair: {pair!r}")
+            self.required_contact_overrides.add(frozenset(pair))
+        self.relations = (json.loads(relations_path.read_text(encoding="utf-8"))["relations"]
+                          if relations_path is not None else None)
+        if self.relations is None and (touch_policy != "strong" or self.required_contact_overrides):
+            raise ValueError("Contact overrides require scene_graph.relations_path")
+        if self.relations is not None:
+            graph_pairs = {frozenset((edge["source"], edge["target"])) for edge in self.relations}
+            unknown = self.required_contact_overrides - graph_pairs
+            if unknown:
+                raise ValueError(f"Required contact pairs missing from scene graph: {sorted(map(sorted, unknown))}")
         plan_data = json.loads(optimization_plan_path.read_text(encoding="utf-8"))
         steps = plan_data.get("steps")
         if not isinstance(steps, list) or not steps:
@@ -1250,6 +1345,18 @@ class SceneGraphPlan:
             self._stage(index, step) for index, step in enumerate(steps)
         )
         self.object_names = self._object_names()
+        assigned_required = {
+            frozenset(pair) for stage in self.stages for pair in stage.required_contact_pairs
+        }
+        requested_required = set(self.required_contact_overrides)
+        if self.touch_policy == "required":
+            requested_required.update(
+                frozenset((edge["source"], edge["target"]))
+                for edge in self.relations if edge["relation"] == "touch"
+            )
+        unassigned = requested_required - assigned_required
+        if unassigned:
+            raise ValueError(f"Required contact pairs are absent from all optimization stages: {sorted(map(sorted, unassigned))}")
         declared_order = plan_data.get("optimization_order")
         if declared_order is not None:
             expected_order = [list(stage.unit) for stage in self.stages]
@@ -1317,7 +1424,30 @@ class SceneGraphPlan:
                 f"{sorted(overlap)}"
             )
 
-        return StagePlan(index, unit, conditioned)
+        if self.relations is None:
+            return StagePlan(index, unit, conditioned)
+        active = set(unit) | set(conditioned)
+        required = []
+        allowed = []
+        for relation in self.relations:
+            source, target = relation["source"], relation["target"]
+            if not {source, target} <= active or not ({source, target} & set(unit)):
+                continue
+            pair = (target, source)
+            required_touch = relation["relation"] == "touch" and (
+                self.touch_policy == "required"
+                or (self.touch_policy == "strong" and relation.get("coupling_strength") == "strong")
+            )
+            if (frozenset(pair) in self.required_contact_overrides
+                    or relation["relation"] in ("stack", "lean", "hanging")
+                    or required_touch):
+                required.append(pair)
+            else:
+                allowed.append(pair)
+        required = self._unique_pairs(required)
+        required_keys = {frozenset(pair) for pair in required}
+        allowed = self._unique_pairs(pair for pair in allowed if frozenset(pair) not in required_keys)
+        return StagePlan(index, unit, conditioned, required, allowed)
 
     def _object_names(self) -> tuple[str, ...]:
         names = []

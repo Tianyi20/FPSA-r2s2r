@@ -129,13 +129,13 @@ class PhysicsFeedbackEmitter(EmitterBase):
     def _mutate_with_rejection(
         self, seed: np.ndarray, objective: float
     ) -> np.ndarray:
-        # Zero-quality seeds do not justify spending the rejection budget.
-        if objective == 0.0:
-            return self._uniform_candidate()
-
         # Start locally, then widen sigma after repeated misses. For an out-of-bounds
         # center, the first expansion reaches at least the nearest feasible boundary.
         sigma = self._sigma
+        if objective == 0.0:
+            # Near-feasible states need both fine adjustments and occasional
+            # larger moves to break an unwanted contact.
+            sigma *= float(self._rng.choice((1.0, 3.0, 6.0, 12.0)))
         outside_distance = np.maximum(
             np.maximum(self.lower_bounds - seed, seed - self.upper_bounds), 0.0
         )
@@ -145,6 +145,11 @@ class PhysicsFeedbackEmitter(EmitterBase):
                 candidate = seed + self._rng.normal(
                     loc=0.0, scale=sigma, size=self.solution_dim
                 )
+                if objective == 0.0 and self.solution_dim > 6 and self._rng.random() < 0.65:
+                    # Preserve the other objects' contacts during joint refinement.
+                    block = int(self._rng.integers(self.solution_dim // 6))
+                    candidate[:block * 6] = seed[:block * 6]
+                    candidate[(block + 1) * 6:] = seed[(block + 1) * 6:]
                 if self._is_in_bounds(candidate):
                     return candidate
             sigma = max(sigma * 2.0, boundary_sigma)

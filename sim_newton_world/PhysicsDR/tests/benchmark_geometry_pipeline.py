@@ -14,7 +14,7 @@ from sim_newton_world.PhysicsDR.GeometrySampling.pipeline import GeometryDataset
 def main():
     root = REPOSITORY
     c = load_config(
-        root / "sim_newton_world/PhysicsDR/configs/Config_GeometryDataset.yaml"
+        root / "sim_newton_world/PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_GeometryDataset.yaml"
     )
     c["sampling"].update(
         composite_ids=[192],

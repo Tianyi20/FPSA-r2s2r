@@ -219,6 +219,7 @@ class BatchEvaluation:
     angular_terms: np.ndarray
     terminal_required_contacts: np.ndarray
     forbidden_contact_detected: np.ndarray
+    terminal_forbidden_contacts: np.ndarray
     position_drifts: np.ndarray
     rotation_drifts_deg: np.ndarray
     drift_terms: np.ndarray
@@ -706,6 +707,7 @@ class NewtonBatchEvaluator:
         else:
             terminal_required_contacts = np.empty((world_count, 0), dtype=bool)
             forbidden_contact_detected = np.zeros(world_count, dtype=bool)
+            terminal_forbidden_contacts = np.empty((world_count, 0), dtype=bool)
         total_costs = motion_costs + self.objective_config.drift_weight * drift_costs
         qualities = 1.0 / (1.0 + total_costs)
         qualities = np.where(np.isfinite(qualities), qualities, 0.0)
@@ -756,6 +758,7 @@ class NewtonBatchEvaluator:
             angular_terms=angular_terms,
             terminal_required_contacts=terminal_required_contacts,
             forbidden_contact_detected=forbidden_contact_detected,
+            terminal_forbidden_contacts=terminal_forbidden_contacts,
             position_drifts=position_drifts_wp.numpy().astype(np.float64),
             rotation_drifts_deg=np.rad2deg(
                 rotation_drifts_wp.numpy().astype(np.float64)
@@ -885,7 +888,7 @@ class NewtonBatchEvaluator:
         self.clear_batch_cache()
 
     def release_gpu_memory(self) -> None:
-        """Hand unused GPU memory back to the driver before external rendering."""
+        """Hand unused GPU memory back to the driver between workloads."""
         if self.device.is_cuda:
             wp.synchronize_device(self.device)
         before = self.device.free_memory
@@ -906,7 +909,7 @@ class NewtonBatchEvaluator:
                 finally:
                     wp.set_mempool_release_threshold(self.device, threshold)
             after = self.device.free_memory
-            print(f"[scene_visualization] GPU memory available: {before / 2**30:.2f} → "
+            print(f"[gpu_memory] GPU memory available: {before / 2**30:.2f} → "
                   f"{after / 2**30:.2f} GiB after cache release", flush=True)
 
     def prepare_batch(
@@ -1291,6 +1294,7 @@ class NewtonBatchEvaluator:
             angular_terms=evaluation.angular_terms[order],
             terminal_required_contacts=evaluation.terminal_required_contacts[order],
             forbidden_contact_detected=evaluation.forbidden_contact_detected[order],
+            terminal_forbidden_contacts=evaluation.terminal_forbidden_contacts[order],
             position_drifts=evaluation.position_drifts[order],
             rotation_drifts_deg=evaluation.rotation_drifts_deg[order],
             drift_terms=evaluation.drift_terms[order],

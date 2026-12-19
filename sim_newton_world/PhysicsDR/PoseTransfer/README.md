@@ -57,7 +57,7 @@ generation/refinement batch 的 `capacity` 包含分次执行的槽位，`paddin
 GPU refinement 仅限制单步平移（每轴 5 mm）和旋转更新（旋转向量每分量 0.1 rad），不限制相对于 seed 的累计位移或旋转。接触约束和碰撞评价保持不变。
 
 从仓库根目录、已安装 Newton/Warp 等依赖的 Python 环境运行。
-[`Config_PoseTransferShared.yaml`](../configs/Config_PoseTransferShared.yaml)
+[`Config_PoseTransferShared.yaml`](../configs/worldSampler/ExtractCupOnRack/Config_PoseTransferShared.yaml)
 是两个入口共享的 contacts/optimizer 配置；代码 dataclass 另有省略字段时的缺省值。
 实验配置通过 `pose_transfer_config` 引用它；引用相对 YAML 文件解析，数据路径相对
 repository。覆盖顺序为共享 YAML → 实验显式字段 → CLI，仅合并 contacts/optimizer
@@ -72,14 +72,14 @@ FPSA samples 从对应重建对象目录下的 `fpsa_aug_outputs/manifest.jsonl`
 
 ```bash
 python -m sim_newton_world.run_contact_pose_transfer \
-  --config sim_newton_world/PhysicsDR/configs/Config_ContactPoseTransfer.yaml \
+  --config sim_newton_world/PhysicsDR/configs/worldSampler/ExtractCupOnRack/Config_ContactPoseTransfer.yaml \
   --composite-id 1477 --mug-tree-sample 2 --cup-sample 10 \
   --output outputs/pose_transfer_debug/seed_1477_tree_2_cup_10
 ```
 
 当前共享 YAML 的 parent 预算为 1、`hypothesis_count` 为 128、
 `gpu_batch_size` 为 256；平面支撑 shortcut 成功时只返回一个 parent 候选。
-[`Config_ContactPoseTransfer.yaml`](../configs/Config_ContactPoseTransfer.yaml)
+[`Config_ContactPoseTransfer.yaml`](../configs/worldSampler/ExtractCupOnRack/Config_ContactPoseTransfer.yaml)
 默认 `run_identity: false`，只测试 sample 1 / 1 的形变组合，最终验证时长为
 3 s、通过阈值为 `quality >= 0.8`。`--hypotheses` 覆盖共享候选预算；
 `--mug-tree-sample` / `--cup-sample` 仅改写第一组 geometry pair。
