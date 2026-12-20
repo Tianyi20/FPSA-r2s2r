@@ -1,4 +1,4 @@
-output: source_worlds/WorldSampler/dataset/LaptopSupport/initial_archive_feedback
+output: source_worlds/WorldSampler/dataset/LaptopSupport/initial_archive_grouped
 device: cuda:0
 
 meshes:
@@ -113,14 +113,15 @@ validation:
   enabled: true
   duration: 10.0
   batch_size: 32
-  top_k_per_stage: 16
+  top_k_per_stage: 10
+  composition_strategy: grouped
   objective_all_objects: true
-  max_composites: 256  # Cap the Cartesian product across all stage archives.
+  max_composites: 256  # Used only by the flat Cartesian strategy.
   quality_threshold: 0.8
 
-# Post-validation CPU-only compression. This does not feed back into QD or run
-# any additional simulation. The normalized threshold is the maximum distance
-# from any discarded world to its nearest retained FPS representative.
+# CPU-only FPS compression after each grouped validation and after the final
+# validation. Intermediate groups retain at most top_k_per_stage hypotheses.
+# The normalized threshold controls nearest-representative coverage.
 archive_compression:
   enabled: true
   size_budget: 1024

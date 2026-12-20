@@ -532,6 +532,22 @@ def _farthest_point_sample(
     )
 
 
+def select_pose_representatives(
+    poses_by_record: Sequence[Mapping[str, np.ndarray]],
+    edges: Sequence[RelativePoseEdge],
+    qualities: np.ndarray,
+    composite_ids: np.ndarray,
+    config: ArchiveCompressionConfig,
+) -> tuple[int, ...]:
+    """Select in-memory representatives with the archive compression metric."""
+    if not poses_by_record:
+        return ()
+    translations, rotations = _relative_poses(poses_by_record, edges)
+    return _farthest_point_sample(
+        translations, rotations, qualities, composite_ids, config
+    ).selected_indices
+
+
 def _pca_features(
     translations: np.ndarray,
     rotations: np.ndarray,
@@ -778,4 +794,5 @@ __all__ = [
     "compress_initial_archive",
     "derive_relative_pose_edges",
     "relative_pose_distance",
+    "select_pose_representatives",
 ]

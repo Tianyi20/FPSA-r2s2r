@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 from sim_newton_world.PhysicsDR.QD_Sampling import QD_Sampling
 from sim_newton_world.PhysicsDR.core import (
     PLANE,
+    ContactConstraints,
     UNTEXTURED_MESH_COLOR,
     DescriptorEntry,
     DiversityConfig,
@@ -732,12 +733,16 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                 poses={"parent": parent_pose.copy(), "child": child_pose.copy()},
             )
 
+        parent_sampled = reference_parent.copy()
+        parent_sampled[:3, 3] += (0.01, 0.02, -0.005)
         first_record = SimpleNamespace(
             record_id=1,
+            sampled_hypothesis=hypothesis(parent_sampled, child_nominal),
             settled_hypothesis=lambda: hypothesis(parent_settled, child_nominal),
         )
         second_record = SimpleNamespace(
             record_id=2,
+            sampled_hypothesis=hypothesis(reference_parent, child_nominal),
             settled_hypothesis=lambda: hypothesis(reference_parent, child_settled),
         )
         first_archive = object()
@@ -768,11 +773,13 @@ class ObjectLocalSamplingTests(unittest.TestCase):
 
         sampler._compose_stage_elites()
 
+        self.assertEqual(len(sampler.composites), 1)
         composite = sampler.composites[0].hypothesis
-        np.testing.assert_allclose(composite.poses["parent"], parent_settled)
+        np.testing.assert_allclose(composite.poses["parent"], parent_sampled)
         np.testing.assert_allclose(
             composite.poses["child"],
-            parent_settled @ np.linalg.inv(reference_parent) @ child_settled,
+            parent_sampled @ np.linalg.inv(reference_parent) @ child_nominal,
+            atol=1e-12,
         )
 
     def test_four_stage_composition_and_nonadjacent_parent_reference(self) -> None:
@@ -795,6 +802,7 @@ class ObjectLocalSamplingTests(unittest.TestCase):
                 hypothesis = WorldHypothesis({key: pose.copy() for key, pose in references.items()})
                 hypothesis.poses[name][0, 3] += 1 + candidate
                 records.append(SimpleNamespace(record_id=2 * index + candidate, quality=0.9,
+                                               sampled_hypothesis=hypothesis.copy(),
                                                settled_hypothesis=hypothesis.copy))
             sampler.stage_results.append(SimpleNamespace(plan=plan, archive=records,
                                                          reference_poses=references))
@@ -804,6 +812,77 @@ class ObjectLocalSamplingTests(unittest.TestCase):
         self.assertEqual(best.stage_record_ids, (0, 2, 4, 6))
         np.testing.assert_allclose([best.hypothesis.poses[name][0, 3] for name in names], (1, 1, 2, 2))
         self.assertEqual(best.to_dict()["stage_4_record_id"], 6)
+
+    def test_grouped_validation_merges_and_compresses_joint_nodes(self) -> None:
+        sampler = object.__new__(QD_Sampling)
+        sampler.config = {"archive_compression": {"size_budget": 100, "distance_threshold": 0.0}}
+        sampler.validation_config = ValidationConfig(
+            top_k_per_stage=2, batch_size=16, duration=10.0,
+            composition_strategy="grouped", objective_all_objects=True
+        )
+        sampler.object_names = ("a", "b", "c", "d")
+        sampler.stage_results = []
+        sampler.composites = {}
+        sampler.validation_results = {}
+        sampler.validated_composite_ids = []
+        sampler.grouped_validation = []
+        sampler._elite_records = lambda archive: archive
+        plans = (
+            StagePlan(0, ("a",), (PLANE,)),
+            StagePlan(1, ("b", "c"), ("a",)),
+            StagePlan(2, ("d",), ("b",)),
+        )
+        for index, plan in enumerate(plans):
+            records = []
+            references = {name: np.eye(4) for name in sampler.object_names}
+            for rank in range(2):
+                poses = {name: np.eye(4) for name in plan.unit}
+                for pose in poses.values():
+                    pose[0, 3] = (rank + 1) * 0.1
+                records.append(SimpleNamespace(
+                    record_id=2 * index + rank,
+                    sampled_hypothesis=WorldHypothesis(poses),
+                    settled_hypothesis=mock.Mock(side_effect=AssertionError("settled pose used")),
+                ))
+            sampler.stage_results.append(SimpleNamespace(
+                plan=plan, archive=records, reference_poses=references,
+            ))
+        sampler.scene_graph = SimpleNamespace(
+            contact_constraints=lambda _objects: ContactConstraints(
+                required=(("a", PLANE), ("b", "a"), ("d", "b")),
+                allowed=(("b", "c"),),
+                forbidden=(("a", "d"), ("a", "c")),
+            )
+        )
+        calls = []
+        def evaluate(hypotheses, **kwargs):
+            calls.append((hypotheses, kwargs))
+            count = len(hypotheses)
+            qualities = np.full(count, 0.9)
+            if len(calls) == 1:
+                qualities[-1] = 0.0
+            return SimpleNamespace(
+                qualities=qualities, motion_costs=np.zeros(count),
+                drift_costs=np.zeros(count), max_penetrations=np.zeros(count),
+            )
+        sampler.evaluator = SimpleNamespace(
+            geometry_signature=lambda _hypothesis, _objects: "same",
+            evaluate=evaluate, release_gpu_memory=mock.Mock(),
+        )
+        sampler._validate_grouped_composites()
+        self.assertEqual([len(hypotheses) for hypotheses, _ in calls], [4, 4])
+        self.assertEqual(calls[0][1]["simulated_objects"], ("a", "b", "c"))
+        self.assertEqual(calls[0][1]["required_contact_pairs"], (("a", PLANE), ("b", "a")))
+        self.assertEqual(calls[0][1]["forbidden_contact_pairs"], (("a", "c"),))
+        self.assertEqual(calls[1][1]["simulated_objects"], sampler.object_names)
+        self.assertIn(("d", "b"), calls[1][1]["required_contact_pairs"])
+        self.assertEqual([group["validated_count"] for group in sampler.grouped_validation], [3, 4])
+        self.assertEqual([group["retained_count"] for group in sampler.grouped_validation], [2, 4])
+        self.assertEqual(len(sampler.validated_composite_ids), 4)
+        for record in sampler.composites.values():
+            self.assertEqual(len(record.stage_record_ids), 3)
+            self.assertEqual(set(record.hypothesis.poses), set(sampler.object_names))
+            self.assertNotEqual(record.stage_record_ids[:2], (1, 3))
 
     def test_raw_and_optimized_sam3d_initialization_pose(self) -> None:
         reconstruction = DATASET.parent / "KitchenStack/MV_SAM3D"

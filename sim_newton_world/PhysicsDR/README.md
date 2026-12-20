@@ -489,43 +489,60 @@ Physics validation is a separate post-hoc pass. It never changes QD quality,
 measures, emitter ranking, archive insertion, restart behavior, or candidate
 generation. The raw QD archive is preserved exactly as produced by CMA-ME.
 
-After QD completes, the top 64 elites from each stage are composed. Stage 2 was
-optimized around the best Stage 1 parent reference $T_P^{\mathrm{ref},2}$, but
-validation pairs it with every selected Stage 1 parent elite
-$T_P^{m,\mathrm{settled}}$. This is the second coordinate-conversion layer:
+After QD completes, composition uses each selected elite's sampled pose.
+For a Stage 1 parent elite $m$ and a Stage 2 child elite $n$, the parent
+reference used during the child's optimization is the settled reference
+$T_P^{\mathrm{ref},2}$. The transport into the selected sampled parent frame is
 
 $$
-B^m=T_P^{m,\mathrm{settled}}
-(T_P^{\mathrm{ref},2})^{-1},
+B^m=T_P^{m,\mathrm{sampled}}(T_P^{\mathrm{ref},2})^{-1},
 \qquad
-T_C^{\mathrm{val},m}=B^m T_C^{2,\mathrm{settled}}.
+T_C^{\mathrm{val}}=B^m T_C^{n,\mathrm{sampled}}.
 $$
 
-Together, the two layers are
+For arbitrary stage counts, composition visits the stages in optimization
+order and transports each unit relative to its first non-plane conditioning
+object, if present. The objects of a joint optimization unit always form one
+node and contribute one coupled elite pose.
 
-$$
-\underbrace{T_P^\star(T_P^0)^{-1}}_{\text{SAM3D to Stage 2 reference}},
-\qquad
-\underbrace{T_P^{m,\mathrm{settled}}(T_P^\star)^{-1}}_{\text{Stage 2 reference to validation elite}}.
-$$
+#### Grouped validation and compression
 
-For the Stage 1 elite that supplied the Stage 2 reference, the second transform
-is identity. For every other elite it preserves the settled Stage 2 child-parent
-configuration while moving it into that elite's world pose.
+Set `validation.composition_strategy: grouped` to incrementally merge nodes in
+optimization order. Each original node contributes its top
+`validation.top_k_per_stage` elites (10 in the KitchenStack configuration).
+The first two nodes form a Cartesian product of their sampled elites. Replay
+every combination as a dynamic partial scene and retain only hypotheses with
+quality at least `validation.quality_threshold`.
 
-For arbitrary stage counts, composition visits the stages in plan order and
-transports each unit relative to its first non-plane conditioning object, if
-present. The top `validation.top_k_per_stage` elites from each stage define the
-Cartesian product. If that product exceeds `validation.max_composites`, a
-seeded sample includes the best-elite combination and additional combinations
-without materializing the full product. The original two-stage configuration
-of 64 elites per stage yields all 4096 combinations.
+Compress the passed hypotheses with farthest-point sampling (FPS), reusing the
+translation and rotation scales and distance threshold in
+`archive_compression`. The intermediate compression budget is the smaller of
+`archive_compression.size_budget` and `validation.top_k_per_stage`. The
+relative-pose graph includes the prefix's parent-child and joint-unit edges,
+with an additional world-frame pose for each active object. This preserves
+absolute placement relevant to future interactions and ground contacts.
 
-Validation replays the complete scene as dynamic bodies using the same
-`evaluate()` path as QD. Set `validation.objective_all_objects: true` to score
-motion and drift of all objects; otherwise the objective uses the final stage's
-unit. Contact constraints cover the complete scene. A composite is retained
-when its quality is at least `validation.quality_threshold`.
+The compressed prefix then acts as one node, and its retained sampled
+configurations are combined with the next node's sampled elites. The process
+continues in optimization order until the complete scene has been validated.
+For example, five nodes with $K=10$ have at most four products of $10\times10$
+candidates each, instead of a single product of $10^5$ candidates. The
+intermediate stages use the same physics duration, quality threshold, and
+penetration and contact conditions, restricted to the objects present in that
+prefix. All active objects are dynamic and contribute to intermediate quality.
+Poses saved by intermediate validation are the input poses that passed the
+rollout, preserving the sampled-pose convention for the next merge.
+
+The complete scene's validation uses all original contact constraints and
+the configured `validation.objective_all_objects` objective selection. Final
+archive compression is performed by the normal downstream compression step.
+If no hypothesis passes an intermediate merge, the grouped pipeline stops
+and records that failed merge.
+
+For `validation.composition_strategy: cartesian`, all stages form one flat
+Cartesian product of sampled elites. If that product exceeds
+`validation.max_composites`, the best-elite combination and a seeded subset
+are selected. The grouped strategy evaluates each two-node product in full.
 
 ### Relative-pose archive compression
 
@@ -585,7 +602,9 @@ Each run writes one raw QD archive per stage, the candidate ledger, a composite 
 `stage_references.json`, the independent validation report, and all validated
 composite hypotheses. `stage_references.json` records each stage's reference
 poses and the conditioning record that supplied the transport frame. Composite
-records include `stage_record_ids` in plan order.
+records include `stage_record_ids` in plan order. With grouped validation,
+`physics_validation.json` also stores each merge's input counts, validation
+records, and retained representatives under `groups`.
 Candidate records include motion cost, drift cost, per-object position and
 rotation drift, per-object drift terms, and maximum initial-window penetration.
 Validation records contain the reused full-world quality and its component

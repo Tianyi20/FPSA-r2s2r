@@ -8,7 +8,7 @@ import math
 import random
 import time
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -19,10 +19,17 @@ from ribs.emitters import EvolutionStrategyEmitter, IsoLineEmitter
 from ribs.schedulers import BanditScheduler
 
 from .HypothesisReplayVisualizer import HypothesisReplayVisualizer
+from .archive_compression import (
+    ArchiveCompressionConfig,
+    RelativePoseEdge,
+    derive_relative_pose_edges,
+    select_pose_representatives,
+)
 from .PhysicsFeedbackEmitter import PhysicsFeedbackEmitter
 from .PhysicsFeedbackManager import PhysicsFeedbackManager
 from .core import (
     PLANE,
+    ContactConstraints,
     DescriptorEntry,
     DiversityConfig,
     GeometryProvider,
@@ -243,6 +250,7 @@ class QD_Sampling:
         self.composites: dict[int, CompositeRecord] = {}
         self.validation_results: dict[int, ValidationResult] = {}
         self.validated_composite_ids: list[int] = []
+        self.grouped_validation: list[dict[str, Any]] = []
         self._next_record_id = 0
         self._visualizer: HypothesisReplayVisualizer | None = None
 
@@ -253,6 +261,7 @@ class QD_Sampling:
         self.composites.clear()
         self.validation_results.clear()
         self.validated_composite_ids.clear()
+        self.grouped_validation.clear()
         self._next_record_id = 0
 
         try:
@@ -281,11 +290,14 @@ class QD_Sampling:
                 self._visualizer.close()
                 self._visualizer = None
 
-        self._compose_stage_elites()
-        if self.validation_config.enabled:
-            self._validate_composites()
+        if self.validation_config.enabled and self.validation_config.composition_strategy == "grouped":
+            self._validate_grouped_composites()
         else:
-            self.validated_composite_ids = list(self.composites)
+            self._compose_stage_elites()
+            if self.validation_config.enabled:
+                self._validate_composites()
+            else:
+                self.validated_composite_ids = list(self.composites)
         return self.return_hypotheses(validated=True)
 
     def return_hypotheses(self, *, validated: bool = True) -> list[WorldHypothesis]:
@@ -326,6 +338,8 @@ class QD_Sampling:
             ],
             "composite_count": len(self.composites),
             "validated_count": len(self.validated_composite_ids),
+            "composition_strategy": self.validation_config.composition_strategy,
+            "groups": self.grouped_validation,
             "records": {
                 str(composite_id): result.to_dict()
                 for composite_id, result in self.validation_results.items()
@@ -835,7 +849,26 @@ class QD_Sampling:
             flush=True,
         )
 
+    def _append_sampled_node(
+        self, prefix: WorldHypothesis, stage: StageResult, record: EvaluationRecord
+    ) -> WorldHypothesis:
+        """Append a stage's sampled pose in the chosen parent's coordinate frame."""
+        hypothesis = prefix.copy()
+        source = record.sampled_hypothesis
+        parent = self._transport_parent(stage.plan)
+        if parent is not None and parent not in hypothesis.poses:
+            raise ValueError(f"{stage.plan.name}: conditioning object {parent} is absent from the prefix")
+        transport = (
+            hypothesis.poses[parent] @ np.linalg.inv(stage.reference_poses[parent])
+            if parent is not None else np.eye(4)
+        )
+        for name in stage.plan.unit:
+            hypothesis.poses[name] = transport @ source.poses[name]
+        hypothesis.geometries.update(source.geometries)
+        return hypothesis
+
     def _compose_stage_elites(self) -> None:
+        """Original Cartesian composition, using only sampled elite poses."""
         limit = self.validation_config.top_k_per_stage
         elite_lists = [
             self._elite_records(stage.archive)[:limit] for stage in self.stage_results
@@ -844,15 +877,13 @@ class QD_Sampling:
         total = math.prod(counts)
         budget = self.validation_config.max_composites
         if total > budget:
-            # Always include the combination of best elites, then sample the
-            # remaining Cartesian product without materializing it.
             rng = random.Random(self.qd_config.seed)
             indices = [0, *sorted(rng.sample(range(1, total), budget - 1))]
         else:
             indices = range(total)
         print(
             f"[composition] stages={len(counts)}, elite_counts={counts}, "
-            f"combinations={total}, selected={len(indices)}",
+            f"combinations={total}, selected={len(indices)}, pose_source=sampled",
             flush=True,
         )
         for composite_id, index in enumerate(indices):
@@ -866,23 +897,125 @@ class QD_Sampling:
             record_ids = []
             for stage, elites, digit in zip(self.stage_results, elite_lists, reversed(digits)):
                 record = elites[digit]
-                settled = record.settled_hypothesis()
-                parent = self._transport_parent(stage.plan)
-                transport = (
-                    hypothesis.poses[parent] @ np.linalg.inv(stage.reference_poses[parent])
-                    if parent is not None else np.eye(4)
-                )
-                for name in stage.plan.unit:
-                    hypothesis.poses[name] = transport @ settled.poses[name]
-                hypothesis.geometries.update(settled.geometries)
+                hypothesis = self._append_sampled_node(hypothesis, stage, record)
                 record_ids.append(record.record_id)
             self.composites[composite_id] = CompositeRecord(
                 composite_id, tuple(record_ids), hypothesis
             )
 
+    def _compress_group(
+        self,
+        records: list[CompositeRecord],
+        results: Mapping[int, ValidationResult],
+        stages: list[StageResult],
+        active_objects: tuple[str, ...],
+    ) -> list[CompositeRecord]:
+        """Compress passed prefixes before using them as a node in the next merge."""
+        if not records:
+            return []
+        config = ArchiveCompressionConfig.from_mapping(self.config.get("archive_compression", {}))
+        config = replace(config, size_budget=min(config.size_budget, self.validation_config.top_k_per_stage))
+        plan = {"steps": [
+            {"unit": list(stage.plan.unit), "conditioned_on": list(stage.plan.conditioned_on)}
+            for stage in stages
+        ]}
+        relative_edges = derive_relative_pose_edges(plan)
+        # Keep world positioning as well as graph-relative poses. Future nodes
+        # can rest on the plane or interact with a different part of this prefix.
+        edges = (*relative_edges, *(
+            RelativePoseEdge(PLANE, name, "world_anchor") for name in active_objects
+        ))
+        poses = [{**record.hypothesis.poses, PLANE: np.eye(4)} for record in records]
+        indices = select_pose_representatives(
+            poses, edges,
+            np.asarray([results[record.composite_id].quality for record in records]),
+            np.asarray([record.composite_id for record in records], dtype=np.int64),
+            config,
+        )
+        return [records[index] for index in indices]
+
+    def _validate_grouped_composites(self) -> None:
+        """Merge a validated prefix with the next node in optimization order."""
+        limit = self.validation_config.top_k_per_stage
+        full_constraints = self.scene_graph.contact_constraints((*self.object_names, PLANE))
+        optimized = {name for stage in self.stage_results for name in stage.plan.unit}
+        active = set(self.object_names) - optimized
+        fixed_poses = {name: self.assets[name].nominal_pose.copy() for name in active}
+        prefixes = [CompositeRecord(0, (), WorldHypothesis(poses=fixed_poses))]
+        for stage_index, stage in enumerate(self.stage_results):
+            elites = self._elite_records(stage.archive)[:limit]
+            active.update(stage.plan.unit)
+            active_objects = tuple(name for name in self.object_names if name in active)
+            candidates = []
+            for prefix in prefixes:
+                for elite in elites:
+                    hypothesis = self._append_sampled_node(prefix.hypothesis, stage, elite)
+                    candidates.append(CompositeRecord(
+                        len(candidates), (*prefix.stage_record_ids, elite.record_id), hypothesis
+                    ))
+
+            is_final = stage_index == len(self.stage_results) - 1
+            # The first node is already a QD archive; the first validation
+            # merges it with the second node (or handles a one-node scene).
+            if stage_index == 0 and not is_final:
+                prefixes = candidates
+                continue
+
+            active_with_plane = active | {PLANE}
+            constraints = ContactConstraints(
+                required=tuple(pair for pair in full_constraints.required if set(pair) <= active_with_plane),
+                allowed=tuple(pair for pair in full_constraints.allowed if set(pair) <= active_with_plane),
+                forbidden=tuple(pair for pair in full_constraints.forbidden if set(pair) <= active_with_plane),
+            )
+            objective_objects = (
+                active_objects if not is_final or self.validation_config.objective_all_objects
+                else stage.plan.unit
+            )
+            label = f"group_{stage_index + 1}"
+            print(
+                f"[grouped_validation] {label}: nodes={stage_index + 1}, "
+                f"inputs={len(prefixes)}x{len(elites)}, candidates={len(candidates)}",
+                flush=True,
+            )
+            results = self._evaluate_composite_records(
+                candidates, active_objects, objective_objects, constraints, label=label
+            )
+            passed = [record for record in candidates if results[record.composite_id].passed]
+            retained = passed if is_final else self._compress_group(
+                passed, results, self.stage_results[:stage_index + 1], active_objects
+            )
+            self.grouped_validation.append({
+                "group": label,
+                "stages": [item.plan.name for item in self.stage_results[:stage_index + 1]],
+                "objects": list(active_objects),
+                "input_counts": [len(prefixes), len(elites)],
+                "composite_count": len(candidates),
+                "validated_count": len(passed),
+                "retained_count": len(retained),
+                "retained_composite_ids": [record.composite_id for record in retained],
+                "records": [
+                    {**record.to_dict(), "validation": results[record.composite_id].to_dict()}
+                    for record in candidates
+                ],
+            })
+            print(
+                f"[grouped_validation] {label}: passed={len(passed)}/{len(candidates)}, "
+                f"retained={len(retained)}",
+                flush=True,
+            )
+            if is_final:
+                self.composites = {record.composite_id: record for record in candidates}
+                self.validation_results = results
+                self.validated_composite_ids = [record.composite_id for record in passed]
+                return
+            if not retained:
+                print(f"[grouped_validation] {label}: no validated prefix remains", flush=True)
+                return
+            prefixes = retained
+            self.evaluator.release_gpu_memory()
+
     def _validate_composites(self) -> None:
         records = list(self.composites.values())
-        batch_size = self.validation_config.batch_size
         contact_constraints = self.scene_graph.contact_constraints(
             (*self.object_names, PLANE)
         )
@@ -890,10 +1023,29 @@ class QD_Sampling:
             self.object_names if self.validation_config.objective_all_objects
             else self.stage_results[-1].plan.unit
         )
+        self.validation_results = self._evaluate_composite_records(
+            records, self.object_names, objective_objects, contact_constraints,
+            label="physics_validation"
+        )
+        self.validated_composite_ids = [
+            record.composite_id for record in records
+            if self.validation_results[record.composite_id].passed
+        ]
+
+    def _evaluate_composite_records(
+        self,
+        records: list[CompositeRecord],
+        simulated_objects: tuple[str, ...],
+        objective_objects: tuple[str, ...],
+        contact_constraints: ContactConstraints,
+        *,
+        label: str,
+    ) -> dict[int, ValidationResult]:
+        batch_size = self.validation_config.batch_size
         groups: dict[str, list[tuple[int, CompositeRecord]]] = {}
         for record_index, record in enumerate(records):
             signature = self.evaluator.geometry_signature(
-                record.hypothesis, self.object_names
+                record.hypothesis, simulated_objects
             )
             groups.setdefault(signature, []).append((record_index, record))
         ordered_results: list[ValidationResult | None] = [None] * len(records)
@@ -904,7 +1056,7 @@ class QD_Sampling:
                 batch_records = [record for _, record in indexed_records]
                 evaluation = self.evaluator.evaluate(
                     [record.hypothesis for record in batch_records],
-                    simulated_objects=self.object_names,
+                    simulated_objects=simulated_objects,
                     objective_objects=objective_objects,
                     required_contact_pairs=contact_constraints.required,
                     forbidden_contact_pairs=contact_constraints.forbidden,
@@ -921,19 +1073,16 @@ class QD_Sampling:
                     result is not None and result.passed for result in ordered_results
                 )
                 print(
-                    f"[physics_validation] {checked}/{len(records)} checked, "
-                    f"passed={passed}",
+                    f"[{label}] {checked}/{len(records)} checked, passed={passed}",
                     flush=True,
                 )
 
-        self.validation_results.clear()
-        self.validated_composite_ids.clear()
+        results = {}
         for record, result in zip(records, ordered_results):
             if result is None:
                 raise RuntimeError("Validation result was not written back")
-            self.validation_results[record.composite_id] = result
-            if result.passed:
-                self.validated_composite_ids.append(record.composite_id)
+            results[record.composite_id] = result
+        return results
 
     def _elite_records(self, archive: GridArchive) -> list[EvaluationRecord]:
         if archive.empty:

@@ -508,10 +508,11 @@ class ValidationConfig:
     enabled: bool = True
     duration: float = 1.0
     batch_size: int = 16
-    top_k_per_stage: int = 64
+    top_k_per_stage: int = 10
     quality_threshold: float = 0.8
     max_composites: int = 4096
     objective_all_objects: bool = False
+    composition_strategy: str = "cartesian"
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "ValidationConfig":
@@ -519,11 +520,14 @@ class ValidationConfig:
             enabled=bool(data.get("enabled", True)),
             duration=float(data.get("duration", 1.0)),
             batch_size=max(1, int(data.get("batch_size", 16))),
-            top_k_per_stage=max(1, int(data.get("top_k_per_stage", 64))),
+            top_k_per_stage=max(1, int(data.get("top_k_per_stage", 10))),
             max_composites=max(1, int(data.get("max_composites", 4096))),
             quality_threshold=float(data.get("quality_threshold", 0.8)),
             objective_all_objects=bool(data.get("objective_all_objects", False)),
+            composition_strategy=str(data.get("composition_strategy", "cartesian")),
         )
+        if config.composition_strategy not in ("cartesian", "grouped"):
+            raise ValueError("validation.composition_strategy must be cartesian or grouped")
         if not np.isfinite(config.duration) or config.duration <= 0.0:
             raise ValueError("validation.duration must be finite and positive")
         if not np.isfinite(config.quality_threshold) or not (
