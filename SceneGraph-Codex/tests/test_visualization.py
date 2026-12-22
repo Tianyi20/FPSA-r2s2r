@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from PIL import Image, ImageChops, ImageDraw
 
 from scene_graph_generation.physics_ordering import (
@@ -9,6 +10,7 @@ from scene_graph_generation.physics_ordering import (
 )
 from scene_graph_generation.schemas import PhysicalSceneGraph
 from scene_graph_generation.visualization import (
+    _short_object_labels,
     render_scene_graph_visualizations,
 )
 
@@ -19,7 +21,32 @@ def _mask(path: Path, box: tuple[int, int, int, int]) -> None:
     image.save(path)
 
 
-def test_renders_two_clean_graph_views(tmp_path):
+def test_short_object_labels_are_distinct_and_at_most_ten_bytes():
+    ids = [
+        "Threshold_Porcelain_Teapot_White_1",
+        "Threshold_Porcelain_Pitcher_White_1",
+        "003_cracker_box_1",
+        "003_cracker_box_2",
+        "INTERNATIONAL_PAPER_Bag_1",
+        "abcdefghijkl_first_1",
+        "abcdefghijklm_second_1",
+        "中文测试名称_1",
+    ]
+    labels = _short_object_labels(ids)
+    assert labels[ids[0]] == "Teapot"
+    assert labels[ids[1]] == "Pitcher"
+    assert labels[ids[2]] == "cracker_1"
+    assert labels[ids[3]] == "cracker_2"
+    assert labels[ids[4]] == "INTERNATIO"
+    assert labels[ids[5]] == "first"
+    assert labels[ids[6]] == "second"
+    assert labels[ids[7]] == "中文测"
+    assert len(set(labels.values())) == len(ids)
+    assert all(len(label.encode("utf-8")) <= 10 for label in labels.values())
+
+
+@pytest.mark.parametrize("occluded", [(), ("right",), ("left", "right"), ("support",)])
+def test_renders_two_clean_graph_views(tmp_path, occluded):
     images_dir = tmp_path / "images"
     images_dir.mkdir()
     rgb_path = images_dir / "1.png"
@@ -33,7 +60,10 @@ def test_renders_two_clean_graph_views(tmp_path):
     for object_id, box in boxes.items():
         object_dir = tmp_path / object_id
         object_dir.mkdir()
-        _mask(object_dir / "1.png", box)
+        if object_id in occluded:
+            Image.new("RGBA", (320, 240), (0, 0, 0, 0)).save(object_dir / "1.png")
+        else:
+            _mask(object_dir / "1.png", box)
 
     scene_graph = PhysicalSceneGraph.model_validate(
         {

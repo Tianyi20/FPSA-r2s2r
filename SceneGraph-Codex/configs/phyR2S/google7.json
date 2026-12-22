@@ -1,0 +1,14 @@
+{
+  "model_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16",
+  "tokenizer_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16-tokenizer-fixed",
+  "dataset_dir": "/home/render1/tianyi/FPSA-r2s2r/source_worlds/physics_constrained_Real2Sim/dataset/google7",
+  "object_ids": [
+    "Threshold_Salad_Plate_Square_Rim_Porcelain_1",
+    "Threshold_Porcelain_Pitcher_White_1",
+    "Threshold_Porcelain_Serving_Bowl_Coupe_White_1",
+    "Threshold_Porcelain_Coffee_Mug_All_Over_Bead_White_1",
+    "Threshold_Porcelain_Teapot_White_1"
+  ],
+  "max_images": 8,
+  "local_dataset_dir": "../source_worlds/physics_constrained_Real2Sim/dataset/google7"
+}

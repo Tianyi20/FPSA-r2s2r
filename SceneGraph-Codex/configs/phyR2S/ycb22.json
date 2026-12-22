@@ -1,0 +1,15 @@
+{
+  "model_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16",
+  "tokenizer_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16-tokenizer-fixed",
+  "dataset_dir": "/home/render1/tianyi/FPSA-r2s2r/source_worlds/physics_constrained_Real2Sim/dataset/ycb22",
+  "object_ids": [
+    "002_master_chef_can_1",
+    "002_master_chef_can_2",
+    "003_cracker_box_1",
+    "005_tomato_soup_can_1",
+    "005_tomato_soup_can_2",
+    "003_cracker_box_2"
+  ],
+  "max_images": 8,
+  "local_dataset_dir": "../source_worlds/physics_constrained_Real2Sim/dataset/ycb22"
+}

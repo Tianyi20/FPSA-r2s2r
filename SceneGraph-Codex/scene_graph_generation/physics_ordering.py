@@ -132,7 +132,6 @@ def construct_joint_nodes(
         edge
         for edge in scene_graph.relations
         if edge.relation == "touch"
-        and edge.joint_optimization_candidate
         and edge.confidence >= touch_confidence_threshold
         and edge.source not in roots
         and edge.target not in roots

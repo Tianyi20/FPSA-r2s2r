@@ -1,0 +1,15 @@
+{
+  "model_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16",
+  "tokenizer_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16-tokenizer-fixed",
+  "dataset_dir": "/home/render1/tianyi/FPSA-r2s2r/source_worlds/physics_constrained_Real2Sim/dataset/google3",
+  "object_ids": [
+    "INTERNATIONAL_PAPER_Willamette_4_Brown_Bag_500Count_1",
+    "Down_To_Earth_Orchid_Pot_Ceramic_Lime_1",
+    "TriStar_Products_PPC_Power_Pressure_Cooker_XL_in_Black_1",
+    "Sperry_TopSider_tNB9t6YBUf3_1",
+    "Vtech_Stack_Sing_Rings_636_Months_1",
+    "Toys_R_Us_Treat_Dispenser_Smart_Puzzle_Foobler_1"
+  ],
+  "max_images": 8,
+  "local_dataset_dir": "../source_worlds/physics_constrained_Real2Sim/dataset/google3"
+}

@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from scene_graph_generation.pipeline import (
@@ -79,6 +80,42 @@ def test_inventory_inputs_preserve_object_rgb_and_dim_background(tmp_path):
         assert highlighted.getpixel((7, 7)) == (12, 34, 56)
         assert highlighted.getpixel((0, 0)) == (15, 12, 9)
         assert highlighted.getpixel((7, 6)) == (255, 255, 255)
+
+
+def test_ambiguous_pixels_are_excluded_from_segmentation_and_inventory(tmp_path):
+    rgb_path = tmp_path / "1.png"
+    Image.new("RGB", (21, 21), (100, 80, 60)).save(rgb_path)
+    object_ids = ["object_a", "object_b"]
+    shared_pixel = (10, 10)
+    unique_pixels = [(2, 2), (18, 18)]
+    for object_id, pixel in zip(object_ids, unique_pixels, strict=True):
+        object_dir = tmp_path / object_id
+        object_dir.mkdir()
+        mask = Image.new("L", (21, 21))
+        mask.putpixel(shared_pixel, 255)
+        mask.putpixel(pixel, 255)
+        mask.save(object_dir / "1.png")
+
+    with pytest.raises(ValueError, match="Overlapping instance masks"):
+        _prepare_visual_inputs(tmp_path, [rgb_path], object_ids, tmp_path / "strict")
+
+    ambiguity = tmp_path / "ambiguous_mask_pixels"
+    _, _, segmentations, colors = _prepare_visual_inputs(
+        tmp_path, [rgb_path], object_ids, tmp_path / "segmentations",
+        ambiguous_mask_dir=ambiguity,
+    )
+    inputs = _prepare_inventory_inputs(
+        tmp_path, [rgb_path], object_ids, tmp_path / "highlights",
+        ambiguous_mask_dir=ambiguity,
+    )
+    with Image.open(ambiguity / "1.png") as mask, Image.open(segmentations[0]) as segmentation:
+        assert mask.getpixel(shared_pixel) == 255
+        assert segmentation.getpixel(shared_pixel) == (0, 0, 0)
+        for object_id, pixel in zip(object_ids, unique_pixels, strict=True):
+            assert segmentation.getpixel(pixel) == tuple(colors[object_id])
+            with Image.open(inputs[object_id][0][0]) as highlighted:
+                assert highlighted.getpixel(shared_pixel) == (15, 12, 9)
+                assert highlighted.getpixel(pixel) == (100, 80, 60)
 
 
 def test_missing_corresponding_mask_fails(tmp_path):

@@ -110,8 +110,12 @@ object form a joint optimization unit with it. Upstream supporters can be
 optimized separately first. When a supported object also touches an independently
 ground-supported object, a touch of confidence 0.40 or higher is treated as a
 potential second constraint for grouping. The saved physical relation remains
-an undirected touch. Ordinary contacts with an existing supporter or between
-objects on the same support branch use the explicit joint-touch rules.
+an undirected touch. For ordinary contacts between non-root objects, every touch
+with confidence at least 0.65 participates in joint-node construction. The VLM's
+`joint_optimization_candidate` and `coupling_strength` fields are descriptive
+metadata for these grouping decisions. Touch edges are processed in descending
+confidence order. Two groups can merge when their combined size is at most six
+and every cross-group pair has a qualifying touch (cross-touch density 1.0).
 The optimization diagrams display the resulting
 dependency branches, with step numbers indicating the computed execution order.
 

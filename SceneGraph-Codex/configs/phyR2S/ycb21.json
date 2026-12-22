@@ -1,0 +1,22 @@
+{
+  "model_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16",
+  "tokenizer_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16-tokenizer-fixed",
+  "dataset_dir": "/home/render1/tianyi/FPSA-r2s2r/source_worlds/physics_constrained_Real2Sim/dataset/ycb21",
+  "object_ids": [
+    "003_cracker_box_1",
+    "003_cracker_box_2",
+    "003_cracker_box_3",
+    "003_cracker_box_4",
+    "029_plate_1",
+    "005_tomato_soup_can_1",
+    "005_tomato_soup_can_2",
+    "005_tomato_soup_can_3",
+    "005_tomato_soup_can_4",
+    "006_mustard_bottle_1",
+    "006_mustard_bottle_2",
+    "010_potted_meat_can_1",
+    "005_tomato_soup_can_5"
+  ],
+  "max_images": 8,
+  "local_dataset_dir": "../source_worlds/physics_constrained_Real2Sim/dataset/ycb21"
+}

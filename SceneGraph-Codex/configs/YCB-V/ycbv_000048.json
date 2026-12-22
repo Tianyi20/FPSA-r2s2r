@@ -1,0 +1,11 @@
+{
+  "local_dataset_dir": "../source_worlds/YCB-V/dataset/ycbv_000048",
+  "object_ids": [
+    "002_master_chef_can_1",
+    "007_tuna_fish_can_1",
+    "025_mug_1",
+    "051_large_clamp_1",
+    "052_extra_large_clamp_1"
+  ],
+  "ignore_overlapping_masks": true
+}

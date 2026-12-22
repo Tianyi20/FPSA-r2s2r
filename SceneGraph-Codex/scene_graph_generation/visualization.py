@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,6 +12,7 @@ from .schemas import OptimizationPlan, PhysicalSceneGraph
 
 Point = tuple[float, float]
 _FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+_MAX_OBJECT_LABEL_BYTES = 10
 
 
 @dataclass
@@ -21,11 +22,66 @@ class _Instance:
     label_position: Point
 
 
+def _truncate_label(text: str, max_bytes: int) -> str:
+    return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _short_object_labels(object_ids: list[str]) -> dict[str, str]:
+    """Choose compact, unique labels shared by every view of the scene."""
+    words = {
+        object_id: [
+            _truncate_label(word, _MAX_OBJECT_LABEL_BYTES)
+            for word in object_id.split("_")
+            if word and not word.isdigit()
+        ] or [_truncate_label(object_id or "object", _MAX_OBJECT_LABEL_BYTES)]
+        for object_id in object_ids
+    }
+    first_counts = Counter(tokens[0] for tokens in words.values())
+    word_counts = Counter(word for tokens in words.values() for word in set(tokens))
+    labels = {
+        object_id: tokens[0] if first_counts[tokens[0]] == 1 else next(
+            (word for word in tokens if word_counts[word] == 1), tokens[0]
+        )
+        for object_id, tokens in words.items()
+    }
+    label_counts = Counter(labels.values())
+    used_labels = set(labels.values())
+    numbers: Counter[str] = Counter()
+    for object_id, label in labels.items():
+        if label_counts[label] == 1:
+            continue
+        while True:
+            numbers[label] += 1
+            suffix = f"_{numbers[label]}"
+            candidate = _truncate_label(label, _MAX_OBJECT_LABEL_BYTES - len(suffix)) + suffix
+            if candidate not in used_labels:
+                labels[object_id] = candidate
+                used_labels.add(candidate)
+                break
+    return labels
+
+
 def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     try:
         return ImageFont.truetype(_FONT_PATH, size)
     except OSError:
         return ImageFont.load_default()
+
+
+def _fit_node_font(
+    draw: ImageDraw.ImageDraw,
+    labels_and_widths: list[tuple[str, float]],
+    font_size: int,
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    while font_size > 10:
+        font = _font(font_size)
+        if all(
+            draw.multiline_textbbox((0, 0), label, font=font, spacing=3)[2] <= width - 24
+            for label, width in labels_and_widths
+        ):
+            return font
+        font_size -= 1
+    return _font(font_size)
 
 
 def _draw_edge(
@@ -75,7 +131,10 @@ def _draw_edge(
             )
 
     if label:
-        midpoint = ((start[0] + end[0]) / 2, (start[1] + end[1]) / 2)
+        midpoint = (
+            source[0] + dx * 0.68,
+            source[1] + dy * 0.68,
+        ) if directed else ((start[0] + end[0]) / 2, (start[1] + end[1]) / 2)
         bounds = draw.textbbox((0, 0), label, font=font)
         text_width = bounds[2] - bounds[0]
         text_height = bounds[3] - bounds[1]
@@ -155,7 +214,7 @@ def _load_instances(
             mask = mask.point(lambda value: 255 if value else 0)
         bounds = mask.getbbox()
         if bounds is None:
-            raise ValueError(f"Empty mask: {mask_path}")
+            continue
         left, top, right, bottom = bounds
         center = ((left + right) / 2, (top + bottom) / 2)
         instances[object_id] = _Instance(
@@ -217,15 +276,8 @@ def _physical_positions(
     for level, nodes in nodes_by_level.items():
         ordered = sorted(nodes)
         for index, node in enumerate(ordered):
-            if len(ordered) == 1:
-                x_position = image_size[0] / 2
-            else:
-                horizontal_margin = image_size[0] * 0.18
-                x_position = horizontal_margin + index * (
-                    image_size[0] - 2 * horizontal_margin
-                ) / (len(ordered) - 1)
             positions[node] = (
-                x_position,
+                image_size[0] * (index + 0.5) / len(ordered),
                 bottom - level * vertical_gap,
             )
     return positions
@@ -236,11 +288,17 @@ def _draw_physical_graph(
     scene_graph: PhysicalSceneGraph,
     positions: dict[str, Point],
     instance_colors: dict[str, list[int]],
+    object_labels: dict[str, str],
 ) -> None:
     draw = ImageDraw.Draw(canvas, "RGBA")
     scale = max(1.0, canvas.width / 1280)
-    node_font = _font(round(20 * scale))
-    edge_font = _font(round(16 * scale))
+    row_counts = Counter(y for _, y in positions.values())
+    node_font = _fit_node_font(draw, [
+        (object_labels.get(node, node), canvas.width / row_counts[y])
+        for node, (_, y) in positions.items()
+    ], round(20 * scale))
+    widest_row = max(row_counts.values(), default=1)
+    edge_font = _font(max(10, min(round(16 * scale), canvas.width // widest_row // 8)))
     edge_width = max(4, round(6 * scale))
     node_width = max(2, round(2 * scale))
 
@@ -274,7 +332,7 @@ def _draw_physical_graph(
         _draw_node(
             draw,
             positions[object_id],
-            object_id,
+            object_labels[object_id],
             font=node_font,
             outline=tuple(instance_colors[object_id]) + (255,),
             width=node_width,
@@ -286,6 +344,7 @@ def _annotate_physical_scene(
     instances: dict[str, _Instance],
     scene_graph: PhysicalSceneGraph,
     instance_colors: dict[str, list[int]],
+    object_labels: dict[str, str],
 ) -> Image.Image:
     canvas = _overlay_masks(rgb, instances, instance_colors)
     draw = ImageDraw.Draw(canvas, "RGBA")
@@ -302,6 +361,8 @@ def _annotate_physical_scene(
         )
 
     for relation in scene_graph.relations:
+        if relation.source not in positions or relation.target not in positions:
+            continue
         color = (
             (255, 176, 64, 245)
             if relation.relation == "touch"
@@ -331,7 +392,7 @@ def _annotate_physical_scene(
         _draw_node(
             draw,
             instance.label_position,
-            object_id,
+            object_labels[object_id],
             font=node_font,
             outline=tuple(instance_colors[object_id]) + (255,),
             width=node_width,
@@ -356,6 +417,7 @@ def _optimization_dependencies(plan: OptimizationPlan) -> list[tuple[int, int]]:
 def _draw_optimization_graph(
     canvas: Image.Image,
     optimization_plan: OptimizationPlan,
+    object_labels: dict[str, str],
 ) -> None:
     draw = ImageDraw.Draw(canvas, "RGBA")
     scale = max(1.0, canvas.width / 1280)
@@ -384,21 +446,14 @@ def _draw_optimization_graph(
                 canvas.height * (level + 0.5) / len(rows),
             )
     labels = [
-        f"{index + 1}  JOINT\n" + "\n".join(members)
-        if len(members) > 1 else f"{index + 1}  {members[0]}"
+        f"{index + 1}  JOINT\n" + "\n".join(object_labels[member] for member in members)
+        if len(members) > 1 else f"{index + 1}  {object_labels[members[0]]}"
         for index, members in enumerate(units)
     ]
-    font_size = round(20 * scale)
-    while font_size > 10:
-        node_font = _font(font_size)
-        if all(
-            draw.multiline_textbbox((0, 0), label, font=node_font, spacing=3)[2]
-            <= canvas.width / len(rows[levels[index]]) - 24
-            for index, label in enumerate(labels)
-        ):
-            break
-        font_size -= 1
-    node_font = _font(font_size)
+    node_font = _fit_node_font(draw, [
+        (label, canvas.width / len(rows[levels[index]]))
+        for index, label in enumerate(labels)
+    ], round(20 * scale))
 
     for source, target in dependencies:
         _draw_edge(
@@ -430,6 +485,7 @@ def _annotate_optimization_scene(
     instances: dict[str, _Instance],
     optimization_plan: OptimizationPlan,
     instance_colors: dict[str, list[int]],
+    object_labels: dict[str, str],
 ) -> Image.Image:
     canvas = _overlay_masks(rgb, instances, instance_colors)
     draw = ImageDraw.Draw(canvas, "RGBA")
@@ -440,14 +496,20 @@ def _annotate_optimization_scene(
     node_width = max(2, round(2 * scale))
 
     units = optimization_plan.optimization_order
-    unit_centers = [
-        (
+    visible_units = [
+        [name for name in members if name in instances] for members in units
+    ]
+    unit_centers = {
+        index: (
             sum(instances[name].center[0] for name in members) / len(members),
             sum(instances[name].center[1] for name in members) / len(members),
         )
-        for members in units
-    ]
+        for index, members in enumerate(visible_units)
+        if members
+    }
     for source, target in _optimization_dependencies(optimization_plan):
+        if source not in unit_centers or target not in unit_centers:
+            continue
         _draw_edge(
             draw,
             unit_centers[source],
@@ -459,11 +521,11 @@ def _annotate_optimization_scene(
             width=edge_width,
         )
 
-    for step, members in enumerate(units, start=1):
+    for step, (members, visible_members) in enumerate(zip(units, visible_units), start=1):
         is_joint = len(members) > 1
-        if is_joint:
-            anchor = instances[members[0]].center
-            for member in members[1:]:
+        if len(visible_members) > 1:
+            anchor = instances[visible_members[0]].center
+            for member in visible_members[1:]:
                 _draw_edge(
                     draw,
                     anchor,
@@ -474,8 +536,8 @@ def _annotate_optimization_scene(
                     color=(255, 176, 64, 245),
                     width=edge_width,
                 )
-        for member in members:
-            text = f"{step}J  {member}" if is_joint else f"{step}  {member}"
+        for member in visible_members:
+            text = f"{step}J  {object_labels[member]}" if is_joint else f"{step}  {object_labels[member]}"
             _draw_node(
                 draw,
                 instances[member].label_position,
@@ -571,6 +633,7 @@ def render_scene_graph_visualizations(
     physical_dir.mkdir(parents=True, exist_ok=True)
     optimization_dir.mkdir(parents=True, exist_ok=True)
     outputs = {"physical_dependency": [], "optimization_order": []}
+    object_labels = _short_object_labels(scene_graph.objects)
 
     for image_path in image_paths:
         with Image.open(image_path) as image:
@@ -592,6 +655,7 @@ def render_scene_graph_visualizations(
             instances,
             scene_graph,
             instance_colors,
+            object_labels,
         )
         physical_graph = _graph_panel(panel_size)
         _draw_physical_graph(
@@ -599,6 +663,7 @@ def render_scene_graph_visualizations(
             scene_graph,
             _physical_positions(scene_graph, panel_size),
             instance_colors,
+            object_labels,
         )
 
         optimization_scene = _annotate_optimization_scene(
@@ -606,9 +671,10 @@ def render_scene_graph_visualizations(
             instances,
             optimization_plan,
             instance_colors,
+            object_labels,
         )
         optimization_graph = _graph_panel(panel_size)
-        _draw_optimization_graph(optimization_graph, optimization_plan)
+        _draw_optimization_graph(optimization_graph, optimization_plan, object_labels)
 
         physical_path = physical_dir / f"{image_path.stem}.png"
         optimization_path = optimization_dir / f"{image_path.stem}.png"

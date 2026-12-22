@@ -51,6 +51,14 @@ _INSTANCE_PALETTE = [
     (0, 255, 255),
     (255, 128, 0),
     (128, 0, 255),
+    (0, 0, 255),
+    (0, 128, 0),
+    (255, 192, 203),
+    (128, 64, 0),
+    (255, 255, 255),
+    (128, 255, 128),
+    (128, 0, 0),
+    (128, 128, 128),
 ]
 
 
@@ -59,6 +67,8 @@ def _prepare_inventory_inputs(
     image_paths: list[Path],
     object_ids: list[str],
     output_dir: Path,
+    *,
+    ambiguous_mask_dir: Path | None = None,
 ) -> dict[str, tuple[list[Path], list[str]]]:
     """Create one RGB-preserving highlighted view set per object."""
     inventory_inputs: dict[str, tuple[list[Path], list[str]]] = {}
@@ -88,6 +98,9 @@ def _prepare_inventory_inputs(
                     else mask_image.convert("L")
                 )
                 mask = mask.point(lambda value: 255 if value else 0)
+            if ambiguous_mask_dir is not None:
+                with Image.open(ambiguous_mask_dir / f"{image_path.stem}.png") as ambiguous:
+                    mask = ImageChops.subtract(mask, ambiguous)
 
             highlighted = Image.blend(
                 Image.new("RGB", rgb.size, (0, 0, 0)),
@@ -119,12 +132,16 @@ def _prepare_visual_inputs(
     image_paths: list[Path],
     object_ids: list[str],
     output_dir: Path,
+    *,
+    ambiguous_mask_dir: Path | None = None,
 ) -> tuple[list[Path], list[str], list[Path], dict[str, list[int]]]:
     if len(object_ids) > len(_INSTANCE_PALETTE):
         raise ValueError(
             f"The palette supports at most {len(_INSTANCE_PALETTE)} objects"
         )
     output_dir.mkdir(parents=True, exist_ok=True)
+    if ambiguous_mask_dir is not None:
+        ambiguous_mask_dir.mkdir(parents=True, exist_ok=True)
     instance_colors = {
         object_id: list(_INSTANCE_PALETTE[index])
         for index, object_id in enumerate(object_ids)
@@ -141,6 +158,7 @@ def _prepare_visual_inputs(
         image_labels.append(f"Original RGB scene image for view_{view_index}")
         segmentation = Image.new("RGB", size, (0, 0, 0))
         occupied = Image.new("L", size, 0)
+        ambiguous = Image.new("L", size, 0)
         for object_id in object_ids:
             mask_path = dataset_dir / object_id / f"{image_path.stem}.png"
             if not mask_path.is_file():
@@ -160,14 +178,20 @@ def _prepare_visual_inputs(
                     else mask_image.convert("L")
                 )
                 mask = mask.point(lambda value: 255 if value else 0)
-            if ImageChops.multiply(occupied, mask).getbbox() is not None:
-                raise ValueError(
-                    f"Overlapping instance masks in view {image_path.stem}: "
-                    f"{object_id!r} overlaps an earlier object"
-                )
+            overlap = ImageChops.multiply(occupied, mask)
+            if overlap.getbbox() is not None:
+                if ambiguous_mask_dir is None:
+                    raise ValueError(
+                        f"Overlapping instance masks in view {image_path.stem}: "
+                        f"{object_id!r} overlaps an earlier object"
+                    )
+                ambiguous = ImageChops.lighter(ambiguous, overlap)
             segmentation.paste(tuple(instance_colors[object_id]), mask=mask)
             occupied = ImageChops.lighter(occupied, mask)
 
+        if ambiguous_mask_dir is not None:
+            segmentation.paste((0, 0, 0), mask=ambiguous)
+            ambiguous.save(ambiguous_mask_dir / f"{image_path.stem}.png")
         segmentation_path = output_dir / f"{image_path.stem}.png"
         segmentation.save(segmentation_path)
         segmentation_paths.append(segmentation_path)
@@ -243,6 +267,7 @@ def run_pipeline(
     object_ids: list[str],
     max_new_tokens: int = 2048,
     backend: str = "qwen",
+    ignore_overlapping_masks: bool = False,
 ) -> Path:
     image_paths = _sorted_images(dataset_dir / "images")
     if not image_paths:
@@ -250,12 +275,16 @@ def run_pipeline(
 
     artifacts_dir = dataset_dir / f"scene_graph_artifacts_{backend}"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
+    ambiguous_mask_dir = (
+        artifacts_dir / "ambiguous_mask_pixels" if ignore_overlapping_masks else None
+    )
     visual_inputs, image_labels, segmentation_paths, instance_colors = (
         _prepare_visual_inputs(
             dataset_dir,
             image_paths,
             object_ids,
             artifacts_dir / "colored_segmentations",
+            ambiguous_mask_dir=ambiguous_mask_dir,
         )
     )
     inventory_inputs = _prepare_inventory_inputs(
@@ -263,6 +292,7 @@ def run_pipeline(
         image_paths,
         object_ids,
         artifacts_dir / "inventory_highlights",
+        ambiguous_mask_dir=ambiguous_mask_dir,
     )
     scene_id = dataset_dir.name
 

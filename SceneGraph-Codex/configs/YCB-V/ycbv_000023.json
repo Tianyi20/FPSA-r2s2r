@@ -1,0 +1,11 @@
+{
+  "local_dataset_dir": "../source_worlds/YCB-V/dataset/ycbv_000023",
+  "object_ids": [
+    "008_pudding_box_1",
+    "010_potted_meat_can_1",
+    "011_banana_1",
+    "025_mug_1",
+    "037_scissors_1"
+  ],
+  "ignore_overlapping_masks": true
+}

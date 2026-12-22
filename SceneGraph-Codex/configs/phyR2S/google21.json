@@ -1,0 +1,20 @@
+{
+  "model_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16",
+  "tokenizer_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16-tokenizer-fixed",
+  "dataset_dir": "/home/render1/tianyi/FPSA-r2s2r/source_worlds/physics_constrained_Real2Sim/dataset/google21",
+  "object_ids": [
+    "INTERNATIONAL_PAPER_Willamette_4_Brown_Bag_500Count_1",
+    "Gigabyte_GAZ97XSLI_10_motherboard_ATX_LGA1150_Socket_Z97_1",
+    "Pennington_Electric_Pot_Cabana_4_1",
+    "Hilary_1",
+    "Down_To_Earth_Orchid_Pot_Ceramic_Lime_1",
+    "Victor_Reversible_Bookend_1",
+    "Cole_Hardware_Hammer_Black_1",
+    "Curver_Storage_Bin_Black_Small_1",
+    "Dog_1",
+    "TriStar_Products_PPC_Power_Pressure_Cooker_XL_in_Black_1",
+    "Toys_R_Us_Treat_Dispenser_Smart_Puzzle_Foobler_1"
+  ],
+  "max_images": 6,
+  "local_dataset_dir": "../source_worlds/physics_constrained_Real2Sim/dataset/google21"
+}

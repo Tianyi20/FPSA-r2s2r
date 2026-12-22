@@ -41,7 +41,7 @@ def test_relevant_touch_contracts_example():
             edge("Plane", "table", "stack"),
             edge("table", "A", "stack"),
             edge("table", "B", "stack"),
-            edge("A", "B", "touch", joint=True),
+            {**edge("A", "B", "touch", confidence=0.65), "coupling_strength": "weak"},
             edge("A", "C", "stack"),
         ]
     )
@@ -152,7 +152,7 @@ def test_weak_touches_with_grounded_ancestor_or_sibling_do_not_create_joint():
             edge("table", "A", "stack"),
             edge("A", "B", "stack"),
             edge("A", "C", "stack"),
-            edge("B", "C", "touch", confidence=0.62),
+            edge("B", "C", "touch", confidence=0.62, joint=True),
             edge("table", "B", "touch", confidence=0.62),
         ],
     )

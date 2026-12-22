@@ -1,0 +1,10 @@
+{
+  "local_dataset_dir": "../source_worlds/YCB-V/dataset/ycbv_000073",
+  "object_ids": [
+    "010_potted_meat_can_1",
+    "061_foam_brick_1",
+    "040_large_marker_1",
+    "052_extra_large_clamp_1"
+  ],
+  "ignore_overlapping_masks": true
+}

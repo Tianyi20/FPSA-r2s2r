@@ -1,0 +1,13 @@
+{
+  "model_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16",
+  "tokenizer_id": "/home/render1/models/Qwen3-VL-30B-A3B-Instruct-W4A16-tokenizer-fixed",
+  "dataset_dir": "/home/render1/tianyi/FPSA-r2s2r/source_worlds/physics_constrained_Real2Sim/dataset/ycb17",
+  "object_ids": [
+    "036_wood_block_1",
+    "036_wood_block_2",
+    "035_power_drill_1",
+    "035_power_drill_2"
+  ],
+  "max_images": 8,
+  "local_dataset_dir": "../source_worlds/physics_constrained_Real2Sim/dataset/ycb17"
+}

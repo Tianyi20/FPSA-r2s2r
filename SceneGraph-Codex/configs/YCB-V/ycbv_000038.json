@@ -1,0 +1,12 @@
+{
+  "local_dataset_dir": "../source_worlds/YCB-V/dataset/ycbv_000038",
+  "object_ids": [
+    "009_gelatin_box_1",
+    "011_banana_1",
+    "035_power_drill_1",
+    "037_scissors_1",
+    "040_large_marker_1",
+    "051_large_clamp_1"
+  ],
+  "ignore_overlapping_masks": true
+}

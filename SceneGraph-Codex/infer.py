@@ -59,6 +59,7 @@ def main() -> None:
         object_ids=config["object_ids"],
         max_new_tokens=args.max_new_tokens,
         backend=args.backend,
+        ignore_overlapping_masks=config.get("ignore_overlapping_masks", False),
     )
     print(output)
 
