@@ -11,6 +11,7 @@ physics:
   ground_friction: 1.0                     # ✅ 地面摩擦系数
 
 camera:
+  view_ids: [1, 3, 4]                       # 保留原始 V1、V3、V4
   width: 1024
   height: 720
   fov_y_deg:  45.0

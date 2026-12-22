@@ -1,0 +1,10 @@
+{
+  "dataset_root": "/mnt/storage/ycbv/datasets/ycbv",
+  "scenes": [
+    {"split": "train_real", "scene_id": 38, "frame_ids": [2018, 1879, 2599, 3363]},
+    {"split": "train_real", "scene_id": 17, "frame_ids": [1642, 1495, 1300, 574]},
+    {"split": "test", "scene_id": 48, "frame_ids": [1024, 1, 1649, 2090]},
+    {"split": "train_real", "scene_id": 73, "frame_ids": [89, 508, 397, 370]},
+    {"split": "train_real", "scene_id": 23, "frame_ids": [346, 808, 164, 1528]}
+  ]
+}
