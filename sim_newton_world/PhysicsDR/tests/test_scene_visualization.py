@@ -16,11 +16,28 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from sim_newton_world.scene_visualization import (
-    FRAME, SceneVisualizationConfig, _composite_white, load_export, render_scenes, scene_records,
+    FRAME, SceneVisualizationConfig, _composite_white, load_dataset_cameras,
+    load_export, render_scenes, scene_records,
 )
 
 
 class SceneVisualizationTests(unittest.TestCase):
+    def test_dataset_camera_selection_preserves_intrinsics_and_pose(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "da3_output.npz"
+            poses = np.repeat(np.eye(4)[None], 2, axis=0)
+            poses[1, :3, 3] = [0.4, 0.1, 0.7]
+            intrinsic = [[130, 0, 51], [0, 120, 32], [0, 0, 1]]
+            np.savez(archive, extrinsics=poses, extrinsics_convention="camera_to_world",
+                     intrinsics=[intrinsic, intrinsic], depth=np.zeros((2, 64, 100)))
+            camera, = load_dataset_cameras(archive, (1,))
+            self.assertEqual(camera["source_index"], 1)
+            self.assertEqual(camera["size"], [100, 64])
+            self.assertEqual(camera["intrinsic"], intrinsic)
+            np.testing.assert_array_equal(camera["camera_to_world"], poses[1])
+            with self.assertRaisesRegex(ValueError, "outside the capture"):
+                load_dataset_cameras(archive, (2,))
+
     def test_sampling_heatmaps_aggregate_sources_and_include_unused_ids(self):
         from matplotlib.figure import Figure
         from sim_newton_world.scene_visualization.sampling import render_sampling_heatmaps
@@ -397,8 +414,8 @@ receipt.write_text(json.dumps({'output':str(out), 'render_inputs':[str(job)]}))
                   'archive_compression': {'enabled': True},
                   'scene_visualization': {'visualize_configurations': True}}
         sampler = Mock()
-        sampler.sample.return_value = []
-        sampler.return_hypotheses.return_value = []
+        sampler.sample.return_value = [Mock(), Mock()]
+        sampler.return_hypotheses.return_value = sampler.sample.return_value
         sampler.save.return_value = Path('/tmp/archive')
         compressed = SimpleNamespace(compressed_path=Path('/tmp/archive/compressed_initial_archive.json'),
             report={'selected_count': 1, 'source_count': 2, 'termination_reason': 'done', 'final_covering_radius': 0})

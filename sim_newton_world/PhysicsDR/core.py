@@ -16,6 +16,8 @@ import trimesh
 import warp as wp
 from scipy.spatial.transform import Rotation
 
+from .scene_graph_utils import expand_conditioning_objects
+
 
 PLANE = "Plane"
 UNTEXTURED_MESH_COLOR = (0.6, 0.6, 0.6)
@@ -1017,6 +1019,19 @@ class MeshCatalog:
             raise ValueError("Object catalog names must be unique")
         if PLANE in names:
             raise ValueError(f"{PLANE!r} is a fixed root, not a mesh object")
+        required_files = ["result.obj", "params.npz"]
+        if self.config.pose_source == "optimized":
+            required_files.append("pose_optimization/optimized_params.npz")
+        missing = [
+            self.config.reconstruction_dir / name / filename
+            for name in names
+            for filename in required_files
+            if not (self.config.reconstruction_dir / name / filename).is_file()
+        ]
+        if missing:
+            raise FileNotFoundError(
+                "Missing MV-SAM3D reconstruction files:\n" + "\n".join(map(str, missing))
+            )
         return {name: self._load_object(name) for name in names}
 
     def _load_object(self, name: str) -> ObjectAsset:
@@ -1345,9 +1360,15 @@ class SceneGraphPlan:
             raise ValueError(
                 f"{optimization_plan_path}: steps must be a non-empty list"
             )
-        self.stages = tuple(
-            self._stage(index, step) for index, step in enumerate(steps)
-        )
+        stages = []
+        joint_members = {}
+        for index, step in enumerate(steps):
+            stage = self._stage(index, step, joint_members)
+            stages.append(stage)
+            if len(stage.unit) > 1:
+                joint_id = "joint:" + "+".join(sorted(stage.unit))
+                joint_members[joint_id] = stage.unit
+        self.stages = tuple(stages)
         self.object_names = self._object_names()
         assigned_required = {
             frozenset(pair) for stage in self.stages for pair in stage.required_contact_pairs
@@ -1406,7 +1427,10 @@ class SceneGraphPlan:
         )
         return ContactConstraints(required, allowed, forbidden)
 
-    def _stage(self, index: int, step: Mapping[str, Any]) -> StagePlan:
+    def _stage(
+        self, index: int, step: Mapping[str, Any],
+        joint_members: Mapping[str, tuple[str, ...]],
+    ) -> StagePlan:
         unit = tuple(step["unit"])
         conditioned = tuple(step.get("conditioned_on", ()))
         if not unit or len(unit) != len(set(unit)):
@@ -1421,6 +1445,7 @@ class SceneGraphPlan:
             raise ValueError(
                 f"Optimization step {index}: conditioned_on entries must be unique"
             )
+        conditioned = expand_conditioning_objects(conditioned, joint_members, step_index=index)
         overlap = set(unit) & set(conditioned)
         if overlap:
             raise ValueError(

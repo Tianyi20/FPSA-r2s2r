@@ -29,6 +29,10 @@ class SceneVisualizationConfig:
     workers: int = 2
     samples: int = 100
     edge_normals_subdivision: int = 2
+    camera_archive: str | None = None
+    camera_indices: tuple = ()
+    camera_padding: float = 1.0
+    lighting: str = "default"
 
     @classmethod
     def from_mapping(cls, data=None):
@@ -61,6 +65,14 @@ class SceneVisualizationConfig:
             raise ValueError("views must be a nonempty list of [azimuth, elevation]")
         if np.any(np.abs(views[:, 1]) > 90):
             raise ValueError("view elevation must be between -90 and 90 degrees")
+        if any(type(index) is not int or index < 0 for index in config.camera_indices):
+            raise ValueError("camera_indices must contain zero-based view indices")
+        if len(set(config.camera_indices)) != len(config.camera_indices):
+            raise ValueError("camera_indices must be unique")
+        if not np.isfinite(config.camera_padding) or config.camera_padding < 1:
+            raise ValueError("camera_padding must be a finite factor of at least 1")
+        if config.lighting not in ("default", "camera_soft"):
+            raise ValueError("lighting must be 'default' or 'camera_soft'")
         return config
 
 
@@ -172,9 +184,55 @@ def save_render_input(records, output, config):
     output = Path(output).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     job = dict(config=asdict(config), scenes=records, total_scenes=len(records))
+    if config.camera_archive:
+        job["cameras"] = load_dataset_cameras(
+            config.camera_archive, config.camera_indices, padding=config.camera_padding,
+        )
     job_path = output / "render_input.json"
     job_path.write_text(json.dumps(job, indent=2))
     return job_path
+
+
+def load_dataset_cameras(archive, indices=(), *, padding=1.0):
+    """Read metric OpenCV camera poses and pixel intrinsics in capture order."""
+    archive = _path(archive, REPOSITORY)
+    with np.load(archive, allow_pickle=False) as data:
+        convention = str(data["extrinsics_convention"].item())
+        if convention not in {"camera_to_world", "c2w"}:
+            raise ValueError(f"{archive}: expected camera-to-world extrinsics")
+        poses = data["extrinsics"]
+        intrinsics = data["intrinsics"]
+        if "depth" in data:
+            height, width = data["depth"].shape[-2:]
+        else:
+            height, width = data["pointmaps"].shape[-3:-1]
+    if poses.shape != (len(intrinsics), 4, 4) or intrinsics.shape != (len(poses), 3, 3):
+        raise ValueError(f"{archive}: mismatched camera transforms and intrinsics")
+    if not len(poses) or not np.isfinite(poses).all() or not np.isfinite(intrinsics).all():
+        raise ValueError(f"{archive}: empty or nonfinite camera calibration")
+    if (intrinsics[:, 0, 0] <= 0).any() or (intrinsics[:, 1, 1] <= 0).any():
+        raise ValueError(f"{archive}: camera focal lengths must be positive")
+    selected = tuple(indices) or tuple(range(len(poses)))
+    if any(not 0 <= index < len(poses) for index in selected):
+        raise ValueError(f"{archive}: camera index outside the capture")
+    original_size = np.array([width, height])
+    padded_size = np.ceil(original_size * padding).astype(int)
+    cameras = []
+    for index in selected:
+        intrinsic = intrinsics[index].astype(float, copy=True)
+        intrinsic[:2, 2] += (padded_size - original_size) / 2
+        cameras.append(dict(source_index=index, camera_to_world=poses[index].tolist(),
+                            intrinsic=intrinsic.tolist(), size=padded_size.tolist()))
+    return cameras
+
+
+def find_dataset_camera(archive_directory, config):
+    """Find the camera archive next to the capture or its reconstruction."""
+    candidates = [Path(archive_directory).parent / "da3_output.npz"]
+    reconstruction = config.get("meshes", {}).get("reconstruction_dir")
+    if reconstruction:
+        candidates.append(_path(reconstruction, REPOSITORY).parent / "da3_output.npz")
+    return next((str(path.resolve()) for path in candidates if path.is_file()), None)
 
 
 def render_saved_input(path, output=None, config=None):
@@ -227,7 +285,10 @@ def render_scenes(records, output, config):
         raise RuntimeError('Blender workers produced inconsistent camera framing')
     manifest['renders'] = sorted([row for part in manifests for row in part['renders']],
                                 key=lambda row: (row['scene_index'], row['mode'], row['view']))
-    expected = len(records) * len(config.render_modes) * len(config.views)
+    view_count = len(config.views)
+    if config.camera_archive:
+        view_count = len(_json(job_path)["cameras"])
+    expected = len(records) * len(config.render_modes) * view_count
     if len(manifest['renders']) != expected or len({r['image'] for r in manifest['renders']}) != expected:
         raise RuntimeError('Blender workers returned missing or duplicate images')
     if any(not (output / row['image']).is_file() for row in manifest['renders']):

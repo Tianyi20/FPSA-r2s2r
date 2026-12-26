@@ -26,6 +26,7 @@ from .core import (
     ShapeConfig,
     SolverConfig,
     WorldHypothesis,
+    wp_transform,
 )
 
 
@@ -1081,7 +1082,10 @@ class NewtonBatchEvaluator:
             for name in names:
                 geometry = self._geometry_for(hypothesis, name)
                 body_id = blueprint.add_body(
-                    xform=wp.transform_identity(),
+                    # The solver performs a CPU forward pass while building its
+                    # template. Use the representative pose to avoid putting
+                    # every collision hull at the origin during that pass.
+                    xform=wp_transform(hypothesis.poses[name]),
                     mass=geometry.mass * self.shape_config.density,
                     com=wp.vec3(*geometry.com),
                     inertia=wp.mat33(geometry.inertia * self.shape_config.density),

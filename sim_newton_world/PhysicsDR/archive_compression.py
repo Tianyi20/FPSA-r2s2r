@@ -17,6 +17,8 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from .scene_graph_utils import expand_conditioning_objects
+
 
 PLANE = "Plane"
 DISTANCE_TIE_TOLERANCE = 1.0e-12
@@ -201,6 +203,7 @@ def derive_relative_pose_edges(
 
     edges: list[RelativePoseEdge] = []
     seen_pairs: set[frozenset[str]] = set()
+    joint_members: dict[str, list[str]] = {}
 
     def add_edge(source: str, target: str, kind: str) -> None:
         if source == target:
@@ -247,20 +250,23 @@ def derive_relative_pose_edges(
                 f"optimization_plan.steps[{step_index}].conditioned_on "
                 "contains duplicates"
             )
-        overlap = set(raw_unit) & set(raw_parents)
+        parents = expand_conditioning_objects(raw_parents, joint_members, step_index=step_index)
+        overlap = set(raw_unit) & set(parents)
         if overlap:
             raise ValueError(
                 f"optimization_plan.steps[{step_index}] unit/parent overlap: "
                 f"{sorted(overlap)}"
             )
 
-        for parent in raw_parents:
+        for parent in parents:
             if parent == PLANE:
                 continue
             for child in raw_unit:
                 add_edge(parent, child, "parent_child")
         for first, second in combinations(raw_unit, 2):
             add_edge(first, second, "joint_internal")
+        if len(raw_unit) > 1:
+            joint_members["joint:" + "+".join(sorted(raw_unit))] = raw_unit
     return tuple(edges)
 
 

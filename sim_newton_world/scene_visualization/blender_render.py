@@ -86,20 +86,29 @@ def shadow_threshold(scene):
     # compositor. Keep alpha until after color management, then composite white.
     scene.render.film_transparent = True
     scene.render.image_settings.color_mode = 'RGBA'
-    tree = bpy.data.node_groups.new('Demo shadow threshold', 'CompositorNodeTree')
-    scene.compositing_node_group = tree
-    tree.interface.new_socket(name='Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+    uses_group_output = hasattr(scene, 'compositing_node_group')
+    if uses_group_output:
+        tree = bpy.data.node_groups.new('Demo shadow threshold', 'CompositorNodeTree')
+        scene.compositing_node_group = tree
+        tree.interface.new_socket(name='Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+    else:
+        scene.use_nodes = True
+        tree = scene.node_tree
+        tree.nodes.clear()
     layers = tree.nodes.new('CompositorNodeRLayers')
     ramp = tree.nodes.new('ShaderNodeValToRGB')
     ramp.color_ramp.elements[0].color[3] = 0
     ramp.color_ramp.elements[0].position = 0.05
     ramp.color_ramp.interpolation = 'CARDINAL'
-    tree.links.new(layers.outputs['Alpha'], ramp.inputs['Factor'])
+    tree.links.new(layers.outputs['Alpha'], ramp.inputs[0])
     alpha = tree.nodes.new('CompositorNodeSetAlpha')
-    alpha.inputs['Type'].default_value = 'Replace Alpha'
+    if uses_group_output:
+        alpha.inputs['Type'].default_value = 'Replace Alpha'
+    else:
+        alpha.mode = 'REPLACE_ALPHA'
     tree.links.new(layers.outputs['Image'], alpha.inputs['Image'])
     tree.links.new(ramp.outputs['Alpha'], alpha.inputs['Alpha'])
-    output = tree.nodes.new('NodeGroupOutput')
+    output = tree.nodes.new('NodeGroupOutput' if uses_group_output else 'CompositorNodeComposite')
     tree.links.new(alpha.outputs['Image'], output.inputs['Image'])
 
 
@@ -121,6 +130,162 @@ def fit_camera(points, center, directions, aspect):
             distance = max(distance, offset.dot(direction) + 1.15 * max(
                 abs(offset.dot(right)) / tan_x, abs(offset.dot(up)) / tan_y))
     return distance
+
+
+def apply_capture_camera(scene, camera, calibration):
+    """Match OpenCV pixel centers and axes in Blender's perspective camera."""
+    width, height = calibration['size']
+    intrinsic = calibration['intrinsic']
+    fx, fy = intrinsic[0][0], intrinsic[1][1]
+    cx, cy = intrinsic[0][2] + 0.5, intrinsic[1][2] + 0.5
+    scale_x = scene.render.resolution_x / width
+    scale_y = scene.render.resolution_y / height
+    fx, fy, cx, cy = fx * scale_x, fy * scale_y, cx * scale_x, cy * scale_y
+    w, h = scene.render.resolution_x, scene.render.resolution_y
+    ratio = fx / fy
+    scene.render.pixel_aspect_x = max(1.0, 1.0 / ratio)
+    scene.render.pixel_aspect_y = max(1.0, ratio)
+    camera.data.lens = camera.data.sensor_width * fx / w
+    camera.data.shift_x = (w / 2 - cx) / w
+    camera.data.shift_y = (cy - h / 2) * ratio / w
+    camera.matrix_world = Matrix(calibration['camera_to_world']) @ Matrix.Diagonal((1, -1, -1, 1))
+
+
+def soft_sun(scene, name, strength, angle):
+    lamp = bpy.data.lights.new(name, 'SUN')
+    lamp.energy = strength
+    lamp.angle = math.radians(angle)
+    light = bpy.data.objects.new(name, lamp)
+    scene.collection.objects.link(light)
+    return light
+
+
+def orient_fill_lights(lights, toward_camera):
+    up = Vector((0, 0, 1))
+    front = Vector((toward_camera.x, toward_camera.y, 0))
+    if front.length < 1e-6:
+        front = Vector((0, -1, 0))
+    front.normalize()
+    right = up.cross(front)
+    key = .65 * front - .45 * right + .74 * up
+    fill = .80 * front + .60 * right + .42 * up
+    for light, source in zip(lights, (key, fill)):
+        light.rotation_euler = (-source).to_track_quat('-Z', 'Y').to_euler()
+
+
+def contact_annotations(record):
+    """Create enlarged diagnostic glyphs; saved meshes and poses stay intact."""
+    objects = []
+    if path := record.get('penetration_mesh'):
+        red = material('Interpenetration', (0.80, 0.004, 0.012, 1.0))
+        shader = red.node_tree.nodes.get('Principled BSDF')
+        shader.inputs['Emission Color'].default_value = (0.68, 0.005, 0.012, 1.0)
+        shader.inputs['Emission Strength'].default_value = 0.65
+        for patch in import_mesh(path):
+            patch.data.materials.clear()
+            patch.data.materials.append(red)
+            patch.data.shade_smooth()
+            patch.visible_shadow = False
+            objects.append(patch)
+    if record.get('penetration_sites'):
+        red = material('Interpenetration', (0.95, 0.015, 0.018, 1.0))
+        for site in record['penetration_sites']:
+            bpy.ops.mesh.primitive_uv_sphere_add(
+                segments=12, ring_count=8, radius=site['radius'], location=site['position']
+            )
+            marker = bpy.context.object
+            marker.data.materials.append(red)
+            objects.append(marker)
+    if record.get('force_arrows'):
+        orange = material('Contact normal force', (1.0, 0.20, 0.015, 1.0))
+        for arrow in record['force_arrows']:
+            start, end = Vector(arrow['start']), Vector(arrow['end'])
+            direction = end - start
+            head = direction.length * 0.26
+            width = direction.length * 0.043
+            axis = direction.normalized()
+            bpy.ops.mesh.primitive_cylinder_add(
+                vertices=16, radius=width, depth=direction.length-head,
+                location=(start + end - head * axis) / 2,
+            )
+            shaft = bpy.context.object
+            bpy.ops.mesh.primitive_cone_add(
+                vertices=16, radius1=2.4 * width, depth=head, location=end-head*axis/2,
+            )
+            cone = bpy.context.object
+            for part in (shaft, cone):
+                part.rotation_euler = axis.to_track_quat('Z', 'Y').to_euler()
+                part.data.materials.append(orange)
+                objects.append(part)
+    return objects
+
+
+def surface_penetration_mask(tree, blocks):
+    """Evaluate continuous contact blocks on the shaded mesh surface."""
+    position = tree.nodes.new('ShaderNodeNewGeometry').outputs['Position']
+
+    def math_socket(operation, first, second=None):
+        node = tree.nodes.new('ShaderNodeMath')
+        node.operation = operation
+        tree.links.new(first, node.inputs[0])
+        if second is not None:
+            tree.links.new(second, node.inputs[1])
+        return node.outputs[0]
+
+    masks = []
+    for block in blocks:
+        relative = tree.nodes.new('ShaderNodeVectorMath')
+        relative.operation = 'SUBTRACT'
+        tree.links.new(position, relative.inputs[0])
+        relative.inputs[1].default_value = block['center']
+        axes = []
+        for axis in block['scaled_axes']:
+            dot = tree.nodes.new('ShaderNodeVectorMath')
+            dot.operation = 'DOT_PRODUCT'
+            tree.links.new(relative.outputs['Vector'], dot.inputs[0])
+            dot.inputs[1].default_value = axis
+            axes.append(math_socket('ABSOLUTE', dot.outputs['Value']))
+        distance = math_socket('MAXIMUM', math_socket('MAXIMUM', axes[0], axes[1]), axes[2])
+        edge = tree.nodes.new('ShaderNodeMapRange')
+        edge.interpolation_type = 'SMOOTHSTEP'
+        edge.inputs['From Min'].default_value = .76
+        edge.inputs['To Min'].default_value = .88
+        edge.inputs['To Max'].default_value = 0
+        tree.links.new(distance, edge.inputs['Value'])
+        masks.append(edge.outputs['Result'])
+    mask, *rest = masks
+    for component in rest:
+        mask = math_socket('MAXIMUM', mask, component)
+    return mask
+
+
+def transparent_material(original, opacity, blocks):
+    material = original.copy()
+    material.use_nodes = True
+    tree = material.node_tree
+    output = next(node for node in tree.nodes if node.type == "OUTPUT_MATERIAL" and node.is_active_output)
+    surface = output.inputs["Surface"]
+    link, = surface.links
+    shader = link.from_socket
+    tree.links.remove(link)
+    if blocks:
+        red = tree.nodes.new('ShaderNodeBsdfPrincipled')
+        red.inputs['Base Color'].default_value = (.68, .006, .012, 1)
+        red.inputs['Roughness'].default_value = .47
+        red.inputs['Emission Color'].default_value = (.55, .004, .009, 1)
+        red.inputs['Emission Strength'].default_value = .15
+        tint = tree.nodes.new('ShaderNodeMixShader')
+        tree.links.new(surface_penetration_mask(tree, blocks), tint.inputs[0])
+        tree.links.new(shader, tint.inputs[1])
+        tree.links.new(red.outputs[0], tint.inputs[2])
+        shader = tint.outputs[0]
+    transparent = tree.nodes.new("ShaderNodeBsdfTransparent")
+    mixture = tree.nodes.new("ShaderNodeMixShader")
+    mixture.inputs[0].default_value = opacity
+    tree.links.new(transparent.outputs[0], mixture.inputs[1])
+    tree.links.new(shader, mixture.inputs[2])
+    tree.links.new(mixture.outputs[0], surface)
+    return material
 
 
 def main(job_path, worker=0, workers=1):
@@ -169,6 +334,7 @@ def main(job_path, worker=0, workers=1):
     radius = max((upper - lower).length / 2, 0.01)
     aspect = config['resolution'][0] / config['resolution'][1]
     directions = [view_direction(*view) for view in config['views']]
+    capture_cameras = job.get('cameras', [])
     camera_distance = fit_camera(points, center, directions, aspect)
     camera = bt.setCamera(center + directions[0] * camera_distance, center, 45)
     camera.data.sensor_fit = 'HORIZONTAL'
@@ -176,9 +342,24 @@ def main(job_path, worker=0, workers=1):
     camera.data.clip_start = 0.001
     camera.data.clip_end = max(100, camera_distance + radius * 4)
     scene.camera = camera
-    bt.invisibleGround(location=(center.x, center.y, 0), groundSize=radius * 200, shadowBrightness=0.9)
-    bt.setLight_sun((6, -30, -155), 2, 0.3)
-    bt.setLight_ambient((0.1, 0.1, 0.1, 1))
+    ground = next((record['ground_box'] for record in job['scenes'] if 'ground_box' in record), None)
+    floor = None
+    if ground:
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=ground['center'])
+        floor = bpy.context.object
+        floor.name = 'Tabletop mesh'
+        floor.dimensions = ground['size']
+        floor.data.materials.append(material('Tabletop', (0.61, 0.65, 0.70, 1)))
+    else:
+        bt.invisibleGround(location=(center.x, center.y, 0), groundSize=radius * 200, shadowBrightness=0.9)
+    lighting = config.get('lighting', 'default')
+    lights = None
+    if lighting == 'camera_soft':
+        lights = (soft_sun(scene, 'Soft key', 2.8, 22), soft_sun(scene, 'Soft fill', .75, 34))
+        bt.setLight_ambient((.28, .28, .28, 1))
+    else:
+        bt.setLight_sun((6, -30, -155), 2, 0.3)
+        bt.setLight_ambient((0.1, 0.1, 0.1, 1))
     names = sorted({obj['name'] for record in job['scenes'] for obj in record['objects']})
     colors = {name: material(name, PALETTE[i % len(PALETTE)]) for i, name in enumerate(names)}
     blue = None
@@ -187,16 +368,25 @@ def main(job_path, worker=0, workers=1):
                     renderer='Blender GPU Cycles', backend=backend, devices=devices,
                     edge_normals=dict(angle_degrees=10, subdivision=config['edge_normals_subdivision']),
                     style_source='BlenderToolbox demo_edgeNormals / 7eb69db71844481908aabd554b8394ac4c25f80f',
-                    samples=scene.cycles.samples, view_transform=scene.view_settings.view_transform,
+                    samples=scene.cycles.samples, view_transform=scene.view_settings.view_transform, lighting=lighting,
                     framing=dict(center=list(center), projection='PERSP', focal_length_mm=45,
                     camera_distance=camera_distance, bounds=[list(lower), list(upper)]), renders=[])
+    if capture_cameras:
+        manifest['framing'] = dict(projection='dataset_pinhole', cameras=capture_cameras)
     for index, record in enumerate(job['scenes']):
         if index % workers != worker:
             continue
+        if floor is not None:
+            bounds = record.get('ground_box', ground)
+            floor.location = bounds['center']
+            floor.dimensions = bounds['size']
+        annotations = contact_annotations(record)
+        opacity = record.get('object_opacity', 1.0)
         for mode in config['render_modes']:
             instances, missing_texture = [], []
             for spec in record['objects']:
-                key = spec['mesh'], spec['name'], mode
+                blocks = record.get('surface_penetrations', {}).get(spec['name'], [])
+                key = spec['mesh'], spec['name'], mode, opacity, index if blocks else None
                 if key not in styled:
                     objects = []
                     textured, broken_texture = False, False
@@ -235,6 +425,10 @@ def main(job_path, worker=0, workers=1):
                                         textured |= bool(images)
                             if not obj.data.materials:
                                 obj.data.materials.append(colors[spec['name']])
+                        if opacity < 1.0:
+                            for slot, mat in enumerate(obj.data.materials):
+                                source_material = mat or colors[spec['name']]
+                                obj.data.materials[slot] = transparent_material(source_material, opacity, blocks)
                     styled[key] = objects, mode == 'texture' and (not textured or broken_texture)
                 objects, missing = styled[key]
                 for obj in objects:
@@ -243,9 +437,18 @@ def main(job_path, worker=0, workers=1):
                 instances.extend(objects)
                 if missing:
                     missing_texture.append(spec['name'])
-            for view, direction in enumerate(directions):
-                camera.location = center + direction * camera_distance
-                camera.rotation_euler = (-direction).to_track_quat('-Z', 'Y').to_euler()
+            for view, direction in enumerate(capture_cameras or directions):
+                override = record.get('camera_override')
+                if capture_cameras:
+                    calibration = override or direction
+                    apply_capture_camera(scene, camera, calibration)
+                    toward_camera = -Matrix(calibration['camera_to_world']).to_3x3().col[2]
+                else:
+                    camera.location = center + direction * camera_distance
+                    camera.rotation_euler = (-direction).to_track_quat('-Z', 'Y').to_euler()
+                    toward_camera = direction
+                if lights is not None:
+                    orient_fill_lights(lights, toward_camera)
                 image = f"{record['group']}/scene_{index:05d}_{mode}_view_{view:02d}.png"
                 (output / image).parent.mkdir(parents=True, exist_ok=True)
                 scene.render.filepath = str(output / image)
@@ -253,9 +456,12 @@ def main(job_path, worker=0, workers=1):
                 manifest['renders'].append(dict(group=record['group'], scene_index=index, scene_id=record['scene_id'],
                     source_ids=record['source_ids'], mode=mode, view=view,
                     camera_location=list(camera.location), image=image,
+                    camera_override=override,
                     missing_texture=missing_texture, geometry_keys={s['name']:s['geometry_key'] for s in record['objects']}))
             for obj in instances:
                 obj.hide_render = True
+        for obj in annotations:
+            bpy.data.objects.remove(obj, do_unlink=True)
         print(f"[scene_visualization] Worker {worker+1}: rendered scene {index+1}/{len(job['scenes'])}", flush=True)
     manifest['worker_seconds'] = time.perf_counter() - started
     (output / f'render_manifest.worker_{worker:03d}.json').write_text(json.dumps(manifest, indent=2))

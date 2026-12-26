@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,6 +113,28 @@ class Sam3DAssetTests(unittest.TestCase):
 
 
 class ObjectLocalSamplingTests(unittest.TestCase):
+    def test_scene_graph_expands_joint_conditioning_into_mesh_objects(self) -> None:
+        steps = [
+            {"unit": ["B", "A"], "conditioned_on": [PLANE]},
+            {"unit": ["C"], "conditioned_on": ["joint:A+B"]},
+        ]
+        relations = [
+            {"source": PLANE, "target": "A", "relation": "stack"},
+            {"source": PLANE, "target": "B", "relation": "stack"},
+            {"source": "A", "target": "C", "relation": "stack"},
+            {"source": "B", "target": "C", "relation": "touch"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            plan_path = Path(directory) / "plan.json"
+            relations_path = Path(directory) / "relations.json"
+            plan_path.write_text(json.dumps({"steps": steps}))
+            relations_path.write_text(json.dumps({"relations": relations}))
+            plan = SceneGraphPlan(plan_path, relations_path=relations_path)
+        self.assertEqual(plan.object_names, ("B", "A", "C"))
+        self.assertEqual(plan.stages[1].conditioned_on, ("B", "A"))
+        self.assertEqual(plan.stages[1].required_contact_pairs, (("C", "A"),))
+        self.assertEqual(plan.stages[1].allowed_contact_pairs, (("C", "B"),))
+
     def setUp(self) -> None:
         nominal = np.eye(4)
         nominal[:3, :3] = Rotation.from_euler(

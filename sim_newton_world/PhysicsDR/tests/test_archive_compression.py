@@ -102,7 +102,7 @@ class ArchiveCompressionTests(unittest.TestCase):
                     },
                     {
                         "unit": ["c"],
-                        "conditioned_on": ["a", "b", "Plane"],
+                        "conditioned_on": ["joint:a+b", "Plane"],
                     },
                 ]
             }

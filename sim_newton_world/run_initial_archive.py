@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from dataclasses import replace
 import sys
 from pathlib import Path
 
@@ -136,13 +137,15 @@ def main() -> None:
             print(f"Compressed archive written to: {compression.compressed_path}")
             if config.get("scene_visualization", {}).get("visualize_configurations", False):
                 from sim_newton_world.scene_visualization import (
-                    SceneVisualizationConfig, load_export, render_scenes,
+                    SceneVisualizationConfig, find_dataset_camera, load_export, render_scenes,
                 )
 
                 records, _ = load_export(compression.compressed_path)
                 sampler.evaluator.release_gpu_memory()
-                render_scenes(records, output_dir / "scene_visualization",
-                              SceneVisualizationConfig.from_mapping(config["scene_visualization"]))
+                settings = SceneVisualizationConfig.from_mapping(config["scene_visualization"])
+                if settings.camera_archive is None:
+                    settings = replace(settings, camera_archive=find_dataset_camera(output_dir, config))
+                render_scenes(records, output_dir / "scene_visualization", settings)
 
 
 if __name__ == "__main__":

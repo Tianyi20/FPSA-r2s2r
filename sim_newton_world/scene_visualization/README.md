@@ -20,6 +20,14 @@ python -m sim_newton_world.run_scene_visualization \
 
 显式运行此入口会启用渲染，即使 YAML 中 `visualize_configurations: false`。不传 `--config` 时使用导出目录的 `run_config.json` 配置；`--output` 默认是输入目录的 `scene_visualization/`。输入目录自动识别 `scenes.jsonl` 或 `compressed_initial_archive.json`，不会误选验证前或压缩前的候选。
 
+对于保存在采集场景内的 archive，独立入口会读取上一级目录的
+`da3_output.npz`，复用实拍的 OpenCV 相机外参、焦距及主点位置。
+也可用 `--dataset-camera /path/to/da3_output.npz` 指定标定，或用
+`--orbit-camera` 启用配置中的轨道视角。`scene_visualization.camera_archive`
+可在 YAML 中指定标定文件，`camera_indices` 选取所需视角，从 0 开始编号。
+省略 `camera_indices` 时渲染标定文件里的所有视角。
+`camera_padding` 可对称扩大像素画布，默认 1.0，保持原相机位姿和像素焦距。
+
 Geometry Dataset 使用 `geometry_manifest.json` 中的 Visual OBJ 和 `visual_assets.json` 中的原始缩放。旧导出会读取初始 archive 的 `mesh_manifest.json`；缺少时从 physics config 指定的 reconstruction 目录读取 `params.npz`。Initial Archive 直接使用 `mesh_manifest.json`。这些导出仍引用原始 mesh/MTL/texture 文件，需要保留它们。
 
 ## 配置与 Pipeline
